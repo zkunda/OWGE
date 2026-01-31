@@ -1,0 +1,13 @@
+.claude/
+.DS_Store
+.idea/
+.jshintrc
+.project
+.puppeteer_profile/
+.vs/
+
+npm-debug.log
+
+**/node_modules
+
+./three.js

@@ -1,0 +1,19 @@
+{
+  "name": "owge-editor",
+  "type": "module",
+  "version": "1.0.0",
+  "description": "OWGE Editor",
+  "license": "MIT",
+  "author": "zkunda",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^39.2.7"
+  },
+  "dependencies": {
+    "fairygui-three": "^1.0.1",
+    "lru-cache": "^11.2.4"
+  }
+}
