@@ -176,7 +176,7 @@
   3. `SimulateParticlesCS`（`dispatchWorkgroupsIndirect`）：遍历上一帧 `aliveListRead`（钳制 `dt = min(sceneDeltaTime, 0.05)`）；死亡粒子回收至环形 `DeadList`；存活粒子调用 `user_particle_update` 写回并压入 `aliveListWrite`，末尾将 `aliveCountWrite` 拷贝至 `drawIndirectBuffer.instanceCount`。帧末交换 `aliveListRead` ↔ `aliveListWrite`。
 
 ### 8.3 Hook 扩展与多相机 `Forward Transparent Pass`
-- **Particle Hook 契约**：复用 `ShaderAssembler` 约束，用户/AI 只允许实现 `user_particle_spawn`、`user_particle_update` 与 `user_particle_fragment`（内置 PCG 随机数 `_ld_rand`、无散度 `_ld_curlNoise` 与 `_ld_getNodeWorldPos`）。
+- **Particle Hook 契约**：复用 `ShaderAssembler` 约束，用户/AI 只允许实现 `user_particle_spawn`、`user_particle_update` 与 `user_particle_fragment`（内置 PCG 随机数 `engine_rand`、无散度 `engine_curlNoise` 与 `engine_getNodeWorldPos`）。
 - **绘制落点与多相机 Billboard**：在每个相机的 `LightingPass` 之后、`PostProcessPass` 之前执行 `Forward Transparent Pass`（写 `gbuf.views.hdr` `loadOp: 'load'`，读 `gbuf.views.depth` 设 `depthReadOnly: true` + `depthCompare: 'greater-equal'`）。
   - Billboard 模式：在 VS 内通过 `@builtin(vertex_index)`（6 顶点 Quad，无需 VB/IB）从 `@group(2) uView.view` 实时提取当前相机的 `camRight` / `camUp` 展开，调 `drawIndirect`，多相机共享同一份粒子显存且各自朝向正确。
   - **Soft Particles（软粒子）**：在 Reversed-Z 下须通过 `uView.invProj` 将场景与粒子深度统一转至线性 View-Space 再做 `smoothstep` 边缘淡出。

@@ -59,7 +59,7 @@ fn vs_fullscreen(@builtin(vertex_index) vid : u32) -> @builtin(position) vec4f {
     return vec4f(x, y, 0.0, 1.0);
 }
 
-fn _ld_sampleShadowPCF(worldPos : vec3f, normalWS : vec3f) -> f32 {
+fn engine_sampleShadowPCF(worldPos : vec3f, normalWS : vec3f) -> f32 {
     if (uDirLight.shadowLayer < 0) {
         return 1.0;
     }
@@ -109,7 +109,7 @@ fn fs_dir_lighting(@builtin(position) fragCoord : vec4f) -> FSOut {
 
     let albedo = rt0.rgb;
     let ao = rt0.a;
-    let normalWS = _ld_decodeOct(rt1.xy);
+    let normalWS = engine_decodeOct(rt1.xy);
     let metallic = rt2.r;
     let roughness = rt2.g;
     let shadingModel = u32(round(rt2.b * 255.0));
@@ -118,12 +118,12 @@ fn fs_dir_lighting(@builtin(position) fragCoord : vec4f) -> FSOut {
         return FSOut(vec4f(0.0, 0.0, 0.0, 1.0));
     }
 
-    let worldPos = _ld_reconstructWorldPos(uv, rawDepth, uCamera.invViewProj);
+    let worldPos = engine_reconstructWorldPos(uv, rawDepth, uCamera.invViewProj);
     let V = normalize(uCamera.position - worldPos);
     let L = normalize(-uDirLight.direction);
 
-    let shadow = _ld_sampleShadowPCF(worldPos, normalWS);
-    let direct = _ld_evalDirectPBR(
+    let shadow = engine_sampleShadowPCF(worldPos, normalWS);
+    let direct = engine_evalDirectPBR(
         albedo,
         metallic,
         roughness,
@@ -179,8 +179,8 @@ struct VSOut {
     @location(0) @interpolate(flat) lightIdx : u32,
 };
 
-fn _ld_getPointLightWorldPos(light : PointLight) -> vec3f {
-    if (light.nodeId != LD_INVALID_ID) {
+fn engine_getPointLightWorldPos(light : PointLight) -> vec3f {
+    if (light.nodeId != ENGINE_INVALID_ID) {
         return (nodes[light.nodeId].worldMatrix * vec4f(light.localOffset, 1.0)).xyz;
     }
     return light.localOffset;
@@ -192,7 +192,7 @@ fn vs_light_volume(
     @builtin(instance_index) lightIdx : u32
 ) -> VSOut {
     let light = pointLights[lightIdx];
-    let centerWS = _ld_getPointLightWorldPos(light);
+    let centerWS = engine_getPointLightWorldPos(light);
     let worldPos = centerWS + position * (light.radius * 1.05);
 
     var out : VSOut;
@@ -210,10 +210,10 @@ fn fs_light_volume(in : VSOut) -> @location(0) vec4f {
     }
 
     let uv = in.clipPos.xy / vec2f(textureDimensions(depthTex));
-    let worldPos = _ld_reconstructWorldPos(uv, rawDepth, uCamera.invViewProj);
+    let worldPos = engine_reconstructWorldPos(uv, rawDepth, uCamera.invViewProj);
 
     let light = pointLights[in.lightIdx];
-    let lightPos = _ld_getPointLightWorldPos(light);
+    let lightPos = engine_getPointLightWorldPos(light);
     let toLight = lightPos - worldPos;
     let dist = length(toLight);
     if (dist >= light.radius) {
@@ -229,7 +229,7 @@ fn fs_light_volume(in : VSOut) -> @location(0) vec4f {
         discard;
     }
 
-    let normalWS = _ld_decodeOct(rt1.xy);
+    let normalWS = engine_decodeOct(rt1.xy);
     let V = normalize(uCamera.position - worldPos);
     let L = toLight / max(dist, 1e-4);
 
@@ -237,7 +237,7 @@ fn fs_light_volume(in : VSOut) -> @location(0) vec4f {
     let falloff = pow(clamp(1.0 - pow(ratio, 4.0), 0.0, 1.0), 2.0) / (dist * dist + 1.0);
     let radiance = light.color * light.intensity * falloff;
 
-    let contrib = _ld_evalDirectPBR(
+    let contrib = engine_evalDirectPBR(
         rt0.rgb,
         rt2.r,
         rt2.g,
@@ -290,7 +290,7 @@ fn fs_post(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
     if (mode == 2u) {
         let rawDepth = textureLoad(depthTex, pixel, 0);
         if (rawDepth <= 0.0) { return vec4f(0.05, 0.05, 0.08, 1.0); }
-        let n = _ld_decodeOct(textureLoad(rt1Tex, pixel, 0).xy);
+        let n = engine_decodeOct(textureLoad(rt1Tex, pixel, 0).xy);
         return vec4f(n * 0.5 + 0.5, 1.0);
     }
     if (mode == 3u) {
@@ -305,7 +305,7 @@ fn fs_post(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
     }
 
     let hdr = textureLoad(hdrTex, pixel, 0).rgb;
-    let mapped = _ld_acesFilmic(hdr);
+    let mapped = engine_acesFilmic(hdr);
     ${gammaOut}
 }
 `;

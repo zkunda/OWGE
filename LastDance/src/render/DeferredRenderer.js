@@ -444,7 +444,7 @@ export class DeferredRenderer {
   }
 
   _ensureGBufferBindGroups(gbuf) {
-    if (gbuf.dirLightGroup3 && gbuf.pointLightGroup3 && gbuf.postGroup1) {
+    if (gbuf.dirLightGroup3 && gbuf.pointLightGroup3 && gbuf.postGroup1 && gbuf.particleViewGroup2) {
       return;
     }
     const { device } = this.gpu;
@@ -480,6 +480,14 @@ export class DeferredRenderer {
         { binding: 2, resource: v.rt1 },
         { binding: 3, resource: v.rt2 },
         { binding: 4, resource: v.depth },
+      ],
+    });
+
+    gbuf.particleViewGroup2 = device.createBindGroup({
+      layout: this.layouts.particleRenderViewGroup2Layout,
+      entries: [
+        { binding: 0, resource: { buffer: this.viewUniformBuffer, offset: 0, size: ViewUniformSchema.byteSize } },
+        { binding: 1, resource: v.depth },
       ],
     });
   }
@@ -852,6 +860,8 @@ export class DeferredRenderer {
 
     // 3. Patch + Scene 层级 Transform Update（写 Tier 1 SceneUniforms + 更新矩阵）
     scene.encodeUpdate(encoder, this.engineGroup0, viewCount, deltaSec);
+    // 3.5 GPU Particle 3-Pass 自驱模拟（此时 nodesBuffer 已有本帧最新 worldMatrix）
+    scene.particles?.encodeSimulate(encoder, this.engineGroup0, deltaSec);
     const dispatchTable = scene.dispatchTable;
     const activePageCount = dispatchTable.totalActivePages;
 
@@ -960,7 +970,25 @@ export class DeferredRenderer {
 
       lightPass.end();
 
-      // 6c. Post-Process 输出
+      // 6c. Forward Transparent Pass（GPU Particle Multi-Camera Billboard + Soft Particles）
+      if (scene.particles && scene.particles.emitters.length > 0) {
+        const forwardPass = encoder.beginRenderPass({
+          label: `ForwardTransparentPass_Cam${camIdx}`,
+          colorAttachments: [{
+            view: v.hdr,
+            loadOp: 'load',
+            storeOp: 'store',
+          }],
+          depthStencilAttachment: {
+            view: v.depth,
+            depthReadOnly: true,
+          },
+        });
+        scene.particles.encodeRender(forwardPass, this.engineGroup0, gbuf.particleViewGroup2, camDynOffset);
+        forwardPass.end();
+      }
+
+      // 6d. Post-Process 输出
       const targetView = cam.renderTarget ? cam.renderTarget.view : swapView;
       const postPass = encoder.beginRenderPass({
         label: `PostProcessPass_Cam${camIdx}`,
@@ -1018,6 +1046,7 @@ export class DeferredRenderer {
     }
 
     device.queue.submit([encoder.finish()]);
+    scene.particles?.swapBuffers();
 
     this.lastStats = {
       sceneName: scene.name,
@@ -1026,6 +1055,7 @@ export class DeferredRenderer {
       maxDepth: dispatchTable.maxDepth,
       buckets: bucketCount,
       pointLights: ptCount,
+      emitterCount: scene.particles ? scene.particles.emitters.length : 0,
       cameraCount: cameras.length,
     };
   }

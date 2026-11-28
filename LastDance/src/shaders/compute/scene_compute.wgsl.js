@@ -92,7 +92,7 @@ fn cs_transform(
 
     let pageId = levelPageIds[uLevel.pageOffset + wid.x];
     let nodeId = pageNodeIds[pageId * 64u + lid.x];
-    if (nodeId == LD_INVALID_ID) {
+    if (nodeId == ENGINE_INVALID_ID) {
         return;
     }
 
@@ -102,7 +102,7 @@ fn cs_transform(
     }
 
     let selfDirty = (node.flags & NODE_FLAG_LOCAL_DIRTY) != 0u;
-    let hasParent = (node.parentIndex != LD_INVALID_ID);
+    let hasParent = (node.parentIndex != ENGINE_INVALID_ID);
     var parentUpdated = false;
     if (hasParent) {
         parentUpdated = (nodes[node.parentIndex].lastUpdatedFrame == uEngine.frameId);
@@ -112,7 +112,7 @@ fn cs_transform(
         return;
     }
 
-    let localMat = _ld_composeTRS(node.localPos, node.localRot, node.localScale);
+    let localMat = engine_composeTRS(node.localPos, node.localRot, node.localScale);
     var worldMat = localMat;
     if (hasParent) {
         worldMat = nodes[node.parentIndex].worldMatrix * localMat;
@@ -200,17 +200,17 @@ struct CullingParams {
 @group(2) @binding(6) var<storage, read_write> visibleInstanceIds : array<u32>;
 @group(2) @binding(7) var<storage, read_write> nodeVisibility : array<u32>;
 
-fn _ld_testPlane(plane : vec4f, center : vec3f, radius : f32) -> bool {
+fn engine_testPlane(plane : vec4f, center : vec3f, radius : f32) -> bool {
     return (dot(plane.xyz, center) + plane.w) >= -radius;
 }
 
-fn _ld_intersectsFrustum(f : Frustum, center : vec3f, radius : f32) -> bool {
-    return _ld_testPlane(f.p0, center, radius)
-        && _ld_testPlane(f.p1, center, radius)
-        && _ld_testPlane(f.p2, center, radius)
-        && _ld_testPlane(f.p3, center, radius)
-        && _ld_testPlane(f.p4, center, radius)
-        && _ld_testPlane(f.p5, center, radius);
+fn engine_intersectsFrustum(f : Frustum, center : vec3f, radius : f32) -> bool {
+    return engine_testPlane(f.p0, center, radius)
+        && engine_testPlane(f.p1, center, radius)
+        && engine_testPlane(f.p2, center, radius)
+        && engine_testPlane(f.p3, center, radius)
+        && engine_testPlane(f.p4, center, radius)
+        && engine_testPlane(f.p5, center, radius);
 }
 
 @compute @workgroup_size(64)
@@ -224,12 +224,12 @@ fn cs_cull(
 
     let pageId = activePageIds[wid.x];
     let nodeId = pageNodeIds[pageId * 64u + lid.x];
-    if (nodeId == LD_INVALID_ID) {
+    if (nodeId == ENGINE_INVALID_ID) {
         return;
     }
 
     let node = nodes[nodeId];
-    if ((node.flags & NODE_FLAG_ACTIVE) == 0u || node.bucketId == LD_INVALID_ID) {
+    if ((node.flags & NODE_FLAG_ACTIVE) == 0u || node.bucketId == ENGINE_INVALID_ID) {
         nodeVisibility[nodeId] = 0u;
         return;
     }
@@ -249,7 +249,7 @@ fn cs_cull(
         let isShadowView = (uCull.shadowViewMask & (1u << i)) != 0u;
         if (!isShadowView && !canMain) { continue; }
         if (isShadowView && !canShadow) { continue; }
-        if (_ld_intersectsFrustum(frustums[i], worldCenter, worldRadius)) {
+        if (engine_intersectsFrustum(frustums[i], worldCenter, worldRadius)) {
             visMask |= (1u << i);
         }
     }

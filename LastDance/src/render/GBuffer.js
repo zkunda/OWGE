@@ -26,6 +26,7 @@ export class GBuffer {
     this.dirLightGroup3 = null;
     this.pointLightGroup3 = null;
     this.postGroup1 = null;
+    this.particleViewGroup2 = null;
   }
 
   resize(width, height) {
@@ -61,6 +62,7 @@ export class GBuffer {
     this.dirLightGroup3 = null;
     this.pointLightGroup3 = null;
     this.postGroup1 = null;
+    this.particleViewGroup2 = null;
     return true;
   }
 

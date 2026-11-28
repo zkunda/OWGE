@@ -228,3 +228,41 @@ export const DirectionalLightSchema = defineStruct('DirectionalLight', [
   ['shadowTexelSize', 'f32'],
   ['pad0', 'f32'],
 ]);
+
+export const ParticleSchema = defineStruct('Particle', [
+  ['position', 'vec3f'],
+  ['life', 'f32'],
+  ['velocity', 'vec3f'],
+  ['maxLife', 'f32'],
+  ['originPos', 'vec3f'],
+  ['size', 'f32'],
+  ['color', 'vec4f'],
+  ['custom', 'vec4f'],
+  ['rotation', 'f32'],
+  ['angularVel', 'f32'],
+  ['seed', 'u32'],
+  ['flags', 'u32'],
+]);
+
+export const EmitterUniformSchema = defineStruct('EmitterData', [
+  ['localOffset', 'vec3f'],
+  ['nodeId', 'u32'],
+  ['targetOffset', 'vec3f'],
+  ['targetNodeId', 'u32'],
+  ['startColor', 'vec4f'],
+  ['endColor', 'vec4f'],
+  ['startSize', 'f32'],
+  ['endSize', 'f32'],
+  ['minLife', 'f32'],
+  ['maxLife', 'f32'],
+  ['speedMin', 'f32'],
+  ['speedMax', 'f32'],
+  ['drag', 'f32'],
+  ['spreadAngle', 'f32'],
+  ['custom0', 'vec4f'],
+  ['custom1', 'vec4f'],
+  ['spawnCount', 'u32'],
+  ['maxParticles', 'u32'],
+  ['rngSeed', 'u32'],
+  ['softDistance', 'f32'],
+]);

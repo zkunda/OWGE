@@ -14,8 +14,11 @@ import {
   ViewUniformSchema,
   SceneNodeSchema,
   MaterialDataSchema,
+  ParticleSchema,
+  EmitterUniformSchema,
 } from '../rhi/StructSchema.js';
 import { COMMON_MATH_WGSL } from '../shaders/common/math.wgsl.js';
+import { PARTICLE_DISPATCH_STRUCTS_WGSL, PARTICLE_COMMON_WGSL, PARTICLE_PREPARE_WGSL_BODY } from '../shaders/common/particle.wgsl.js';
 
 const FORBIDDEN_HOOK_PATTERNS = [
   { regex: /@vertex\b/, message: 'User hook must not declare @vertex' },
@@ -25,6 +28,7 @@ const FORBIDDEN_HOOK_PATTERNS = [
   { regex: /@binding\s*\(/, message: 'User hook must not declare @binding' },
   { regex: /\bvar\s*<\s*(storage|uniform)\b/, message: 'User hook must not declare storage/uniform variables' },
   { regex: /\bfn\s+(vs_main|fs_main|fs_shadow)\b/, message: 'User hook must not redefine engine entry points' },
+  { regex: /\bfn\s+engine_/, message: 'User hook must not use reserved engine_ function prefix' },
 ];
 
 const SURFACE_FIXED_STRUCTS_WGSL = /* wgsl */ `
@@ -115,7 +119,7 @@ fn sampleAlbedoLod(uv : vec2f, lod : f32) -> vec4f { return textureSampleLevel(a
 fn sampleCustomTex0Lod(uv : vec2f, lod : f32) -> vec4f { return textureSampleLevel(customTex0, matSampler, uv, lod); }
 fn sampleCustomTex1Lod(uv : vec2f, lod : f32) -> vec4f { return textureSampleLevel(customTex1, matSampler, uv, lod); }
 
-fn _ld_applyNormalMap(in : VertexOut, tangentNormal : vec3f) -> vec3f {
+fn engine_applyNormalMap(in : VertexOut, tangentNormal : vec3f) -> vec3f {
     let N = normalize(in.worldNormal);
     let T_raw = in.worldTangent.xyz;
     let tLen = length(T_raw);
@@ -147,7 +151,7 @@ fn default_fragment(in : VertexOut, mat : MaterialData) -> SurfaceOutput {
     var surf : SurfaceOutput;
     surf.albedo = mat.baseColor.rgb * albedoSample.rgb;
     surf.alpha = mat.baseColor.a * albedoSample.a;
-    surf.normalWS = _ld_applyNormalMap(in, normalSample);
+    surf.normalWS = engine_applyNormalMap(in, normalSample);
     surf.metallic = clamp(mat.metallic * mrSample.b, 0.0, 1.0);
     surf.roughness = clamp(mat.roughness * mrSample.g, 0.04, 1.0);
     surf.ao = clamp(mat.ao * mrSample.r, 0.0, 1.0);
@@ -275,7 +279,7 @@ fn fs_main(in : VertexOut) -> GBufferOut {
 
     var out : GBufferOut;
     out.rt0_albedoAO = vec4f(surf.albedo, surf.ao);
-    out.rt1_octNormal = _ld_encodeOct(surf.normalWS);
+    out.rt1_octNormal = engine_encodeOct(surf.normalWS);
     out.rt2_pbrFlags = vec4f(
         surf.metallic,
         surf.roughness,
@@ -306,4 +310,253 @@ fn fs_shadow(in : VertexOut) {
       { name: 'entry', code: `${vsEntry}\n\n${fsEntry}` },
     ]);
   }
+
+  /**
+   * 组装 Particle Prepare Dispatch Compute Shader
+   */
+  static buildParticlePrepareShader() {
+    return ShaderAssembler.assembleSections([
+      { name: 'structs', code: `${EmitterUniformSchema.wgsl}\n\n${PARTICLE_DISPATCH_STRUCTS_WGSL}` },
+      { name: 'prepare', code: PARTICLE_PREPARE_WGSL_BODY },
+    ]);
+  }
+
+  /**
+   * 组装 Particle Emit + Simulate Compute Shader（注入 user_particle_spawn 与 user_particle_update）
+   */
+  static buildParticleSimulateShader(effect) {
+    const structsCode = [
+      EngineUniformSchema.wgsl,
+      SceneUniformSchema.wgsl,
+      SceneNodeSchema.wgsl,
+      ParticleSchema.wgsl,
+      EmitterUniformSchema.wgsl,
+    ].join('\n\n');
+
+    const bindingsCode = /* wgsl */ `
+@group(0) @binding(0) var<uniform> uEngine : EngineUniforms;
+@group(1) @binding(0) var<uniform> uScene : SceneUniforms;
+@group(1) @binding(1) var<storage, read> nodes : array<SceneNode>;
+
+@group(2) @binding(0) var<uniform> uEmitter : EmitterData;
+@group(2) @binding(1) var<storage, read_write> particles : array<Particle>;
+@group(2) @binding(2) var<storage, read> aliveListRead : array<u32>;
+@group(2) @binding(3) var<storage, read_write> aliveListWrite : array<u32>;
+@group(2) @binding(4) var<storage, read_write> deadList : array<u32>;
+@group(2) @binding(5) var<storage, read_write> counters : ParticleCounters;
+`;
+
+    let spawnHook;
+    if (effect.spawn && effect.spawn.trim()) {
+      ShaderAssembler.validateHookCode(`${effect.id}.spawn`, effect.spawn);
+      spawnHook = effect.spawn;
+    } else {
+      spawnHook = /* wgsl */ `
+fn user_particle_spawn(p : ptr<function, Particle>, emitter : EmitterData, rng : ptr<function, u32>) {
+    default_particle_spawn(p, emitter, rng);
+}`;
+    }
+
+    let updateHook;
+    if (effect.update && effect.update.trim()) {
+      ShaderAssembler.validateHookCode(`${effect.id}.update`, effect.update);
+      updateHook = effect.update;
+    } else {
+      updateHook = /* wgsl */ `
+fn user_particle_update(p : ptr<function, Particle>, emitter : EmitterData, dt : f32, time : f32) {
+    default_particle_update(p, emitter, dt, time);
+}`;
+    }
+
+    const entriesCode = /* wgsl */ `
+@compute @workgroup_size(64)
+fn cs_emit(@builtin(global_invocation_id) gid : vec3u) {
+    let idx = gid.x;
+    if (idx >= counters.actualSpawn) {
+        return;
+    }
+
+    let deadSlot = (counters.deadHeadStart + idx) % uEmitter.maxParticles;
+    let pIdx = deadList[deadSlot];
+
+    var rng = engine_pcgHash(uEmitter.rngSeed ^ (idx * 747796405u + uEngine.frameId * 2891336453u + 17u));
+    var p : Particle;
+    user_particle_spawn(&p, uEmitter, &rng);
+    particles[pIdx] = p;
+
+    let wSlot = atomicAdd(&counters.aliveCountWrite, 1u);
+    aliveListWrite[wSlot] = pIdx;
 }
+
+@compute @workgroup_size(64)
+fn cs_simulate(@builtin(global_invocation_id) gid : vec3u) {
+    let idx = gid.x;
+    if (idx >= counters.aliveCountRead) {
+        return;
+    }
+
+    let pIdx = aliveListRead[idx];
+    var p = particles[pIdx];
+    let dt = clamp(uScene.sceneDeltaTime, 0.0, 0.05);
+    p.life -= dt;
+
+    if (p.life <= 0.0) {
+        let dSlot = atomicAdd(&counters.deadTail, 1u) % uEmitter.maxParticles;
+        deadList[dSlot] = pIdx;
+        atomicAdd(&counters.deadCount, 1u);
+        return;
+    }
+
+    user_particle_update(&p, uEmitter, dt, uScene.sceneTime);
+    p.rotation += p.angularVel * dt;
+    particles[pIdx] = p;
+
+    let wSlot = atomicAdd(&counters.aliveCountWrite, 1u);
+    aliveListWrite[wSlot] = pIdx;
+}
+`;
+
+    return ShaderAssembler.assembleSections([
+      { name: 'structs', code: structsCode },
+      { name: 'math', code: COMMON_MATH_WGSL },
+      { name: 'bindings', code: bindingsCode },
+      { name: 'particle_common', code: PARTICLE_COMMON_WGSL },
+      { name: 'hook_spawn', code: spawnHook },
+      { name: 'hook_update', code: updateHook },
+      { name: 'entry', code: entriesCode },
+    ]);
+  }
+
+  /**
+   * 组装 Particle Multi-Camera Billboard + Soft Particles Render Shader
+   */
+  static buildParticleRenderShader(effect) {
+    const structsCode = [
+      EngineUniformSchema.wgsl,
+      SceneUniformSchema.wgsl,
+      ViewUniformSchema.wgsl,
+      SceneNodeSchema.wgsl,
+      ParticleSchema.wgsl,
+      EmitterUniformSchema.wgsl,
+      /* wgsl */ `
+struct ParticleVSOut {
+    @builtin(position) clipPos : vec4f,
+    @location(0) uv            : vec2f,
+    @location(1) color         : vec4f,
+    @location(2) ageRatio      : f32,
+    @location(3) viewDist      : f32,
+};`,
+    ].join('\n\n');
+
+    const bindingsCode = /* wgsl */ `
+@group(0) @binding(0) var<uniform> uEngine : EngineUniforms;
+@group(1) @binding(0) var<uniform> uScene : SceneUniforms;
+@group(1) @binding(1) var<storage, read> nodes : array<SceneNode>;
+
+@group(2) @binding(0) var<uniform> uCamera : ViewUniforms;
+@group(2) @binding(1) var depthTex : texture_depth_2d;
+
+@group(3) @binding(0) var<uniform> uEmitter : EmitterData;
+@group(3) @binding(1) var<storage, read> particles : array<Particle>;
+@group(3) @binding(2) var<storage, read> aliveList : array<u32>;
+@group(3) @binding(3) var particleTex : texture_2d<f32>;
+@group(3) @binding(4) var particleSampler : sampler;
+`;
+
+    const helpersCode = /* wgsl */ `
+fn sampleParticleTex(uv : vec2f) -> vec4f {
+    return textureSample(particleTex, particleSampler, uv);
+}
+
+fn default_particle_fragment(in : ParticleVSOut, emitter : EmitterData) -> vec4f {
+    let texCol = sampleParticleTex(in.uv);
+    let d = length(in.uv - vec2f(0.5)) * 2.0;
+    let radial = pow(clamp(1.0 - d, 0.0, 1.0), 1.6);
+    return vec4f(in.color.rgb * texCol.rgb, in.color.a * texCol.a * radial);
+}
+`;
+
+    let fragHook;
+    if (effect.fragment && effect.fragment.trim()) {
+      ShaderAssembler.validateHookCode(`${effect.id}.particle_fragment`, effect.fragment);
+      fragHook = effect.fragment;
+    } else {
+      fragHook = /* wgsl */ `
+fn user_particle_fragment(in : ParticleVSOut, emitter : EmitterData) -> vec4f {
+    return default_particle_fragment(in, emitter);
+}`;
+    }
+
+    const entriesCode = /* wgsl */ `
+@vertex
+fn vs_particle(
+    @builtin(vertex_index) vid : u32,
+    @builtin(instance_index) instIdx : u32
+) -> ParticleVSOut {
+    let corners = array<vec2f, 6>(
+        vec2f(-0.5, -0.5), vec2f( 0.5, -0.5), vec2f( 0.5,  0.5),
+        vec2f(-0.5, -0.5), vec2f( 0.5,  0.5), vec2f(-0.5,  0.5)
+    );
+    let uvs = array<vec2f, 6>(
+        vec2f(0.0, 1.0), vec2f(1.0, 1.0), vec2f(1.0, 0.0),
+        vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(0.0, 0.0)
+    );
+
+    let p = particles[aliveList[instIdx]];
+
+    // 按当前渲染相机实时展开 Billboard 基向量
+    let camRight = vec3f(uCamera.view[0][0], uCamera.view[1][0], uCamera.view[2][0]);
+    let camUp    = vec3f(uCamera.view[0][1], uCamera.view[1][1], uCamera.view[2][1]);
+    let c = cos(p.rotation);
+    let s = sin(p.rotation);
+    let right = camRight * c + camUp * s;
+    let up    = -camRight * s + camUp * c;
+
+    let corner = corners[vid];
+    let worldPos = p.position + (right * corner.x + up * corner.y) * p.size;
+    let viewPos = uCamera.view * vec4f(worldPos, 1.0);
+
+    var out : ParticleVSOut;
+    out.clipPos = uCamera.proj * viewPos;
+    out.uv = uvs[vid];
+    out.color = p.color;
+    out.ageRatio = clamp(1.0 - (p.life / max(p.maxLife, 1e-4)), 0.0, 1.0);
+    out.viewDist = -viewPos.z;
+    return out;
+}
+
+@fragment
+fn fs_particle(in : ParticleVSOut) -> @location(0) vec4f {
+    var col = user_particle_fragment(in, uEmitter);
+
+    // Reversed-Z Soft Particles：反算场景线性深度并与粒子 viewDist 比对
+    let pixel = vec2i(in.clipPos.xy);
+    let sceneRawDepth = textureLoad(depthTex, pixel, 0);
+    var softFade : f32 = 1.0;
+    if (sceneRawDepth > 0.0 && uEmitter.softDistance > 1e-4) {
+        let uv = in.clipPos.xy / vec2f(textureDimensions(depthTex));
+        let ndcScene = vec4f(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, sceneRawDepth, 1.0);
+        let viewSceneH = uCamera.invProj * ndcScene;
+        let sceneDist = -viewSceneH.z / viewSceneH.w;
+        softFade = clamp((sceneDist - in.viewDist) / uEmitter.softDistance, 0.0, 1.0);
+    }
+
+    col.a *= softFade;
+    if (col.a <= 0.001) {
+        discard;
+    }
+    return col;
+}
+`;
+
+    return ShaderAssembler.assembleSections([
+      { name: 'structs', code: structsCode },
+      { name: 'math', code: COMMON_MATH_WGSL },
+      { name: 'bindings', code: bindingsCode },
+      { name: 'helpers', code: helpersCode },
+      { name: 'hook_fs', code: fragHook },
+      { name: 'entry', code: entriesCode },
+    ]);
+  }
+}
+

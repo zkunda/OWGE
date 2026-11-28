@@ -9,6 +9,7 @@
  */
 
 import { LevelPageAllocator, INVALID_ID, PAGE_SIZE } from './LevelPageAllocator.js';
+import { GPUParticleSystem } from './GPUParticleSystem.js';
 import { SceneUniformSchema, SceneNodeSchema, NodePatchSchema } from '../rhi/StructSchema.js';
 import { getSharedLayouts } from '../rhi/SharedLayouts.js';
 import {
@@ -134,7 +135,12 @@ export class Scene {
     this.pointLights = [];
 
     this.sceneUniformStaging = SceneUniformSchema.createArray(1);
+    this.particles = new GPUParticleSystem(gpu, this);
     this._renderCache = null;
+  }
+
+  async createParticleEmitter(options = {}) {
+    return this.particles.createEmitter(options);
   }
 
   async init() {
@@ -551,6 +557,7 @@ export class Scene {
   }
 
   dispose() {
+    this.particles?.dispose();
     this.sceneUniformBuffer?.destroy();
     this.nodesBuffer?.destroy();
     this.pageNodeIdsBuffer?.destroy();

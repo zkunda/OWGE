@@ -76,12 +76,26 @@ export function getSharedLayouts(gpu) {
     ],
   });
 
+  // @group(2) Particle 渲染阶段相机与深度绑定（供 Soft Particles 与 Billboard 使用）
+  const particleRenderViewGroup2Layout = device.createBindGroupLayout({
+    label: 'Tier2_ParticleRenderViewGroupLayout',
+    entries: [
+      {
+        binding: 0,
+        visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
+        buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: ViewUniformSchema.byteSize },
+      },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+    ],
+  });
+
   cached = {
     engineGroupLayout,
     sceneComputeGroup1Layout,
     sceneReadGroup1Layout,
     viewDrawGroup2Layout,
     materialGroup3Layout,
+    particleRenderViewGroup2Layout,
   };
   layoutCache.set(gpu, cached);
   return cached;

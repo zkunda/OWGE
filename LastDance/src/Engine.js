@@ -38,6 +38,97 @@ const PulseStripeShader = {
   `,
 };
 
+// 粒子特效 1：带 Curl Noise 湍流与情景重力/风场的机械臂火花
+const ArmSparksParticleEffect = {
+  id: 'arm_sparks',
+  blend: 'additive',
+  update: /* wgsl */ `
+    fn user_particle_update(p : ptr<function, Particle>, emitter : EmitterData, dt : f32, time : f32) {
+        let turb = engine_curlNoise((*p).position * 1.6 + vec3f(time * 0.8)) * emitter.custom0.x;
+        let acc = uScene.gravity * 0.45 + uScene.windDirAndSpeed.xyz * uScene.windDirAndSpeed.w + turb;
+        (*p).velocity = ((*p).velocity + acc * dt) * exp(-emitter.drag * dt);
+        (*p).position += (*p).velocity * dt;
+
+        let t = clamp(1.0 - ((*p).life / max((*p).maxLife, 1e-4)), 0.0, 1.0);
+        (*p).size = mix(emitter.startSize, emitter.endSize, t);
+        (*p).color = mix(emitter.startColor, emitter.endColor, t);
+    }
+  `,
+};
+
+// 粒子特效 2：从移动节点 A 沿随机 3D 贝塞尔弧线飞渡到移动/可 Reparent 目标节点 B
+const HomingBezierParticleEffect = {
+  id: 'homing_bezier',
+  blend: 'additive',
+  spawn: /* wgsl */ `
+    fn user_particle_spawn(p : ptr<function, Particle>, emitter : EmitterData, rng : ptr<function, u32>) {
+        default_particle_spawn(p, emitter, rng);
+        let arcSpread = emitter.custom0.x;
+        let arcHeight = emitter.custom0.y;
+        (*p).custom = vec4f(
+            (engine_rand(rng) - 0.5) * arcSpread,
+            engine_rand(rng) * arcHeight + 1.0,
+            (engine_rand(rng) - 0.5) * arcSpread,
+            0.0
+        );
+    }
+  `,
+  update: /* wgsl */ `
+    fn user_particle_update(p : ptr<function, Particle>, emitter : EmitterData, dt : f32, time : f32) {
+        let t = clamp(1.0 - ((*p).life / max((*p).maxLife, 1e-4)), 0.0, 1.0);
+        let u = 1.0 - t;
+        let startPos = (*p).originPos;
+        let endPos = engine_getNodeWorldPoint(emitter.targetNodeId, emitter.targetOffset);
+        let ctrlPos = (startPos + endPos) * 0.5 + (*p).custom.xyz;
+
+        (*p).position = u * u * startPos + 2.0 * u * t * ctrlPos + t * t * endPos;
+        (*p).size = mix(emitter.startSize, emitter.endSize, t) * (0.7 + 0.5 * sin(t * 3.14159));
+        (*p).color = mix(emitter.startColor, emitter.endColor, t);
+    }
+  `,
+  fragment: /* wgsl */ `
+    fn user_particle_fragment(in : ParticleVSOut, emitter : EmitterData) -> vec4f {
+        let base = default_particle_fragment(in, emitter);
+        let d = length(in.uv - vec2f(0.5)) * 2.0;
+        let core = exp(-d * d * 5.0);
+        return vec4f(base.rgb * (1.0 + core * 1.8), clamp(base.a + core * 0.4, 0.0, 1.0));
+    }
+  `,
+};
+
+// 粒子特效 3：Scene 2 中心塔物理转向追踪粒子（向目标旋转汇聚）
+const TowerVortexParticleEffect = {
+  id: 'tower_vortex',
+  blend: 'additive',
+  spawn: /* wgsl */ `
+    fn user_particle_spawn(p : ptr<function, Particle>, emitter : EmitterData, rng : ptr<function, u32>) {
+        default_particle_spawn(p, emitter, rng);
+        let ang = engine_rand(rng) * 6.2831853;
+        let rad = 3.0 + engine_rand(rng) * 3.5;
+        let center = engine_getNodeWorldPoint(emitter.nodeId, emitter.localOffset);
+        (*p).position = center + vec3f(cos(ang) * rad, (engine_rand(rng) - 0.5) * 3.0, sin(ang) * rad);
+        (*p).velocity = vec3f(-sin(ang), 0.2, cos(ang)) * 2.4;
+    }
+  `,
+  update: /* wgsl */ `
+    fn user_particle_update(p : ptr<function, Particle>, emitter : EmitterData, dt : f32, time : f32) {
+        let targetPos = engine_getNodeWorldPoint(emitter.targetNodeId, emitter.targetOffset);
+        let toCenter = targetPos - (*p).position;
+        let dist = length(toCenter);
+        let radial = toCenter / max(dist, 1e-4);
+        let tangent = normalize(cross(vec3f(0.0, 1.0, 0.0), radial) + vec3f(1e-4, 0.0, 0.0));
+        let acc = radial * emitter.custom0.x + tangent * emitter.custom0.y;
+
+        (*p).velocity = ((*p).velocity + acc * dt) * exp(-emitter.drag * dt);
+        (*p).position += (*p).velocity * dt;
+
+        let t = clamp(1.0 - ((*p).life / max((*p).maxLife, 1e-4)), 0.0, 1.0);
+        (*p).size = mix(emitter.startSize, emitter.endSize, t);
+        (*p).color = mix(emitter.startColor, emitter.endColor, t);
+    }
+  `,
+};
+
 export class Engine {
   /**
    * @param {HTMLCanvasElement} canvas
@@ -261,6 +352,44 @@ export class Engine {
       radius: 10.0,
     });
 
+    // Scene 1 GPU Particles：
+    // 1) 挂在 4 级旋转机械臂末端 armASat 的火花喷泉
+    await scene1.createParticleEmitter({
+      effect: ArmSparksParticleEffect,
+      nodeId: armASat,
+      localOffset: [0, 0.2, 0],
+      maxParticles: 1024,
+      rate: 90,
+      startColor: [1.0, 0.65, 0.2, 1.0],
+      endColor: [1.0, 0.15, 0.02, 0.0],
+      startSize: 0.28,
+      endSize: 0.04,
+      minLife: 0.8,
+      maxLife: 1.5,
+      speedMin: 1.2,
+      speedMax: 3.0,
+      drag: 0.6,
+      custom0: [3.0, 0, 0, 0],
+      softDistance: 0.5,
+    });
+
+    // 2) 从移动节点 armATip 沿 3D 贝塞尔弧线飞向移动/可 Reparent 目标 cargoLeaf 的能量粒子
+    await scene1.createParticleEmitter({
+      effect: HomingBezierParticleEffect,
+      nodeId: armATip,
+      targetNodeId: cargoLeaf,
+      maxParticles: 1024,
+      rate: 110,
+      startColor: [0.2, 1.0, 0.8, 1.0],
+      endColor: [0.4, 0.7, 1.0, 0.0],
+      startSize: 0.34,
+      endSize: 0.12,
+      minLife: 0.75,
+      maxLife: 1.15,
+      custom0: [4.5, 2.5, 0, 0],
+      softDistance: 0.45,
+    });
+
     // === Scene 2：独立光照与层级轨道的第二个场景 ===
     const scene2 = await this.createScene({ name: 'Crystal_Orbit_Arena', maxPages: 64 });
     scene2.dirLight.direction = [0.65, -0.75, 0.35];
@@ -311,6 +440,25 @@ export class Engine {
         });
       }
     }
+
+    await scene2.createParticleEmitter({
+      effect: TowerVortexParticleEffect,
+      nodeId: coreTower,
+      targetNodeId: coreTower,
+      localOffset: [0, 0.2, 0],
+      targetOffset: [0, 0.5, 0],
+      maxParticles: 1024,
+      rate: 120,
+      startColor: [0.4, 0.9, 1.0, 0.9],
+      endColor: [0.9, 0.3, 1.0, 0.0],
+      startSize: 0.32,
+      endSize: 0.06,
+      minLife: 1.4,
+      maxLife: 2.4,
+      drag: 0.35,
+      custom0: [5.5, 4.5, 0, 0],
+      softDistance: 0.5,
+    });
 
     this.demo = {
       scene1,
@@ -528,7 +676,7 @@ export class Engine {
     this.hudEl.textContent =
       `LastDance Engine [Scene ${this.activeSceneIdx + 1}/${this.scenes.length}: ${this.activeScene.name}]\n` +
       `Res: ${this.gpu.width}x${this.gpu.height} | FPS: ${this.currentFps} | Cams: ${s.cameraCount} (PIP[P]: ${this.enablePipCamera ? 'ON' : 'OFF'}) | View: ${debugNames[this.renderer.debugMode]}\n` +
-      `Nodes: ${s.activeNodes} | ActivePages: ${s.activePages} | MaxDepth: ${s.maxDepth} | Buckets: ${s.buckets} | PtLights: ${s.pointLights}\n` +
+      `Nodes: ${s.activeNodes} | ActivePages: ${s.activePages} | MaxDepth: ${s.maxDepth} | Buckets: ${s.buckets} | PtLights: ${s.pointLights} | Emitters: ${s.emitterCount ?? 0}\n` +
       extraLine +
       `indirect-first-instance: ${this.gpu.supportsIndirectFirstInstance} | Validation: ${this.gpu.lastError ? this.gpu.lastError : 'OK'}\n` +
       `Controls: Drag=Orbit | Wheel=Zoom | [S]=SwitchScene | [P]=TogglePIP | [R]=Reparent | [A]=AutoReparent | [0-4]=Debug`;
