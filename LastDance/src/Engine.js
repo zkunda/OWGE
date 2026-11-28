@@ -635,12 +635,10 @@ export class Engine {
       ? [this.mainCamera, this.pipCamera]
       : [this.mainCamera];
 
+    this.renderer.beginFrame(timeSec, deltaSec, this.frameId);
     this.renderer.render(
       this.activeScene,
       cameras,
-      timeSec,
-      deltaSec,
-      this.frameId,
       { pipTarget: this.enablePipCamera ? this.pipRenderTarget : null }
     );
 

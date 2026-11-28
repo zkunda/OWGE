@@ -53,6 +53,18 @@ class SceneRenderCache {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
+    this.resetParamsBuffer = device.createBuffer({
+      label: `${scene.name}_ResetIndirectParams`,
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.cullingParamsBuffer = device.createBuffer({
+      label: `${scene.name}_CullingParams`,
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
     this.drawOffsetBuffer = device.createBuffer({
       label: `${scene.name}_DrawOffsetDynamicUniform`,
       size: this.drawOffsetCapacity * DRAW_OFFSET_STRIDE,
@@ -80,10 +92,59 @@ class SceneRenderCache {
     this.cullingGroup2 = null;
     this.dirLightGroup2 = null;
     this.pointLightGroup2 = null;
+
+    // 脏检查与预录制缓存
+    this.lastDispatchTable = null;
+    this.lastResetTotalArgs = -1;
+    this.lastCullingTotalInstances = -1;
+    this.lastCullingActivePages = -1;
+    this.lastCullingShadowMask = -1;
+
+    this.shadowCache = {
+      dirX: NaN,
+      dirY: NaN,
+      dirZ: NaN,
+      shadowExtent: NaN,
+      nx: 0,
+      ny: 0,
+      nz: 0,
+      shadowEye: [0, 0, 0],
+      shadowView: Mat4.create(),
+      shadowProj: Mat4.create(),
+      shadowVP: Mat4.create(),
+      shadowInvVP: Mat4.create(),
+      shadowInvP: Mat4.create(),
+    };
+    this.lastDirLight = {
+      nx: NaN,
+      ny: NaN,
+      nz: NaN,
+      shadowExtent: NaN,
+      colorR: NaN,
+      colorG: NaN,
+      colorB: NaN,
+      intensity: NaN,
+      shadowLayer: -1,
+      shadowBias: NaN,
+      normalBias: NaN,
+    };
+    this.lastPointLightCount = -1;
+
+    this.sortedBuckets = [];
+    this.shadowBundle = null;
+    this.gbufferBundles = [];
+    this.bundlePipelineVersion = -1;
+  }
+
+  invalidateRenderBundles() {
+    this.shadowBundle = null;
+    this.gbufferBundles.length = 0;
   }
 
   dispose() {
     this.activePageIdsBuffer?.destroy();
+    this.resetParamsBuffer?.destroy();
+    this.cullingParamsBuffer?.destroy();
     this.drawOffsetBuffer?.destroy();
     this.dirLightBuffer?.destroy();
     this.pointLightBuffer?.destroy();
@@ -110,8 +171,12 @@ export class DeferredRenderer {
 
     this.debugMode = 0;
     this.pipelineCache = new Map();
+    this.pipelineVersion = 0;
 
     this.engineStaging = EngineUniformSchema.createArray(1);
+    this._frameDeltaSec = 0;
+    this.resetParamsStaging = new Uint32Array(4);
+    this.cullingParamsStaging = new Uint32Array(4);
     this.viewUniformStaging = new ArrayBuffer(MAX_VIEWS * VIEW_UNIFORM_STRIDE);
     this.viewUniformF32 = new Float32Array(this.viewUniformStaging);
     this.viewUniformU32 = new Uint32Array(this.viewUniformStaging);
@@ -244,23 +309,26 @@ export class DeferredRenderer {
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
-    this.resetParamsBuffer = device.createBuffer({
-      label: 'ResetIndirectParams',
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-
-    this.cullingParamsBuffer = device.createBuffer({
-      label: 'CullingParams',
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-
     this.pipRectBuffer = device.createBuffer({
       label: 'PipRectUniform',
       size: 16,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    {
+      const wRatio = 0.28;
+      const hRatio = 0.28;
+      const margin = 0.04;
+      device.queue.writeBuffer(
+        this.pipRectBuffer,
+        0,
+        new Float32Array([
+          1.0 - margin - wRatio * 2,
+          1.0 - margin - hRatio * 2,
+          1.0 - margin,
+          1.0 - margin,
+        ])
+      );
+    }
 
     // 3. 编译管线
     const resetMod = await this.gpu.createShaderModule('ResetIndirectCS', buildResetIndirectWGSL());
@@ -546,7 +614,7 @@ export class DeferredRenderer {
     cache.resetBindGroup = device.createBindGroup({
       layout: this.resetPipeline.getBindGroupLayout(0),
       entries: [
-        { binding: 0, resource: { buffer: this.resetParamsBuffer } },
+        { binding: 0, resource: { buffer: cache.resetParamsBuffer } },
         { binding: 1, resource: { buffer: cache.indirectArgsBuffer } },
       ],
     });
@@ -554,7 +622,7 @@ export class DeferredRenderer {
     cache.cullingGroup2 = device.createBindGroup({
       layout: this.cullingGroup2Layout,
       entries: [
-        { binding: 0, resource: { buffer: this.cullingParamsBuffer } },
+        { binding: 0, resource: { buffer: cache.cullingParamsBuffer } },
         { binding: 1, resource: { buffer: cache.activePageIdsBuffer } },
         { binding: 2, resource: { buffer: scene.pageNodeIdsBuffer } },
         { binding: 3, resource: { buffer: this.frustumsBuffer } },
@@ -580,6 +648,8 @@ export class DeferredRenderer {
         { binding: 1, resource: { buffer: cache.pointLightBuffer } },
       ],
     });
+
+    cache.invalidateRenderBundles();
   }
 
   async _getOrCreateSurfacePipeline(effect, passMode) {
@@ -647,6 +717,7 @@ export class DeferredRenderer {
     }
 
     this.pipelineCache.set(key, pipeline);
+    this.pipelineVersion++;
     return pipeline;
   }
 
@@ -664,6 +735,8 @@ export class DeferredRenderer {
       scene.bucketsDirty = false;
       cache.totalInstancesPerView = 0;
       cache.lastViewCount = viewCount;
+      cache.sortedBuckets = [];
+      cache.invalidateRenderBundles();
       return;
     }
 
@@ -718,6 +791,15 @@ export class DeferredRenderer {
       device.queue.writeBuffer(cache.drawOffsetBuffer, 0, offsetData);
     }
 
+    const mats = this.resources.materials;
+    cache.sortedBuckets = [...buckets].sort((a, b) => {
+      const ea = mats[a.materialId].effect.id;
+      const eb = mats[b.materialId].effect.id;
+      if (ea !== eb) return ea < eb ? -1 : 1;
+      return a.materialId - b.materialId;
+    });
+    cache.invalidateRenderBundles();
+
     cache.bucketBaseOffsets = baseOffsets;
     cache.lastViewCount = viewCount;
     device.queue.writeBuffer(cache.bucketBaseOffsetsBuffer, 0, baseOffsets);
@@ -747,8 +829,29 @@ export class DeferredRenderer {
     Frustum.extractPlanesFromViewProj(planesView, viewProjMat);
   }
 
-  render(scene, camerasInput, timeSec, deltaSec, frameId, options = {}) {
+  /**
+   * 帧首上传 Tier 0 EngineUniforms（全引擎全局唯一，每帧调用 1 次）
+   * @param {number} timeSec
+   * @param {number} deltaSec
+   * @param {number} frameId
+   */
+  beginFrame(timeSec, deltaSec, frameId) {
     const { device } = this.gpu;
+    const { f32, u32, buffer } = this.engineStaging;
+    const fOff = EngineUniformSchema.f32Offsets;
+    const uOff = EngineUniformSchema.u32Offsets;
+
+    this._frameDeltaSec = deltaSec;
+    f32[fOff.time] = timeSec;
+    f32[fOff.deltaTime] = deltaSec;
+    u32[uOff.frameId] = frameId;
+    u32[uOff.debugMode] = this.debugMode;
+    device.queue.writeBuffer(this.engineUniformBuffer, 0, buffer);
+  }
+
+  render(scene, camerasInput, options = {}) {
+    const { device } = this.gpu;
+    const deltaSec = options.deltaSec ?? this._frameDeltaSec;
     const cameras = Array.isArray(camerasInput) ? camerasInput : [camerasInput];
     const shadowViewId = cameras.length;
     const viewCount = cameras.length + 1;
@@ -762,19 +865,7 @@ export class DeferredRenderer {
       this._syncSceneIndirectTemplates(scene, cache, viewCount);
     }
 
-    // 1. 上传 Tier 0 EngineUniforms（全引擎共享）
-    {
-      const { f32, u32, buffer } = this.engineStaging;
-      const fOff = EngineUniformSchema.f32Offsets;
-      const uOff = EngineUniformSchema.u32Offsets;
-      f32[fOff.time] = timeSec;
-      f32[fOff.deltaTime] = deltaSec;
-      u32[uOff.frameId] = frameId;
-      u32[uOff.debugMode] = this.debugMode;
-      device.queue.writeBuffer(this.engineUniformBuffer, 0, buffer);
-    }
-
-    // 2. 写入全部 Camera (0..N-1) 与 Shadow (N) 的视图矩阵与视锥
+    // 1. 写入全部 Camera (0..N-1) 与 Shadow (N) 的视图矩阵与视锥
     for (let i = 0; i < cameras.length; i++) {
       const cam = cameras[i];
       this._writeViewUniform(
@@ -793,29 +884,87 @@ export class DeferredRenderer {
 
     const dirLight = scene.dirLight;
     const dir = dirLight.direction;
-    const dLen = Math.hypot(dir[0], dir[1], dir[2]);
-    const nx = dir[0] / dLen, ny = dir[1] / dLen, nz = dir[2] / dLen;
-    const shadowEye = [-nx * 25, -ny * 25, -nz * 25];
-    const shadowUp = Math.abs(ny) > 0.99 ? [0, 0, 1] : [0, 1, 0];
-    const shadowView = Mat4.lookAt(Mat4.create(), shadowEye, [0, 0, 0], shadowUp);
-    const ext = dirLight.shadowExtent;
-    const shadowProj = Mat4.orthoReversedZ(Mat4.create(), -ext, ext, -ext, ext, 1.0, 60.0);
-    const shadowVP = Mat4.multiply(Mat4.create(), shadowProj, shadowView);
-    const shadowInvVP = Mat4.invert(Mat4.create(), shadowVP);
-    const shadowInvP = Mat4.invert(Mat4.create(), shadowProj);
+    const sc = cache.shadowCache;
+    if (
+      dir[0] !== sc.dirX ||
+      dir[1] !== sc.dirY ||
+      dir[2] !== sc.dirZ ||
+      dirLight.shadowExtent !== sc.shadowExtent
+    ) {
+      const dLen = Math.hypot(dir[0], dir[1], dir[2]) || 1.0;
+      const nx = dir[0] / dLen;
+      const ny = dir[1] / dLen;
+      const nz = dir[2] / dLen;
+      const ext = dirLight.shadowExtent;
 
-    this._writeViewUniform(shadowViewId, shadowView, shadowProj, shadowVP, shadowInvVP, shadowInvP, shadowEye, 1.0, 60.0, true);
+      sc.dirX = dir[0];
+      sc.dirY = dir[1];
+      sc.dirZ = dir[2];
+      sc.shadowExtent = ext;
+      sc.nx = nx;
+      sc.ny = ny;
+      sc.nz = nz;
+      sc.shadowEye[0] = -nx * 25;
+      sc.shadowEye[1] = -ny * 25;
+      sc.shadowEye[2] = -nz * 25;
+      const shadowUp = Math.abs(ny) > 0.99 ? [0, 0, 1] : [0, 1, 0];
+      Mat4.lookAt(sc.shadowView, sc.shadowEye, [0, 0, 0], shadowUp);
+      Mat4.orthoReversedZ(sc.shadowProj, -ext, ext, -ext, ext, 1.0, 60.0);
+      Mat4.multiply(sc.shadowVP, sc.shadowProj, sc.shadowView);
+      Mat4.invert(sc.shadowInvVP, sc.shadowVP);
+      Mat4.invert(sc.shadowInvP, sc.shadowProj);
+    }
+
+    this._writeViewUniform(
+      shadowViewId,
+      sc.shadowView,
+      sc.shadowProj,
+      sc.shadowVP,
+      sc.shadowInvVP,
+      sc.shadowInvP,
+      sc.shadowEye,
+      1.0,
+      60.0,
+      true
+    );
 
     device.queue.writeBuffer(this.viewUniformBuffer, 0, this.viewUniformStaging, 0, viewCount * VIEW_UNIFORM_STRIDE);
     device.queue.writeBuffer(this.frustumsBuffer, 0, this.frustumsStaging.buffer, 0, viewCount * FrustumSchema.byteSize);
 
-    // 上传本 Scene 的方向光
-    {
+    // 仅在方向光参数变化时上传
+    const ld = cache.lastDirLight;
+    if (
+      sc.nx !== ld.nx ||
+      sc.ny !== ld.ny ||
+      sc.nz !== ld.nz ||
+      sc.shadowExtent !== ld.shadowExtent ||
+      dirLight.color[0] !== ld.colorR ||
+      dirLight.color[1] !== ld.colorG ||
+      dirLight.color[2] !== ld.colorB ||
+      dirLight.intensity !== ld.intensity ||
+      dirLight.shadowLayer !== ld.shadowLayer ||
+      dirLight.shadowBias !== ld.shadowBias ||
+      dirLight.normalBias !== ld.normalBias
+    ) {
+      ld.nx = sc.nx;
+      ld.ny = sc.ny;
+      ld.nz = sc.nz;
+      ld.shadowExtent = sc.shadowExtent;
+      ld.colorR = dirLight.color[0];
+      ld.colorG = dirLight.color[1];
+      ld.colorB = dirLight.color[2];
+      ld.intensity = dirLight.intensity;
+      ld.shadowLayer = dirLight.shadowLayer;
+      ld.shadowBias = dirLight.shadowBias;
+      ld.normalBias = dirLight.normalBias;
+
       const { f32, i32, buffer } = this.dirLightStaging;
       const fOff = DirectionalLightSchema.f32Offsets;
       const iOff = DirectionalLightSchema.i32Offsets;
-      f32.set(shadowVP, fOff.lightViewProj);
-      f32.set([nx, ny, nz], fOff.direction);
+      f32.set(sc.shadowVP, fOff.lightViewProj);
+      f32[fOff.direction + 0] = sc.nx;
+      f32[fOff.direction + 1] = sc.ny;
+      f32[fOff.direction + 2] = sc.nz;
       f32[fOff.intensity] = dirLight.intensity;
       f32.set(dirLight.color, fOff.color);
       i32[iOff.shadowLayer] = dirLight.shadowLayer;
@@ -825,7 +974,7 @@ export class DeferredRenderer {
       device.queue.writeBuffer(cache.dirLightBuffer, 0, buffer);
     }
 
-    // 上传本 Scene 的点光源
+    // 仅在点光源数量或属性变化时上传
     const ptCount = scene.pointLights.length;
     if (ptCount > cache.pointLightCapacity) {
       cache.pointLightCapacity = Math.max(cache.pointLightCapacity * 2, ptCount);
@@ -836,6 +985,7 @@ export class DeferredRenderer {
         size: cache.pointLightCapacity * PointLightSchema.byteSize,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
+      cache.lastPointLightCount = -1;
       this._rebuildSceneBindGroups(scene, cache);
     }
     if (ptCount > 0) {
@@ -843,17 +993,44 @@ export class DeferredRenderer {
       const fOff = PointLightSchema.f32Offsets;
       const uOff = PointLightSchema.u32Offsets;
       const stride = PointLightSchema.f32Length;
+      let ptChanged = ptCount !== cache.lastPointLightCount;
+
       for (let i = 0; i < ptCount; i++) {
         const l = scene.pointLights[i];
         const b = i * stride;
-        f32.set(l.color, b + fOff.color);
-        f32[b + fOff.intensity] = l.intensity;
-        f32.set(l.localOffset, b + fOff.localOffset);
-        f32[b + fOff.radius] = l.radius;
-        u32[b + uOff.nodeId] = l.nodeId;
-        u32[b + uOff.flags] = l.flags;
+        const c0 = l.color[0], c1 = l.color[1], c2 = l.color[2];
+        const ox = l.localOffset[0], oy = l.localOffset[1], oz = l.localOffset[2];
+        if (
+          f32[b + fOff.color + 0] !== c0 ||
+          f32[b + fOff.color + 1] !== c1 ||
+          f32[b + fOff.color + 2] !== c2 ||
+          f32[b + fOff.intensity] !== l.intensity ||
+          f32[b + fOff.localOffset + 0] !== ox ||
+          f32[b + fOff.localOffset + 1] !== oy ||
+          f32[b + fOff.localOffset + 2] !== oz ||
+          f32[b + fOff.radius] !== l.radius ||
+          u32[b + uOff.nodeId] !== l.nodeId ||
+          u32[b + uOff.flags] !== l.flags
+        ) {
+          f32[b + fOff.color + 0] = c0;
+          f32[b + fOff.color + 1] = c1;
+          f32[b + fOff.color + 2] = c2;
+          f32[b + fOff.intensity] = l.intensity;
+          f32[b + fOff.localOffset + 0] = ox;
+          f32[b + fOff.localOffset + 1] = oy;
+          f32[b + fOff.localOffset + 2] = oz;
+          f32[b + fOff.radius] = l.radius;
+          u32[b + uOff.nodeId] = l.nodeId;
+          u32[b + uOff.flags] = l.flags;
+          ptChanged = true;
+        }
       }
-      device.queue.writeBuffer(cache.pointLightBuffer, 0, buffer, 0, ptCount * PointLightSchema.byteSize);
+      if (ptChanged) {
+        cache.lastPointLightCount = ptCount;
+        device.queue.writeBuffer(cache.pointLightBuffer, 0, buffer, 0, ptCount * PointLightSchema.byteSize);
+      }
+    } else {
+      cache.lastPointLightCount = 0;
     }
 
     const encoder = device.createCommandEncoder({ label: 'TieredDeferredFrameEncoder' });
@@ -865,17 +1042,37 @@ export class DeferredRenderer {
     const dispatchTable = scene.dispatchTable;
     const activePageCount = dispatchTable.totalActivePages;
 
-    // 4. ResetIndirectPass + One-Pass Multi-Frustum Culling
+    // 4. ResetIndirectPass + One-Pass Multi-Frustum Culling（参数与页表按变化脏上传）
     if (bucketCount > 0 && activePageCount > 0) {
       const totalArgs = viewCount * bucketCount;
       const shadowViewMask = 1 << shadowViewId;
-      device.queue.writeBuffer(this.resetParamsBuffer, 0, new Uint32Array([totalArgs, 0, 0, 0]));
-      device.queue.writeBuffer(cache.activePageIdsBuffer, 0, dispatchTable.packedPageIds);
-      device.queue.writeBuffer(
-        this.cullingParamsBuffer,
-        0,
-        new Uint32Array([cache.totalInstancesPerView, activePageCount, shadowViewMask, 0])
-      );
+
+      if (cache.lastResetTotalArgs !== totalArgs) {
+        cache.lastResetTotalArgs = totalArgs;
+        this.resetParamsStaging[0] = totalArgs;
+        device.queue.writeBuffer(cache.resetParamsBuffer, 0, this.resetParamsStaging);
+      }
+
+      if (cache.lastDispatchTable !== dispatchTable) {
+        cache.lastDispatchTable = dispatchTable;
+        if (dispatchTable.packedPageIds.length > 0) {
+          device.queue.writeBuffer(cache.activePageIdsBuffer, 0, dispatchTable.packedPageIds);
+        }
+      }
+
+      if (
+        cache.lastCullingTotalInstances !== cache.totalInstancesPerView ||
+        cache.lastCullingActivePages !== activePageCount ||
+        cache.lastCullingShadowMask !== shadowViewMask
+      ) {
+        cache.lastCullingTotalInstances = cache.totalInstancesPerView;
+        cache.lastCullingActivePages = activePageCount;
+        cache.lastCullingShadowMask = shadowViewMask;
+        this.cullingParamsStaging[0] = cache.totalInstancesPerView;
+        this.cullingParamsStaging[1] = activePageCount;
+        this.cullingParamsStaging[2] = shadowViewMask;
+        device.queue.writeBuffer(cache.cullingParamsBuffer, 0, this.cullingParamsStaging);
+      }
 
       const resetPass = encoder.beginComputePass({ label: 'ResetIndirectPass' });
       resetPass.setPipeline(this.resetPipeline);
@@ -892,7 +1089,7 @@ export class DeferredRenderer {
       cullPass.end();
     }
 
-    // 5. Shadow Pass（单层，消费 viewId = shadowViewId）
+    // 5. Shadow Pass（单层，消费 viewId = shadowViewId，使用预录 RenderBundle）
     {
       const shadowPass = encoder.beginRenderPass({
         label: 'ShadowPass_Layer0',
@@ -904,7 +1101,10 @@ export class DeferredRenderer {
           depthStoreOp: 'store',
         },
       });
-      this._drawBuckets(scene, cache, shadowPass, shadowViewId, 'shadow');
+      const shadowBundle = this._getOrCreateRenderBundle(scene, cache, shadowViewId, 'shadow');
+      if (shadowBundle) {
+        shadowPass.executeBundles([shadowBundle]);
+      }
       shadowPass.end();
     }
 
@@ -917,7 +1117,7 @@ export class DeferredRenderer {
       const v = gbuf.views;
       const camDynOffset = camIdx * VIEW_UNIFORM_STRIDE;
 
-      // 6a. Thin G-Buffer Geometry Pass
+      // 6a. Thin G-Buffer Geometry Pass（使用预录 RenderBundle）
       const gbufferPass = encoder.beginRenderPass({
         label: `ThinGBufferPass_Cam${camIdx}`,
         colorAttachments: [
@@ -933,7 +1133,10 @@ export class DeferredRenderer {
           depthStoreOp: 'store',
         },
       });
-      this._drawBuckets(scene, cache, gbufferPass, camIdx, 'gbuffer');
+      const gbufferBundle = this._getOrCreateRenderBundle(scene, cache, camIdx, 'gbuffer');
+      if (gbufferBundle) {
+        gbufferPass.executeBundles([gbufferBundle]);
+      }
       gbufferPass.end();
 
       // 6b. Deferred Lighting Pass
@@ -959,8 +1162,7 @@ export class DeferredRenderer {
 
       if (ptCount > 0) {
         lightPass.setPipeline(this.pointLightPipeline);
-        lightPass.setBindGroup(0, this.engineGroup0);
-        lightPass.setBindGroup(1, scene.sharedReadGroup1);
+        // 与 dirLightPipeline 共用 @group(0)/@group(1) 布局，直接延续绑定
         lightPass.setBindGroup(2, cache.pointLightGroup2, [camDynOffset]);
         lightPass.setBindGroup(3, gbuf.pointLightGroup3);
         lightPass.setVertexBuffer(0, this.sphereMesh.vertexBuffer);
@@ -1008,17 +1210,6 @@ export class DeferredRenderer {
 
     // 7. PIP 叠加预览
     if (options.pipTarget && options.pipTarget.view) {
-      const wRatio = 0.28;
-      const hRatio = 0.28;
-      const margin = 0.04;
-      const rect = new Float32Array([
-        1.0 - margin - wRatio * 2,
-        1.0 - margin - hRatio * 2,
-        1.0 - margin,
-        1.0 - margin,
-      ]);
-      device.queue.writeBuffer(this.pipRectBuffer, 0, rect);
-
       if (!this._cachedPipGroup || this._cachedPipView !== options.pipTarget.view) {
         this._cachedPipView = options.pipTarget.view;
         this._cachedPipGroup = device.createBindGroup({
@@ -1060,25 +1251,69 @@ export class DeferredRenderer {
     };
   }
 
-  _drawBuckets(scene, cache, renderPass, viewId, passMode) {
-    const buckets = scene.buckets;
-    const bucketCount = buckets.length;
-    if (bucketCount === 0) return;
+  _getOrCreateRenderBundle(scene, cache, viewId, passMode) {
+    if (cache.bundlePipelineVersion !== this.pipelineVersion) {
+      cache.invalidateRenderBundles();
+      cache.bundlePipelineVersion = this.pipelineVersion;
+    }
 
-    renderPass.setBindGroup(0, this.engineGroup0);
-    renderPass.setBindGroup(1, scene.sharedReadGroup1);
+    if (passMode === 'shadow') {
+      if (cache.shadowBundle) return cache.shadowBundle;
+    } else if (cache.gbufferBundles[viewId]) {
+      return cache.gbufferBundles[viewId];
+    }
 
-    const mats = this.resources.materials;
-    const sorted = [...buckets].sort((a, b) => {
-      const ea = mats[a.materialId].effect.id;
-      const eb = mats[b.materialId].effect.id;
-      if (ea !== eb) return ea < eb ? -1 : 1;
-      return a.materialId - b.materialId;
+    const sorted = cache.sortedBuckets;
+    const bucketCount = scene.buckets.length;
+    if (bucketCount === 0 || sorted.length === 0) return null;
+
+    const { device } = this.gpu;
+    const bundleEncoder = device.createRenderBundleEncoder(
+      passMode === 'shadow'
+        ? {
+            label: `${scene.name}_ShadowBundle_V${viewId}`,
+            colorFormats: [],
+            depthStencilFormat: 'depth32float',
+          }
+        : {
+            label: `${scene.name}_GBufferBundle_V${viewId}`,
+            colorFormats: ['rgba8unorm-srgb', 'rg16float', 'rgba8unorm', 'rgba16float'],
+            depthStencilFormat: 'depth32float',
+          }
+    );
+
+    const drawCount = this._recordBucketDraws(scene, cache, bundleEncoder, viewId, passMode);
+    if (drawCount === 0) return null;
+
+    const bundle = bundleEncoder.finish({
+      label: `${scene.name}_${passMode}Bundle_V${viewId}`,
     });
+    if (passMode === 'shadow') {
+      cache.shadowBundle = bundle;
+    } else {
+      cache.gbufferBundles[viewId] = bundle;
+    }
+    return bundle;
+  }
+
+  _recordBucketDraws(scene, cache, passEncoder, viewId, passMode) {
+    const sorted = cache.sortedBuckets;
+    const bucketCount = scene.buckets.length;
+    if (bucketCount === 0 || sorted.length === 0) return 0;
+
+    passEncoder.setBindGroup(0, this.engineGroup0);
+    passEncoder.setBindGroup(1, scene.sharedReadGroup1);
+
+    const viewDynOffset = viewId * VIEW_UNIFORM_STRIDE;
+    const supportsFirstInst = this.gpu.supportsIndirectFirstInstance;
+    if (supportsFirstInst) {
+      passEncoder.setBindGroup(2, cache.viewDrawGroup2, [viewDynOffset, 0]);
+    }
 
     let lastPipeline = null;
     let lastMaterialId = -1;
-    const viewDynOffset = viewId * VIEW_UNIFORM_STRIDE;
+    let lastMeshId = -1;
+    let drawCount = 0;
 
     for (const b of sorted) {
       if (b.refCount === 0) continue;
@@ -1087,24 +1322,32 @@ export class DeferredRenderer {
       if (!pipeline) continue;
 
       if (pipeline !== lastPipeline) {
-        renderPass.setPipeline(pipeline);
+        passEncoder.setPipeline(pipeline);
         lastPipeline = pipeline;
       }
 
       const argIdx = viewId * bucketCount + b.bucketId;
-      const drawDynOffset = this.gpu.supportsIndirectFirstInstance ? 0 : argIdx * DRAW_OFFSET_STRIDE;
-      renderPass.setBindGroup(2, cache.viewDrawGroup2, [viewDynOffset, drawDynOffset]);
+      if (!supportsFirstInst) {
+        passEncoder.setBindGroup(2, cache.viewDrawGroup2, [viewDynOffset, argIdx * DRAW_OFFSET_STRIDE]);
+      }
 
       if (b.materialId !== lastMaterialId) {
-        renderPass.setBindGroup(3, mat.bindGroup);
+        passEncoder.setBindGroup(3, mat.bindGroup);
         lastMaterialId = b.materialId;
       }
 
-      const mesh = this.resources.meshes[b.meshId];
-      renderPass.setVertexBuffer(0, mesh.vertexBuffer);
-      renderPass.setIndexBuffer(mesh.indexBuffer, mesh.indexFormat);
-      renderPass.drawIndexedIndirect(cache.indirectArgsBuffer, argIdx * 20);
+      if (b.meshId !== lastMeshId) {
+        const mesh = this.resources.meshes[b.meshId];
+        passEncoder.setVertexBuffer(0, mesh.vertexBuffer);
+        passEncoder.setIndexBuffer(mesh.indexBuffer, mesh.indexFormat);
+        lastMeshId = b.meshId;
+      }
+
+      passEncoder.drawIndexedIndirect(cache.indirectArgsBuffer, argIdx * 20);
+      drawCount++;
     }
+
+    return drawCount;
   }
 
   dispose() {
@@ -1115,8 +1358,6 @@ export class DeferredRenderer {
     this.shadowTex?.destroy();
     this.viewUniformBuffer?.destroy();
     this.frustumsBuffer?.destroy();
-    this.resetParamsBuffer?.destroy();
-    this.cullingParamsBuffer?.destroy();
     this.pipRectBuffer?.destroy();
   }
 }

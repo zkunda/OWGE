@@ -25,7 +25,7 @@
 - **每 `Scene` 独立持有**：
   - 独立的 `LevelPageAllocator`、GPU `SceneNode[]` / `PageNodeIds[]` / `LevelPageIds[]` / `NodePatch` 缓冲。
   - 独立的 `DrawBucket = (meshId, materialId)` 分桶与引用计数，以及独立的 `dirLight`、`ambient`、`pointLights`。
-  - 独立的 `SceneRenderCache`（由 `DeferredRenderer` 惰性创建并随 `scene.dispose()` 销毁）：持有该场景专属的 `indirectArgsBuffer`、`visibleInstanceIdsBuffer`、`activePageIdsBuffer`、`pointLightBuffer` 及对应 BindGroup，切换活动场景零重建抖动。
+  - 独立的 `SceneRenderCache`（由 `DeferredRenderer` 惰性创建并随 `scene.dispose()` 销毁）：持有该场景专属的 `indirectArgsBuffer`、`visibleInstanceIdsBuffer`、`activePageIdsBuffer`、`resetParamsBuffer`、`cullingParamsBuffer`、`pointLightBuffer`、对应 BindGroup、排好序的 `sortedBuckets`、脏检查快照及预录 `GPURenderBundle`，切换活动场景零重建抖动。
 
 ### 2.1 统一 `SceneNode[]` 大数组（物理下标即稳定句柄）
 - 在 GPU 上预分配连续的 `SceneNode` Storage Buffer，每个节点一旦分配下标 `nodeId`，**生命周期内位置固定不变**，外部逻辑直接持有 `nodeId` 作为稳定句柄。
@@ -116,7 +116,7 @@
 ### 5.1 固定硬件契约（四层 BindGroup 频率金字塔）
 - **固定顶点输入（4 属性）**：`position (vec3f)`、`normal (vec3f)`、`uv (vec2f)`、`tangent (vec4f)`。
 - **固定四层 BindGroup 分频（禁止自定义 Shader 自行声明 `@group/@binding`，严格控制在 WebGPU 默认 `maxBindGroups = 4` 内）**：
-  - `@group(0)` **Engine Tier**（全引擎全局唯一，每帧更新 1 次）：`uEngine : EngineUniforms`（`time / deltaTime / frameId / debugMode`），全部 `Scene` 与 Pass 共享。
+  - `@group(0)` **Engine Tier**（全引擎全局唯一，每帧由 `Engine` 通过 `renderer.beginFrame()` 在帧首更新 1 次）：`uEngine : EngineUniforms`（`time / deltaTime / frameId / debugMode`），全部 `Scene` 与 Pass 共享。
   - `@group(1)` **Scene Tier**（每个 `Scene` 独享一份，供该场景下所有 `SceneNode`、材质、灯光与后续粒子共享）：`uScene : SceneUniforms`（`sceneTime / sceneDeltaTime / ambient / gravity / windDirAndSpeed / viewCount / bucketCount / activePageCount / pointLightCount / custom0..1`）+ `nodes : array<SceneNode>`（`TransformUpdate` 用读写版 `computeGroup1`，其余 Compute/Render 管线共用只读版 `sharedReadGroup1`）。
   - `@group(2)` **View / Pass Tier**（随视角/Pass 动态切换）：几何阶段为 `uView`（Dynamic Offset）+ `visibleInstanceIds[]` + `uDrawOffset`；Compute 阶段为层级页表或 Culling 输出；光照阶段为 `uCamera`（Dynamic Offset）+ `uDirLight` / `pointLights[]`。
   - `@group(3)` **Material / Target Tier**（随 `DrawBucket` 或相机 GBuffer 切换）：几何阶段为 `uMaterial`（含预留 `custom` 参数）+ 4 张标准 PBR 贴图 + **2 个预留自定义贴图槽 `customTex0`、`customTex1`** + `matSampler`（缺省回退内置 `1×1` 默认纹理）；光照阶段为当前相机的 GBuffer 与 ShadowMap。
@@ -147,10 +147,16 @@
 
 ---
 
-## 6. 材质与渲染分桶策略
+## 6. 材质、渲染分桶与渲染提交优化
 
-- **按材质拆桶绘制**：`DrawBucket = (meshId, materialId)`。同 Mesh 同材质的所有实例合并进同一桶单次 `drawIndexedIndirect`；不同材质拆分为独立桶，在 RenderPass 中按 `(shaderPipelineId, materialId)` 排序遍历以最小化 `setPipeline` 和 `setBindGroup(3)` 切换次数。
+- **按材质拆桶绘制**：`DrawBucket = (meshId, materialId)`。同 Mesh 同材质的所有实例合并进同一桶单次 `drawIndexedIndirect`；不同材质拆分为独立桶，`sortedBuckets` 仅在 `bucketsDirty` 时按 `(effect.id, materialId)` 重排并缓存，以最小化 `setPipeline` 和 `setBindGroup(3)` 切换次数。
 - **零变体贴图缺失兜底**：标准 PBR 材质缺失某张贴图时绑定引擎默认 `1×1` 纹理，保持所有标准 PBR 物体共用同一个 `GBuffer` Pipeline。
+- **`GPURenderBundle` 预录制与冗余绑定消除**：
+  - `ShadowPass` 与各相机 `ThinGBufferPass` 的 `drawIndexedIndirect` 命令序列在 `SceneRenderCache` 中预录为 `GPURenderBundle`（仅在 `bucketsDirty`、`viewCount` 变更、缓冲区扩容或材质管线版本变化时重建），每帧主循环仅调用 `pass.executeBundles([bundle])`。
+  - 支持 `'indirect-first-instance'` 时将 `@group(2)` 绑定提至桶遍历循环外，并对相邻同 `meshId` 去重 `setVertexBuffer` / `setIndexBuffer`；`DeferredLightingPass` 中 `PointLightVolume` 直接延续 `DirectionalLight` 兼容布局的 `@group(0)` / `@group(1)` 绑定。
+- **脏检查上传与零每帧临时分配**：
+  - `beginFrame()` 与 `render()` 解耦，Tier 0 `EngineUniforms` 每帧仅上传 1 次；静态常量（如 `pipRectBuffer`）在初始化时写入。
+  - `resetParamsBuffer` / `cullingParamsBuffer` 归属各 `SceneRenderCache` 并复用预分配 Staging `Uint32Array`；`activePageIdsBuffer`、`dirLightBuffer`（含 Shadow 正交矩阵缓存）与 `pointLightBuffer` 仅在参数或 `dispatchTable` 实际变化时上传。
 
 ---
 
