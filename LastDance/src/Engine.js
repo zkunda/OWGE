@@ -1,0 +1,555 @@
+/**
+ * LastDance 主引擎：
+ * - 支持多 Scene 实例管理与实时切换（`createScene` / `setActiveScene`）
+ * - 支持同帧多 Camera（MainCamera -> SwapChain, PipCamera -> 离屏 RenderTarget）共享单次 Culling 与 Shadow
+ * - 演示：多层父子 Box 移动、旋转、实时 Reparent、多场景切换与双视角画中画
+ */
+
+import { GPUContext } from './rhi/GPUContext.js';
+import { EngineUniformSchema } from './rhi/StructSchema.js';
+import { INVALID_ID } from './scene/LevelPageAllocator.js';
+import { Scene } from './scene/Scene.js';
+import { Camera } from './scene/Camera.js';
+import { RenderTarget } from './render/RenderTarget.js';
+import { ResourceManager, DefaultPBRShader, createBoxMesh } from './render/ResourceManager.js';
+import { DeferredRenderer } from './render/DeferredRenderer.js';
+import { Quat } from './math/Math.js';
+
+const PulseStripeShader = {
+  id: 'pulse_stripe_pbr',
+  alphaMask: false,
+  doubleSided: false,
+  vertex: /* wgsl */ `
+    fn user_vertex(in : VertexInput, node : SceneNode, instanceIdx : u32) -> VertexSurface {
+        var surf = default_vertex(in);
+        let wave = sin(uScene.sceneTime * 4.0 + in.position.y * 6.0) * 0.04;
+        surf.localPos.x += surf.localNormal.x * wave;
+        surf.localPos.z += surf.localNormal.z * wave;
+        return surf;
+    }
+  `,
+  fragment: /* wgsl */ `
+    fn user_fragment(in : VertexOut, mat : MaterialData) -> SurfaceOutput {
+        var surf = default_fragment(in, mat);
+        let band = smoothstep(0.55, 0.95, sin(in.uv.y * 18.0 - uScene.sceneTime * 5.0));
+        surf.emissive = mat.custom0.rgb * band * 2.2;
+        return surf;
+    }
+  `,
+};
+
+export class Engine {
+  /**
+   * @param {HTMLCanvasElement} canvas
+   * @param {HTMLElement | null} hudEl
+   */
+  constructor(canvas, hudEl = null) {
+    this.canvas = canvas;
+    this.hudEl = hudEl;
+    this.gpu = null;
+    this.resources = null;
+    this.renderer = null;
+
+    /** @type {Scene[]} */
+    this.scenes = [];
+    /** @type {Scene | null} */
+    this.activeScene = null;
+    this.activeSceneIdx = 0;
+
+    this.running = false;
+    this.rafId = 0;
+    this.frameId = 1;
+    this.startTime = performance.now();
+    this.lastFrameTime = this.startTime;
+    this.lastFpsTime = this.startTime;
+    this.fpsFrames = 0;
+    this.currentFps = 0;
+
+    // 主轨道相机 & 辅助画中画相机
+    this.yaw = 0.65;
+    this.pitch = 0.48;
+    this.distance = 16.5;
+    this.mainCamera = new Camera({
+      name: 'MainOrbitCamera',
+      fovY: Math.PI / 3,
+      near: 0.1,
+      far: 200.0,
+      target: [0, 1.5, 0],
+    });
+    this.pipRenderTarget = null;
+    this.pipCamera = null;
+    this.enablePipCamera = true;
+
+    this._qTmp = new Float32Array(4);
+    this.demo = {};
+    this.reparentTargetIdx = 0;
+    this.autoReparent = false;
+    this.lastAutoReparentTime = 0;
+  }
+
+  async init() {
+    this.gpu = await GPUContext.create(this.canvas);
+    const { device } = this.gpu;
+
+    this.engineUniformBuffer = device.createBuffer({
+      label: 'Tier0_EngineUniformBuffer',
+      size: EngineUniformSchema.byteSize,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.resources = new ResourceManager(this.gpu);
+    this.resources.init();
+
+    this.renderer = new DeferredRenderer(this.gpu, this.resources);
+    await this.renderer.init(this.engineUniformBuffer);
+
+    this.pipRenderTarget = new RenderTarget(this.gpu, {
+      label: 'PipCamRT',
+      width: 420,
+      height: 260,
+    });
+    this.pipCamera = new Camera({
+      name: 'TopDroneCamera',
+      fovY: Math.PI / 3.2,
+      near: 0.2,
+      far: 150.0,
+      eye: [0, 14, 0.1],
+      target: [0, 1.0, 0],
+      renderTarget: this.pipRenderTarget,
+    });
+
+    await this._buildDemoScenes();
+    await this.renderer.warmUpPipelines();
+
+    this._bindEvents();
+  }
+
+  async createScene(options = {}) {
+    const scene = new Scene(this.gpu, options);
+    await scene.init();
+    this.scenes.push(scene);
+    if (!this.activeScene) {
+      this.activeScene = scene;
+      this.activeSceneIdx = 0;
+    }
+    return scene;
+  }
+
+  setActiveScene(indexOrScene) {
+    if (typeof indexOrScene === 'number') {
+      if (indexOrScene < 0 || indexOrScene >= this.scenes.length) return;
+      this.activeSceneIdx = indexOrScene;
+      this.activeScene = this.scenes[indexOrScene];
+    } else {
+      const idx = this.scenes.indexOf(indexOrScene);
+      if (idx === -1) return;
+      this.activeSceneIdx = idx;
+      this.activeScene = indexOrScene;
+    }
+    this._updateHud();
+  }
+
+  async _buildDemoScenes() {
+    const boxMesh = createBoxMesh(this.resources, 'BoxMesh');
+
+    const floorMat = this.resources.createMaterial({
+      label: 'FloorMat',
+      effect: DefaultPBRShader,
+      baseColor: [0.32, 0.34, 0.38, 1.0],
+      metallic: 0.05,
+      roughness: 0.85,
+    });
+    const armAMat = this.resources.createMaterial({
+      label: 'ArmAMat',
+      effect: DefaultPBRShader,
+      baseColor: [0.85, 0.32, 0.24, 1.0],
+      metallic: 0.2,
+      roughness: 0.4,
+    });
+    const armBMat = this.resources.createMaterial({
+      label: 'ArmBMat',
+      effect: DefaultPBRShader,
+      baseColor: [0.22, 0.65, 0.88, 1.0],
+      metallic: 0.4,
+      roughness: 0.35,
+    });
+    const goldMat = this.resources.createMaterial({
+      label: 'GoldMat',
+      effect: DefaultPBRShader,
+      baseColor: [0.95, 0.78, 0.32, 1.0],
+      metallic: 0.92,
+      roughness: 0.22,
+    });
+    const cargoMat = this.resources.createMaterial({
+      label: 'CargoHookMat',
+      effect: PulseStripeShader,
+      baseColor: [0.24, 0.85, 0.55, 1.0],
+      metallic: 0.3,
+      roughness: 0.35,
+      custom0: [0.2, 1.0, 0.6, 1.0],
+    });
+    const violetPulseMat = this.resources.createMaterial({
+      label: 'VioletPulseMat',
+      effect: PulseStripeShader,
+      baseColor: [0.55, 0.35, 0.95, 1.0],
+      metallic: 0.55,
+      roughness: 0.28,
+      custom0: [0.85, 0.3, 1.0, 1.0],
+    });
+    const pillarMat = this.resources.createMaterial({
+      label: 'PillarMat',
+      effect: DefaultPBRShader,
+      baseColor: [0.68, 0.68, 0.72, 1.0],
+      metallic: 0.1,
+      roughness: 0.6,
+    });
+
+    // === Scene 1：多层父子机械臂 + 实时 Reparent 测试场景 ===
+    const scene1 = await this.createScene({ name: 'Hierarchy_Reparent_Lab', maxPages: 256 });
+    scene1.createMeshNode({
+      mesh: boxMesh,
+      material: floorMat,
+      pos: [0, -0.25, 0],
+      scale: [28, 0.5, 28],
+      castShadow: false,
+    });
+
+    for (let i = 0; i < 16; i++) {
+      const ang = (i / 16) * Math.PI * 2;
+      const r = 10.5;
+      scene1.createMeshNode({
+        mesh: boxMesh,
+        material: i % 2 === 0 ? pillarMat : goldMat,
+        pos: [Math.cos(ang) * r, 0.75, Math.sin(ang) * r],
+        scale: [0.9, 1.5, 0.9],
+      });
+    }
+
+    const armARoot = scene1.createMeshNode({ mesh: boxMesh, material: armAMat, pos: [-3.5, 0.8, 0], scale: [1.6, 1.6, 1.6] });
+    const armAMid = scene1.createMeshNode({ mesh: boxMesh, material: goldMat, parentId: armARoot, pos: [2.2, 1.2, 0], scale: [1.2, 0.6, 0.6] });
+    const armATip = scene1.createMeshNode({ mesh: boxMesh, material: armAMat, parentId: armAMid, pos: [1.5, 0.9, 0], scale: [0.65, 0.65, 0.65] });
+    const armASat = scene1.createMeshNode({ mesh: boxMesh, material: goldMat, parentId: armATip, pos: [0, 1.1, 0], scale: [0.35, 0.35, 0.35] });
+
+    scene1.addPointLight({
+      nodeId: armASat,
+      localOffset: [0, 0.6, 0],
+      color: [1.0, 0.35, 0.2],
+      intensity: 12.0,
+      radius: 7.5,
+    });
+
+    const armBRoot = scene1.createMeshNode({ mesh: boxMesh, material: armBMat, pos: [3.8, 0.8, 0], scale: [1.8, 1.4, 1.8] });
+    const armBSocket = scene1.createMeshNode({ mesh: boxMesh, material: goldMat, parentId: armBRoot, pos: [0, 1.4, 0], scale: [0.9, 0.7, 0.9] });
+
+    const cargoRoot = scene1.createMeshNode({ mesh: boxMesh, material: cargoMat, parentId: armARoot, pos: [0, 1.5, 0], scale: [0.95, 0.95, 0.95] });
+    const cargoMid = scene1.createMeshNode({ mesh: boxMesh, material: cargoMat, parentId: cargoRoot, pos: [1.35, 0.5, 0], scale: [0.6, 0.6, 0.6] });
+    const cargoLeaf = scene1.createMeshNode({ mesh: boxMesh, material: goldMat, parentId: cargoMid, pos: [0.9, 0.4, 0], scale: [0.35, 0.35, 0.35] });
+
+    scene1.addPointLight({
+      nodeId: cargoLeaf,
+      localOffset: [0, 0.4, 0],
+      color: [0.25, 1.0, 0.55],
+      intensity: 10.0,
+      radius: 6.5,
+    });
+
+    scene1.addPointLight({
+      nodeId: INVALID_ID,
+      localOffset: [0, 4.0, 2.5],
+      color: [0.4, 0.65, 1.0],
+      intensity: 8.0,
+      radius: 10.0,
+    });
+
+    // === Scene 2：独立光照与层级轨道的第二个场景 ===
+    const scene2 = await this.createScene({ name: 'Crystal_Orbit_Arena', maxPages: 64 });
+    scene2.dirLight.direction = [0.65, -0.75, 0.35];
+    scene2.dirLight.color = [0.85, 0.92, 1.0];
+    scene2.dirLight.intensity = 2.4;
+    scene2.ambient = { color: [0.15, 0.18, 0.3], intensity: 0.55 };
+
+    scene2.createMeshNode({
+      mesh: boxMesh,
+      material: floorMat,
+      pos: [0, -0.25, 0],
+      scale: [22, 0.5, 22],
+      castShadow: false,
+    });
+
+    const coreTower = scene2.createMeshNode({
+      mesh: boxMesh,
+      material: violetPulseMat,
+      pos: [0, 2.0, 0],
+      scale: [1.6, 4.0, 1.6],
+    });
+
+    const ringNodes = [];
+    for (let i = 0; i < 6; i++) {
+      const ang = (i / 6) * Math.PI * 2;
+      const orbiter = scene2.createMeshNode({
+        mesh: boxMesh,
+        material: i % 2 === 0 ? armBMat : goldMat,
+        parentId: coreTower,
+        pos: [Math.cos(ang) * 4.0, 0.4, Math.sin(ang) * 4.0],
+        scale: [0.75, 0.45, 0.75],
+      });
+      const moon = scene2.createMeshNode({
+        mesh: boxMesh,
+        material: violetPulseMat,
+        parentId: orbiter,
+        pos: [1.1, 0.5, 0],
+        scale: [0.4, 0.4, 0.4],
+      });
+      ringNodes.push({ orbiter, moon });
+      if (i % 2 === 0) {
+        scene2.addPointLight({
+          nodeId: moon,
+          localOffset: [0, 0.3, 0],
+          color: i === 0 ? [0.2, 0.9, 1.0] : [1.0, 0.3, 0.8],
+          intensity: 11.0,
+          radius: 7.0,
+        });
+      }
+    }
+
+    this.demo = {
+      scene1,
+      scene2,
+      armARoot,
+      armAMid,
+      armATip,
+      armASat,
+      armBRoot,
+      armBSocket,
+      cargoRoot,
+      cargoMid,
+      cargoLeaf,
+      coreTower,
+      ringNodes,
+      reparentTargets: [
+        { name: 'ArmA_Root (L0->L1..L3)', id: armARoot, localPos: [0, 1.5, 0] },
+        { name: 'ArmB_Socket (L1->L2..L4)', id: armBSocket, localPos: [0, 1.2, 0] },
+        { name: 'WorldRoot (Root->L0..L2)', id: INVALID_ID, localPos: [0, 2.2, 3.0] },
+      ],
+    };
+  }
+
+  cycleReparent() {
+    if (this.activeScene !== this.demo.scene1) return;
+    this.reparentTargetIdx = (this.reparentTargetIdx + 1) % this.demo.reparentTargets.length;
+    const target = this.demo.reparentTargets[this.reparentTargetIdx];
+    this.demo.scene1.reparent(this.demo.cargoRoot, target.id);
+    this.demo.scene1.setLocalTransform(this.demo.cargoRoot, { pos: target.localPos });
+    this._updateHud();
+  }
+
+  switchScene() {
+    const nextIdx = (this.activeSceneIdx + 1) % this.scenes.length;
+    this.setActiveScene(nextIdx);
+  }
+
+  _bindEvents() {
+    let dragging = false;
+    let lastX = 0;
+    let lastY = 0;
+
+    this.canvas.addEventListener('pointerdown', (e) => {
+      dragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+    });
+    window.addEventListener('pointerup', () => { dragging = false; });
+    window.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      this.yaw -= dx * 0.006;
+      this.pitch = Math.max(-1.45, Math.min(1.45, this.pitch + dy * 0.006));
+    });
+    this.canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      this.distance = Math.max(2.0, Math.min(45.0, this.distance * (1 + e.deltaY * 0.001)));
+    }, { passive: false });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'r' || e.key === 'R') {
+        this.cycleReparent();
+      } else if (e.key === 'a' || e.key === 'A') {
+        this.autoReparent = !this.autoReparent;
+        this._updateHud();
+      } else if (e.key === 's' || e.key === 'S') {
+        this.switchScene();
+      } else if (e.key === 'p' || e.key === 'P') {
+        this.enablePipCamera = !this.enablePipCamera;
+        this._updateHud();
+      } else if (e.key >= '0' && e.key <= '4') {
+        this.renderer.debugMode = Number(e.key);
+        this._updateHud();
+      }
+    });
+
+    window.addEventListener('resize', () => {
+      this.gpu.resize(window.innerWidth, window.innerHeight);
+    });
+  }
+
+  _animateActiveScene(timeSec) {
+    const d = this.demo;
+
+    if (this.activeScene === d.scene1) {
+      const s = d.scene1;
+      s.setLocalTransform(d.armARoot, {
+        pos: [-3.5 + Math.sin(timeSec * 0.8) * 1.4, 0.8, Math.cos(timeSec * 0.6) * 1.2],
+        rot: Quat.fromEulerXYZ(this._qTmp, 0, timeSec * 0.6, 0),
+      });
+      s.setLocalTransform(d.armAMid, {
+        rot: Quat.fromEulerXYZ(this._qTmp, 0, timeSec * 1.2, Math.sin(timeSec * 1.5) * 0.35),
+      });
+      s.setLocalTransform(d.armATip, {
+        rot: Quat.fromEulerXYZ(this._qTmp, timeSec * 1.4, timeSec * 2.0, 0),
+      });
+      s.setLocalTransform(d.armASat, {
+        pos: [Math.cos(timeSec * 3.0) * 0.9, 1.0, Math.sin(timeSec * 3.0) * 0.9],
+        rot: Quat.fromEulerXYZ(this._qTmp, 0, -timeSec * 3.0, 0),
+      });
+      s.setLocalTransform(d.armBRoot, {
+        pos: [3.8, 0.8 + Math.sin(timeSec * 1.3) * 0.45, Math.sin(timeSec * 0.7) * 1.5],
+        rot: Quat.fromEulerXYZ(this._qTmp, 0, -timeSec * 0.7, 0),
+      });
+      s.setLocalTransform(d.armBSocket, {
+        rot: Quat.fromEulerXYZ(this._qTmp, Math.sin(timeSec) * 0.25, timeSec * 1.6, 0),
+      });
+      s.setLocalTransform(d.cargoRoot, {
+        rot: Quat.fromEulerXYZ(this._qTmp, 0, timeSec * 1.1, 0),
+      });
+      s.setLocalTransform(d.cargoMid, {
+        rot: Quat.fromEulerXYZ(this._qTmp, timeSec * 1.8, 0, timeSec * 0.9),
+      });
+
+      if (this.autoReparent && timeSec - this.lastAutoReparentTime > 3.0) {
+        this.lastAutoReparentTime = timeSec;
+        this.cycleReparent();
+      }
+    } else if (this.activeScene === d.scene2) {
+      const s = d.scene2;
+      s.setLocalTransform(d.coreTower, {
+        rot: Quat.fromEulerXYZ(this._qTmp, 0, timeSec * 0.55, 0),
+      });
+      for (let i = 0; i < d.ringNodes.length; i++) {
+        const { orbiter, moon } = d.ringNodes[i];
+        s.setLocalTransform(orbiter, {
+          rot: Quat.fromEulerXYZ(this._qTmp, 0, timeSec * (1.2 + i * 0.2), Math.sin(timeSec + i) * 0.3),
+        });
+        s.setLocalTransform(moon, {
+          rot: Quat.fromEulerXYZ(this._qTmp, timeSec * 2.2, timeSec * 1.5, 0),
+        });
+      }
+    }
+  }
+
+  _updateCameras(timeSec) {
+    const cosP = Math.cos(this.pitch);
+    const t = this.mainCamera.targetPos;
+    this.mainCamera.setLookAt(
+      [
+        t[0] + this.distance * cosP * Math.sin(this.yaw),
+        t[1] + this.distance * Math.sin(this.pitch),
+        t[2] + this.distance * cosP * Math.cos(this.yaw),
+      ],
+      [t[0], t[1], t[2]]
+    );
+    this.mainCamera.updateMatrices(this.gpu.width / this.gpu.height);
+
+    if (this.enablePipCamera && this.pipCamera) {
+      const ang = timeSec * 0.35;
+      this.pipCamera.setLookAt(
+        [Math.cos(ang) * 9.0, 12.5, Math.sin(ang) * 9.0],
+        [0, 1.0, 0]
+      );
+      this.pipCamera.updateMatrices(this.pipRenderTarget.width / this.pipRenderTarget.height);
+    }
+  }
+
+  renderFrame = (now) => {
+    if (!this.running || !this.activeScene) return;
+    this.gpu.resize(window.innerWidth, window.innerHeight);
+
+    const timeSec = (now - this.startTime) * 0.001;
+    const deltaSec = Math.min(0.1, (now - this.lastFrameTime) * 0.001);
+    this.lastFrameTime = now;
+
+    this._animateActiveScene(timeSec);
+    this._updateCameras(timeSec);
+
+    const cameras = this.enablePipCamera
+      ? [this.mainCamera, this.pipCamera]
+      : [this.mainCamera];
+
+    this.renderer.render(
+      this.activeScene,
+      cameras,
+      timeSec,
+      deltaSec,
+      this.frameId,
+      { pipTarget: this.enablePipCamera ? this.pipRenderTarget : null }
+    );
+
+    this.frameId++;
+    this.fpsFrames++;
+    if (now - this.lastFpsTime >= 500) {
+      this.currentFps = Math.round((this.fpsFrames * 1000) / (now - this.lastFpsTime));
+      this.fpsFrames = 0;
+      this.lastFpsTime = now;
+      this._updateHud();
+    }
+
+    this.rafId = requestAnimationFrame(this.renderFrame);
+  };
+
+  _updateHud() {
+    if (!this.hudEl || !this.activeScene) return;
+    const s = this.renderer.lastStats;
+    const d = this.demo;
+    const alloc = this.activeScene.allocator;
+    const debugNames = ['0:Lit(PBR+Vol+Shadow)', '1:Albedo', '2:OctNormal', '3:MR/AO', '4:Depth(RevZ)'];
+
+    let extraLine = '';
+    if (this.activeScene === d.scene1) {
+      const target = d.reparentTargets?.[this.reparentTargetIdx];
+      extraLine =
+        `CargoSubtree (nodeId不变): Root#${d.cargoRoot}(L${alloc.levelOf[d.cargoRoot]}) -> Mid#${d.cargoMid}(L${alloc.levelOf[d.cargoMid]}) -> Leaf#${d.cargoLeaf}(L${alloc.levelOf[d.cargoLeaf]})\n` +
+        `ParentTarget: ${target?.name ?? '-'} | AutoReparent[A]: ${this.autoReparent ? 'ON' : 'OFF'}\n`;
+    } else {
+      extraLine = `OrbitArena: ${d.ringNodes?.length ?? 0} orbiting satellites with local moons\n`;
+    }
+
+    this.hudEl.textContent =
+      `LastDance Engine [Scene ${this.activeSceneIdx + 1}/${this.scenes.length}: ${this.activeScene.name}]\n` +
+      `Res: ${this.gpu.width}x${this.gpu.height} | FPS: ${this.currentFps} | Cams: ${s.cameraCount} (PIP[P]: ${this.enablePipCamera ? 'ON' : 'OFF'}) | View: ${debugNames[this.renderer.debugMode]}\n` +
+      `Nodes: ${s.activeNodes} | ActivePages: ${s.activePages} | MaxDepth: ${s.maxDepth} | Buckets: ${s.buckets} | PtLights: ${s.pointLights}\n` +
+      extraLine +
+      `indirect-first-instance: ${this.gpu.supportsIndirectFirstInstance} | Validation: ${this.gpu.lastError ? this.gpu.lastError : 'OK'}\n` +
+      `Controls: Drag=Orbit | Wheel=Zoom | [S]=SwitchScene | [P]=TogglePIP | [R]=Reparent | [A]=AutoReparent | [0-4]=Debug`;
+  }
+
+  start() {
+    if (this.running) return;
+    this.running = true;
+    this._updateHud();
+    this.rafId = requestAnimationFrame(this.renderFrame);
+  }
+
+  dispose() {
+    this.running = false;
+    if (this.rafId) cancelAnimationFrame(this.rafId);
+    for (const scene of this.scenes) {
+      scene.dispose();
+    }
+    this.pipRenderTarget?.dispose();
+    this.renderer?.dispose();
+    this.resources?.dispose();
+    this.engineUniformBuffer?.destroy();
+  }
+}

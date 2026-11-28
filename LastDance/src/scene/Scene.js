@@ -1,0 +1,567 @@
+/**
+ * Scene：独立的 GPU-Driven 场景实例（引擎支持同时创建并切换多个 Scene）。
+ *
+ * 四层 Uniform/BindGroup 归属：
+ * - @group(1) Scene Tier：每个 Scene 独享自己的 SceneUniforms（sceneTime/gravity/wind/ambient/custom0..1）
+ *   以及 SceneNode[] 存储缓冲，供本场景下所有 SceneNode / 材质 / 灯光 / 粒子共享。
+ *   - computeGroup1：nodes 可读写，供 TransformUpdate Compute Pass 使用
+ *   - sharedReadGroup1：nodes 只读，供 Culling / Geometry / Shadow / Lighting 共享
+ */
+
+import { LevelPageAllocator, INVALID_ID, PAGE_SIZE } from './LevelPageAllocator.js';
+import { SceneUniformSchema, SceneNodeSchema, NodePatchSchema } from '../rhi/StructSchema.js';
+import { getSharedLayouts } from '../rhi/SharedLayouts.js';
+import {
+  buildPatchNodesWGSL,
+  buildTransformUpdateWGSL,
+} from '../shaders/compute/scene_compute.wgsl.js';
+
+export const NODE_FLAG_ACTIVE      = 1 << 0;
+export const NODE_FLAG_VISIBLE     = 1 << 1;
+export const NODE_FLAG_CAST_SHADOW = 1 << 2;
+export const NODE_FLAG_LOCAL_DIRTY = 1 << 3;
+
+const LEVEL_UNIFORM_STRIDE = 256;
+const MAX_LEVELS = 32;
+
+/** @type {WeakMap<import('../rhi/GPUContext.js').GPUContext, Promise<object>>} */
+const sharedPipelineCache = new WeakMap();
+
+async function getSharedScenePipelines(gpu) {
+  let promise = sharedPipelineCache.get(gpu);
+  if (promise) return promise;
+
+  promise = (async () => {
+    const { device } = gpu;
+    const layouts = getSharedLayouts(gpu);
+    const patchModule = await gpu.createShaderModule('PatchNodesCS', buildPatchNodesWGSL());
+    const transformModule = await gpu.createShaderModule('TransformUpdateCS', buildTransformUpdateWGSL());
+
+    const patchPipeline = device.createComputePipeline({
+      label: 'PatchNodesPipeline',
+      layout: 'auto',
+      compute: { module: patchModule, entryPoint: 'cs_patch' },
+    });
+
+    const transformLevelGroup2Layout = device.createBindGroupLayout({
+      label: 'Tier2_TransformLevelGroupLayout',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 16 },
+        },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+
+    const transformPipeline = device.createComputePipeline({
+      label: 'TransformUpdatePipeline',
+      layout: device.createPipelineLayout({
+        label: 'TransformPipelineLayout',
+        bindGroupLayouts: [
+          layouts.engineGroupLayout,
+          layouts.sceneComputeGroup1Layout,
+          transformLevelGroup2Layout,
+        ],
+      }),
+      compute: { module: transformModule, entryPoint: 'cs_transform' },
+    });
+
+    return {
+      patchPipeline,
+      transformPipeline,
+      transformLevelGroup2Layout,
+    };
+  })();
+
+  sharedPipelineCache.set(gpu, promise);
+  return promise;
+}
+
+export class Scene {
+  /**
+   * @param {import('../rhi/GPUContext.js').GPUContext} gpu
+   * @param {{ name?: string, maxPages?: number }} [options]
+   */
+  constructor(gpu, { name = 'Scene', maxPages = 256 } = {}) {
+    this.gpu = gpu;
+    this.name = name;
+    this.allocator = new LevelPageAllocator(maxPages);
+    this.maxPages = maxPages;
+    this.maxNodes = maxPages * PAGE_SIZE;
+
+    this.localPos = new Float32Array(this.maxNodes * 3);
+    this.localRot = new Float32Array(this.maxNodes * 4);
+    this.localScale = new Float32Array(this.maxNodes * 3);
+    this.localBounds = new Float32Array(this.maxNodes * 4);
+    this.flags = new Uint32Array(this.maxNodes);
+    this.meshIds = new Uint32Array(this.maxNodes).fill(INVALID_ID);
+    this.materialIds = new Uint32Array(this.maxNodes).fill(INVALID_ID);
+    this.bucketIds = new Uint32Array(this.maxNodes).fill(INVALID_ID);
+
+    /** @type {Set<number>} */
+    this.dirtyNodes = new Set();
+    this.dispatchTable = null;
+
+    this.buckets = [];
+    this.bucketLookup = new Map();
+    this.bucketsDirty = true;
+
+    // Tier 1: Scene 独享时间、物理环境与自定义全局参数（供全场景节点/材质/粒子共享）
+    this.sceneTime = 0;
+    this.timeScale = 1.0;
+    this.paused = false;
+    this.ambient = {
+      color: [0.22, 0.26, 0.34],
+      intensity: 0.65,
+    };
+    this.gravity = [0.0, -9.81, 0.0];
+    this.wind = [1.0, 0.0, 0.0, 0.4]; // xyz = direction, w = strength
+    this.custom0 = [0.0, 0.0, 0.0, 0.0];
+    this.custom1 = [0.0, 0.0, 0.0, 0.0];
+
+    this.dirLight = {
+      direction: [-0.55, -0.8, -0.45],
+      color: [1.0, 0.96, 0.88],
+      intensity: 3.2,
+      shadowLayer: 0,
+      shadowBias: 0.0015,
+      normalBias: 0.035,
+      shadowExtent: 14,
+    };
+    this.pointLights = [];
+
+    this.sceneUniformStaging = SceneUniformSchema.createArray(1);
+    this._renderCache = null;
+  }
+
+  async init() {
+    const { device } = this.gpu;
+
+    this.sceneUniformBuffer = device.createBuffer({
+      label: `${this.name}_SceneUniforms`,
+      size: SceneUniformSchema.byteSize,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.nodesBuffer = device.createBuffer({
+      label: `${this.name}_SceneNodes`,
+      size: this.maxNodes * SceneNodeSchema.byteSize,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+
+    this.pageNodeIdsBuffer = device.createBuffer({
+      label: `${this.name}_PageNodeIds`,
+      size: this.maxPages * PAGE_SIZE * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+
+    this.levelPageIdsBuffer = device.createBuffer({
+      label: `${this.name}_LevelPageIds`,
+      size: this.maxPages * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+
+    this.levelUniformBuffer = device.createBuffer({
+      label: `${this.name}_LevelDispatchUniform`,
+      size: MAX_LEVELS * LEVEL_UNIFORM_STRIDE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.levelUniformStaging = new Uint32Array((MAX_LEVELS * LEVEL_UNIFORM_STRIDE) >>> 2);
+
+    this.patchCapacity = 1024;
+    this.patchStaging = NodePatchSchema.createArray(this.patchCapacity);
+    this.patchParamsBuffer = device.createBuffer({
+      label: `${this.name}_PatchParams`,
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.patchBuffer = device.createBuffer({
+      label: `${this.name}_NodePatchStorage`,
+      size: this.patchCapacity * NodePatchSchema.byteSize,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+
+    this.nodeVisibilityBuffer = device.createBuffer({
+      label: `${this.name}_NodeVisibility`,
+      size: this.maxNodes * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    });
+
+    this.pipelines = await getSharedScenePipelines(this.gpu);
+    this._rebuildBindGroups();
+  }
+
+  _rebuildBindGroups() {
+    const { device } = this.gpu;
+    const layouts = getSharedLayouts(this.gpu);
+    const { patchPipeline, transformLevelGroup2Layout } = this.pipelines;
+
+    this.patchBindGroup = device.createBindGroup({
+      layout: patchPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.patchParamsBuffer } },
+        { binding: 1, resource: { buffer: this.patchBuffer } },
+        { binding: 2, resource: { buffer: this.nodesBuffer } },
+      ],
+    });
+
+    // @group(1) 读写版（TransformUpdate）
+    this.computeGroup1 = device.createBindGroup({
+      label: `${this.name}_SceneComputeGroup1`,
+      layout: layouts.sceneComputeGroup1Layout,
+      entries: [
+        { binding: 0, resource: { buffer: this.sceneUniformBuffer } },
+        { binding: 1, resource: { buffer: this.nodesBuffer } },
+      ],
+    });
+
+    // @group(1) 只读共享版（Culling / Geometry / Shadow / Lighting / Particle）
+    this.sharedReadGroup1 = device.createBindGroup({
+      label: `${this.name}_SceneSharedReadGroup1`,
+      layout: layouts.sceneReadGroup1Layout,
+      entries: [
+        { binding: 0, resource: { buffer: this.sceneUniformBuffer } },
+        { binding: 1, resource: { buffer: this.nodesBuffer } },
+      ],
+    });
+
+    // @group(2) 层级页表调度
+    this.transformLevelGroup2 = device.createBindGroup({
+      label: `${this.name}_TransformLevelGroup2`,
+      layout: transformLevelGroup2Layout,
+      entries: [
+        { binding: 0, resource: { buffer: this.levelUniformBuffer, offset: 0, size: 16 } },
+        { binding: 1, resource: { buffer: this.levelPageIdsBuffer } },
+        { binding: 2, resource: { buffer: this.pageNodeIdsBuffer } },
+      ],
+    });
+  }
+
+  getOrCreateBucket(meshId, materialId) {
+    const key = `${meshId}:${materialId}`;
+    let bucketId = this.bucketLookup.get(key);
+    if (bucketId !== undefined) return bucketId;
+
+    bucketId = this.buckets.length;
+    this.buckets.push({
+      bucketId,
+      meshId,
+      materialId,
+      refCount: 0,
+    });
+    this.bucketLookup.set(key, bucketId);
+    this.bucketsDirty = true;
+    return bucketId;
+  }
+
+  _addBucketRef(bucketId) {
+    const b = this.buckets[bucketId];
+    if (!b) return;
+    b.refCount++;
+    this.bucketsDirty = true;
+  }
+
+  _removeBucketRef(bucketId) {
+    const b = this.buckets[bucketId];
+    if (!b) return;
+    b.refCount = Math.max(0, b.refCount - 1);
+    this.bucketsDirty = true;
+  }
+
+  createMeshNode({
+    mesh,
+    material,
+    parentId = INVALID_ID,
+    pos = [0, 0, 0],
+    rot = [0, 0, 0, 1],
+    scale = [1, 1, 1],
+    visible = true,
+    castShadow = true,
+  }) {
+    const bucketId = this.getOrCreateBucket(mesh.meshId, material.materialId);
+    return this.createNode({
+      parentId,
+      pos,
+      rot,
+      scale,
+      bounds: mesh.bounds,
+      meshId: mesh.meshId,
+      materialId: material.materialId,
+      bucketId,
+      visible,
+      castShadow,
+    });
+  }
+
+  createNode({
+    parentId = INVALID_ID,
+    pos = [0, 0, 0],
+    rot = [0, 0, 0, 1],
+    scale = [1, 1, 1],
+    bounds = [0, 0, 0, 1],
+    meshId = INVALID_ID,
+    materialId = INVALID_ID,
+    bucketId = INVALID_ID,
+    visible = true,
+    castShadow = true,
+  } = {}) {
+    const nodeId = this.allocator.allocNode(parentId);
+    this.localPos.set(pos, nodeId * 3);
+    this.localRot.set(rot, nodeId * 4);
+    this.localScale.set(scale, nodeId * 3);
+    this.localBounds.set(bounds, nodeId * 4);
+    this.meshIds[nodeId] = meshId;
+    this.materialIds[nodeId] = materialId;
+    this.bucketIds[nodeId] = bucketId;
+
+    if (bucketId !== INVALID_ID) {
+      this._addBucketRef(bucketId);
+    }
+
+    let flags = NODE_FLAG_ACTIVE | NODE_FLAG_LOCAL_DIRTY;
+    if (visible) flags |= NODE_FLAG_VISIBLE;
+    if (castShadow) flags |= NODE_FLAG_CAST_SHADOW;
+    this.flags[nodeId] = flags;
+
+    this.dirtyNodes.add(nodeId);
+    return nodeId;
+  }
+
+  addPointLight(light) {
+    this.pointLights.push({
+      color: light.color || [1, 1, 1],
+      intensity: light.intensity ?? 4.0,
+      localOffset: light.localOffset || [0, 0, 0],
+      radius: light.radius ?? 5.0,
+      nodeId: light.nodeId ?? INVALID_ID,
+      flags: light.flags ?? 1,
+    });
+  }
+
+  setLocalTransform(nodeId, { pos, rot, scale }) {
+    if (!this.allocator.active[nodeId]) return;
+    if (pos) this.localPos.set(pos, nodeId * 3);
+    if (rot) this.localRot.set(rot, nodeId * 4);
+    if (scale) this.localScale.set(scale, nodeId * 3);
+    this.dirtyNodes.add(nodeId);
+  }
+
+  setRenderable(nodeId, { meshId, materialId, bucketId }) {
+    if (!this.allocator.active[nodeId]) return;
+    const oldBucket = this.bucketIds[nodeId];
+    if (bucketId !== undefined && bucketId !== oldBucket) {
+      if (oldBucket !== INVALID_ID) this._removeBucketRef(oldBucket);
+      if (bucketId !== INVALID_ID) this._addBucketRef(bucketId);
+      this.bucketIds[nodeId] = bucketId;
+    }
+    if (meshId !== undefined) this.meshIds[nodeId] = meshId;
+    if (materialId !== undefined) this.materialIds[nodeId] = materialId;
+    this.dirtyNodes.add(nodeId);
+  }
+
+  reparent(nodeId, newParentId = INVALID_ID) {
+    this.allocator.reparent(nodeId, newParentId);
+    this.dirtyNodes.add(nodeId);
+  }
+
+  destroyNode(nodeId) {
+    if (!this.allocator.active[nodeId]) return;
+    const stack = [nodeId];
+    const toZero = [];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      toZero.push(cur);
+      let c = this.allocator.firstChild[cur];
+      while (c !== INVALID_ID) {
+        stack.push(c);
+        c = this.allocator.nextSibling[c];
+      }
+    }
+    this.allocator.freeSubtree(nodeId);
+    for (const id of toZero) {
+      const bId = this.bucketIds[id];
+      if (bId !== INVALID_ID) {
+        this._removeBucketRef(bId);
+      }
+      this.flags[id] = 0;
+      this.meshIds[id] = INVALID_ID;
+      this.materialIds[id] = INVALID_ID;
+      this.bucketIds[id] = INVALID_ID;
+      this.dirtyNodes.add(id);
+    }
+  }
+
+  /**
+   * 上传 SceneUniforms（供全场景共享）并更新页表、补丁与层级矩阵
+   * @param {GPUCommandEncoder} encoder
+   * @param {GPUBindGroup} engineGroup0
+   * @param {number} viewCount
+   * @param {number} deltaSec
+   */
+  encodeUpdate(encoder, engineGroup0, viewCount, deltaSec) {
+    const { device } = this.gpu;
+    const sceneDt = this.paused ? 0.0 : deltaSec * this.timeScale;
+    this.sceneTime += sceneDt;
+
+    for (let p = 0; p < this.maxPages; p++) {
+      const page = this.allocator.pages[p];
+      if (page.dirty) {
+        device.queue.writeBuffer(
+          this.pageNodeIdsBuffer,
+          p * PAGE_SIZE * 4,
+          page.nodeIds
+        );
+        page.dirty = false;
+      }
+    }
+
+    if (this.allocator.dispatchDirty || !this.dispatchTable) {
+      this.dispatchTable = this.allocator.buildDispatchTable();
+      if (this.dispatchTable.packedPageIds.length > 0) {
+        device.queue.writeBuffer(
+          this.levelPageIdsBuffer,
+          0,
+          this.dispatchTable.packedPageIds
+        );
+      }
+
+      const strideU32 = LEVEL_UNIFORM_STRIDE >>> 2;
+      const maxDepth = Math.min(this.dispatchTable.maxDepth, MAX_LEVELS - 1);
+      for (let l = 0; l <= maxDepth; l++) {
+        const base = l * strideU32;
+        this.levelUniformStaging[base + 0] = this.dispatchTable.levelOffsets[l];
+        this.levelUniformStaging[base + 1] = this.dispatchTable.levelCounts[l];
+        this.levelUniformStaging[base + 2] = l;
+        this.levelUniformStaging[base + 3] = 0;
+      }
+      if (maxDepth >= 0) {
+        device.queue.writeBuffer(
+          this.levelUniformBuffer,
+          0,
+          this.levelUniformStaging,
+          0,
+          (maxDepth + 1) * strideU32
+        );
+      }
+    }
+
+    // 写入第二层 SceneUniforms
+    {
+      const { f32, u32, buffer } = this.sceneUniformStaging;
+      const fOff = SceneUniformSchema.f32Offsets;
+      const uOff = SceneUniformSchema.u32Offsets;
+      f32[fOff.sceneTime] = this.sceneTime;
+      f32[fOff.sceneDeltaTime] = sceneDt;
+      f32[fOff.ambientIntensity] = this.ambient.intensity;
+      u32[uOff.viewCount] = viewCount;
+      f32.set(this.ambient.color, fOff.ambientColor);
+      u32[uOff.bucketCount] = this.buckets.length;
+      f32.set(this.gravity, fOff.gravity);
+      u32[uOff.activePageCount] = this.dispatchTable.totalActivePages;
+      f32.set(this.wind, fOff.windDirAndSpeed);
+      f32.set(this.custom0, fOff.custom0);
+      f32.set(this.custom1, fOff.custom1);
+      u32[uOff.pointLightCount] = this.pointLights.length;
+      device.queue.writeBuffer(this.sceneUniformBuffer, 0, buffer);
+    }
+
+    const patchCount = this.dirtyNodes.size;
+    if (patchCount > 0) {
+      if (patchCount > this.patchCapacity) {
+        this.patchCapacity = Math.max(this.patchCapacity * 2, patchCount);
+        this.patchStaging = NodePatchSchema.createArray(this.patchCapacity);
+        this.patchBuffer.destroy();
+        this.patchBuffer = device.createBuffer({
+          label: `${this.name}_NodePatchStorage`,
+          size: this.patchCapacity * NodePatchSchema.byteSize,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        this._rebuildBindGroups();
+      }
+
+      const f32 = this.patchStaging.f32;
+      const u32 = this.patchStaging.u32;
+      const fOff = NodePatchSchema.f32Offsets;
+      const uOff = NodePatchSchema.u32Offsets;
+      const strideF = NodePatchSchema.f32Length;
+
+      let i = 0;
+      for (const nodeId of this.dirtyNodes) {
+        const base = i * strideF;
+        f32[base + fOff.localPos + 0] = this.localPos[nodeId * 3 + 0];
+        f32[base + fOff.localPos + 1] = this.localPos[nodeId * 3 + 1];
+        f32[base + fOff.localPos + 2] = this.localPos[nodeId * 3 + 2];
+        u32[base + uOff.nodeId] = nodeId;
+
+        f32[base + fOff.localRot + 0] = this.localRot[nodeId * 4 + 0];
+        f32[base + fOff.localRot + 1] = this.localRot[nodeId * 4 + 1];
+        f32[base + fOff.localRot + 2] = this.localRot[nodeId * 4 + 2];
+        f32[base + fOff.localRot + 3] = this.localRot[nodeId * 4 + 3];
+
+        f32[base + fOff.localScale + 0] = this.localScale[nodeId * 3 + 0];
+        f32[base + fOff.localScale + 1] = this.localScale[nodeId * 3 + 1];
+        f32[base + fOff.localScale + 2] = this.localScale[nodeId * 3 + 2];
+        u32[base + uOff.parentIndex] = this.allocator.parentOf[nodeId];
+
+        f32[base + fOff.localBounds + 0] = this.localBounds[nodeId * 4 + 0];
+        f32[base + fOff.localBounds + 1] = this.localBounds[nodeId * 4 + 1];
+        f32[base + fOff.localBounds + 2] = this.localBounds[nodeId * 4 + 2];
+        f32[base + fOff.localBounds + 3] = this.localBounds[nodeId * 4 + 3];
+
+        u32[base + uOff.flags] = this.flags[nodeId];
+        u32[base + uOff.meshId] = this.meshIds[nodeId];
+        u32[base + uOff.materialId] = this.materialIds[nodeId];
+        u32[base + uOff.bucketId] = this.bucketIds[nodeId];
+        i++;
+      }
+      this.dirtyNodes.clear();
+
+      device.queue.writeBuffer(this.patchParamsBuffer, 0, new Uint32Array([patchCount, 0, 0, 0]));
+      device.queue.writeBuffer(
+        this.patchBuffer,
+        0,
+        this.patchStaging.buffer,
+        0,
+        patchCount * NodePatchSchema.byteSize
+      );
+
+      const patchPass = encoder.beginComputePass({ label: `${this.name}_PatchNodesPass` });
+      patchPass.setPipeline(this.pipelines.patchPipeline);
+      patchPass.setBindGroup(0, this.patchBindGroup);
+      patchPass.dispatchWorkgroups(Math.ceil(patchCount / 64));
+      patchPass.end();
+    }
+
+    const maxDepth = this.dispatchTable.maxDepth;
+    for (let level = 0; level <= maxDepth; level++) {
+      const pageCount = this.dispatchTable.levelCounts[level];
+      if (pageCount === 0) continue;
+
+      const pass = encoder.beginComputePass({ label: `${this.name}_TransformLevel_${level}` });
+      pass.setPipeline(this.pipelines.transformPipeline);
+      pass.setBindGroup(0, engineGroup0);
+      pass.setBindGroup(1, this.computeGroup1);
+      pass.setBindGroup(2, this.transformLevelGroup2, [level * LEVEL_UNIFORM_STRIDE]);
+      pass.dispatchWorkgroups(pageCount);
+      pass.end();
+    }
+  }
+
+  dispose() {
+    this.sceneUniformBuffer?.destroy();
+    this.nodesBuffer?.destroy();
+    this.pageNodeIdsBuffer?.destroy();
+    this.levelPageIdsBuffer?.destroy();
+    this.levelUniformBuffer?.destroy();
+    this.patchParamsBuffer?.destroy();
+    this.patchBuffer?.destroy();
+    this.nodeVisibilityBuffer?.destroy();
+    if (this._renderCache) {
+      this._renderCache.dispose();
+      this._renderCache = null;
+    }
+  }
+}

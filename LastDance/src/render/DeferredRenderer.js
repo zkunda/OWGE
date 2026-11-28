@@ -1,0 +1,1092 @@
+/**
+ * DeferredRenderer：采用四层 BindGroup 架构的多 Scene + 多 Camera 延迟渲染器。
+ *
+ * - @group(0): Engine Tier   (uEngine)
+ * - @group(1): Scene Tier    (uScene, nodes[]) —— 由各 Scene 独立持有
+ * - @group(2): View/Pass Tier (uView, visibleInstanceIds, uDrawOffset / uDirLight / pointLights)
+ * - @group(3): Material / Target Tier (uMaterial+贴图 / GBuffer+Shadow)
+ */
+
+import {
+  EngineUniformSchema,
+  ViewUniformSchema,
+  FrustumSchema,
+  DirectionalLightSchema,
+  PointLightSchema,
+} from '../rhi/StructSchema.js';
+import { getSharedLayouts } from '../rhi/SharedLayouts.js';
+import { ShaderAssembler } from './ShaderAssembler.js';
+import { createSphereMesh } from './ResourceManager.js';
+import { GBuffer } from './GBuffer.js';
+import {
+  buildResetIndirectWGSL,
+  buildCullingWGSL,
+} from '../shaders/compute/scene_compute.wgsl.js';
+import {
+  buildDirectionalLightingWGSL,
+  buildPointLightVolumeWGSL,
+  buildPostProcessWGSL,
+  buildPipOverlayWGSL,
+} from '../shaders/render/lighting_post.wgsl.js';
+import { Mat4, Frustum } from '../math/Math.js';
+
+const VIEW_UNIFORM_STRIDE = 512; // >= ViewUniformSchema.byteSize (352) 且 256 对齐
+const DRAW_OFFSET_STRIDE = 256;
+const MAX_VIEWS = 8;
+
+class SceneRenderCache {
+  constructor(device, scene) {
+    this.device = device;
+    this.scene = scene;
+    this.bucketBaseOffsets = new Uint32Array(0);
+    this.totalInstancesPerView = 0;
+    this.indirectCapacityArgs = 0;
+    this.visibleCapacity = 0;
+    this.drawOffsetCapacity = 256;
+    this.pointLightCapacity = 32;
+    this.lastViewCount = 0;
+    this.pointLightStaging = PointLightSchema.createArray(this.pointLightCapacity);
+
+    this.activePageIdsBuffer = device.createBuffer({
+      label: `${scene.name}_ActivePageIds`,
+      size: scene.maxPages * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+
+    this.drawOffsetBuffer = device.createBuffer({
+      label: `${scene.name}_DrawOffsetDynamicUniform`,
+      size: this.drawOffsetCapacity * DRAW_OFFSET_STRIDE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.dirLightBuffer = device.createBuffer({
+      label: `${scene.name}_DirectionalLight`,
+      size: DirectionalLightSchema.byteSize,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.pointLightBuffer = device.createBuffer({
+      label: `${scene.name}_PointLights`,
+      size: this.pointLightCapacity * PointLightSchema.byteSize,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+
+    this.indirectArgsBuffer = null;
+    this.bucketBaseOffsetsBuffer = null;
+    this.visibleInstanceIdsBuffer = null;
+
+    this.viewDrawGroup2 = null;
+    this.resetBindGroup = null;
+    this.cullingGroup2 = null;
+    this.dirLightGroup2 = null;
+    this.pointLightGroup2 = null;
+  }
+
+  dispose() {
+    this.activePageIdsBuffer?.destroy();
+    this.drawOffsetBuffer?.destroy();
+    this.dirLightBuffer?.destroy();
+    this.pointLightBuffer?.destroy();
+    this.indirectArgsBuffer?.destroy();
+    this.bucketBaseOffsetsBuffer?.destroy();
+    this.visibleInstanceIdsBuffer?.destroy();
+  }
+}
+
+export class DeferredRenderer {
+  /**
+   * @param {import('../rhi/GPUContext.js').GPUContext} gpu
+   * @param {import('./ResourceManager.js').ResourceManager} resources
+   */
+  constructor(gpu, resources) {
+    this.gpu = gpu;
+    this.resources = resources;
+    this.shadowSize = 2048;
+
+    this.mainGBuffer = new GBuffer(gpu, 'Main');
+    /** @type {WeakMap<import('./RenderTarget.js').RenderTarget, GBuffer>} */
+    this.rtGBuffers = new WeakMap();
+    this._allRtGBuffers = [];
+
+    this.debugMode = 0;
+    this.pipelineCache = new Map();
+
+    this.engineStaging = EngineUniformSchema.createArray(1);
+    this.viewUniformStaging = new ArrayBuffer(MAX_VIEWS * VIEW_UNIFORM_STRIDE);
+    this.viewUniformF32 = new Float32Array(this.viewUniformStaging);
+    this.viewUniformU32 = new Uint32Array(this.viewUniformStaging);
+    this.frustumsStaging = FrustumSchema.createArray(MAX_VIEWS);
+    this.dirLightStaging = DirectionalLightSchema.createArray(1);
+
+    this.lastStats = {
+      sceneName: '',
+      activeNodes: 0,
+      activePages: 0,
+      maxDepth: -1,
+      buckets: 0,
+      pointLights: 0,
+      cameraCount: 1,
+    };
+  }
+
+  async init(engineUniformBuffer) {
+    const { device } = this.gpu;
+    this.engineUniformBuffer = engineUniformBuffer;
+    this.layouts = getSharedLayouts(this.gpu);
+    this.mainGBuffer.resize(this.gpu.width, this.gpu.height);
+
+    // 单层 Shadow Map 纹理（同帧跨相机共享）
+    this.shadowTex = device.createTexture({
+      label: 'ShadowMapArray',
+      size: [this.shadowSize, this.shadowSize, 1],
+      format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    this.shadowLayerView = this.shadowTex.createView({
+      label: 'ShadowLayer0_RenderView',
+      dimension: '2d',
+      baseArrayLayer: 0,
+      arrayLayerCount: 1,
+    });
+    this.shadowArrayView = this.shadowTex.createView({
+      label: 'ShadowArray_SampleView',
+      dimension: '2d-array',
+      baseArrayLayer: 0,
+      arrayLayerCount: 1,
+    });
+
+    this.sphereMesh = createSphereMesh(this.resources, 'LightVolumeSphere', 10, 16);
+
+    // 1. 构建 4 层显式 BindGroupLayouts & PipelineLayouts
+    this.geometryPipelineLayout = device.createPipelineLayout({
+      label: 'SharedGeometryPipelineLayout',
+      bindGroupLayouts: [
+        this.layouts.engineGroupLayout,
+        this.layouts.sceneReadGroup1Layout,
+        this.layouts.viewDrawGroup2Layout,
+        this.layouts.materialGroup3Layout,
+      ],
+    });
+
+    this.cullingGroup2Layout = device.createBindGroupLayout({
+      label: 'Tier2_CullingGroupLayout',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+
+    this.dirLightGroup2Layout = device.createBindGroupLayout({
+      label: 'Tier2_DirLightGroupLayout',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: ViewUniformSchema.byteSize } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      ],
+    });
+
+    this.dirLightGroup3Layout = device.createBindGroupLayout({
+      label: 'Tier3_DirLightGBufferLayout',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth', viewDimension: '2d-array' } },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
+      ],
+    });
+
+    this.pointLightGroup2Layout = device.createBindGroupLayout({
+      label: 'Tier2_PointLightGroupLayout',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: ViewUniformSchema.byteSize } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      ],
+    });
+
+    this.pointLightGroup3Layout = device.createBindGroupLayout({
+      label: 'Tier3_PointLightGBufferLayout',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+      ],
+    });
+
+    this.postGroup1Layout = device.createBindGroupLayout({
+      label: 'Tier1_PostGBufferLayout',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
+      ],
+    });
+
+    // 2. 全局缓冲
+    this.viewUniformBuffer = device.createBuffer({
+      label: 'ViewsDynamicUniform',
+      size: MAX_VIEWS * VIEW_UNIFORM_STRIDE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.frustumsBuffer = device.createBuffer({
+      label: 'FrustumsBuffer',
+      size: MAX_VIEWS * FrustumSchema.byteSize,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+
+    this.resetParamsBuffer = device.createBuffer({
+      label: 'ResetIndirectParams',
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.cullingParamsBuffer = device.createBuffer({
+      label: 'CullingParams',
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.pipRectBuffer = device.createBuffer({
+      label: 'PipRectUniform',
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    // 3. 编译管线
+    const resetMod = await this.gpu.createShaderModule('ResetIndirectCS', buildResetIndirectWGSL());
+    const cullMod = await this.gpu.createShaderModule('CullingCS', buildCullingWGSL());
+    const dirLightMod = await this.gpu.createShaderModule('DirLightFS', buildDirectionalLightingWGSL());
+    const pointLightMod = await this.gpu.createShaderModule('PointLightVolume', buildPointLightVolumeWGSL());
+    const isSrgbSwapchain = this.gpu.presentationFormat.endsWith('-srgb');
+    const postMod = await this.gpu.createShaderModule('PostProcess', buildPostProcessWGSL(isSrgbSwapchain));
+    const pipMod = await this.gpu.createShaderModule('PipOverlay', buildPipOverlayWGSL());
+
+    this.resetPipeline = device.createComputePipeline({
+      label: 'ResetIndirectPipeline',
+      layout: 'auto',
+      compute: { module: resetMod, entryPoint: 'cs_reset_indirect' },
+    });
+
+    this.cullingPipeline = device.createComputePipeline({
+      label: 'MultiFrustumCullingPipeline',
+      layout: device.createPipelineLayout({
+        label: 'CullingPipelineLayout',
+        bindGroupLayouts: [
+          this.layouts.engineGroupLayout,
+          this.layouts.sceneReadGroup1Layout,
+          this.cullingGroup2Layout,
+        ],
+      }),
+      compute: { module: cullMod, entryPoint: 'cs_cull' },
+    });
+
+    this.shadowCmpSampler = device.createSampler({
+      label: 'ShadowCompareSamplerReversedZ',
+      compare: 'greater-equal',
+      magFilter: 'linear',
+      minFilter: 'linear',
+    });
+
+    this.pipSampler = device.createSampler({
+      label: 'PipOverlaySampler',
+      magFilter: 'linear',
+      minFilter: 'linear',
+    });
+
+    this.dirLightPipeline = device.createRenderPipeline({
+      label: 'DirectionalLightPipeline',
+      layout: device.createPipelineLayout({
+        label: 'DirLightPipelineLayout',
+        bindGroupLayouts: [
+          this.layouts.engineGroupLayout,
+          this.layouts.sceneReadGroup1Layout,
+          this.dirLightGroup2Layout,
+          this.dirLightGroup3Layout,
+        ],
+      }),
+      vertex: { module: dirLightMod, entryPoint: 'vs_fullscreen' },
+      fragment: {
+        module: dirLightMod,
+        entryPoint: 'fs_dir_lighting',
+        targets: [{
+          format: 'rgba16float',
+          blend: {
+            color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+            alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+          },
+        }],
+      },
+      primitive: { topology: 'triangle-list' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'always',
+      },
+    });
+
+    this.pointLightPipeline = device.createRenderPipeline({
+      label: 'PointLightVolumePipeline',
+      layout: device.createPipelineLayout({
+        label: 'PointLightPipelineLayout',
+        bindGroupLayouts: [
+          this.layouts.engineGroupLayout,
+          this.layouts.sceneReadGroup1Layout,
+          this.pointLightGroup2Layout,
+          this.pointLightGroup3Layout,
+        ],
+      }),
+      vertex: {
+        module: pointLightMod,
+        entryPoint: 'vs_light_volume',
+        buffers: [{
+          arrayStride: 48,
+          attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+        }],
+      },
+      fragment: {
+        module: pointLightMod,
+        entryPoint: 'fs_light_volume',
+        targets: [{
+          format: 'rgba16float',
+          blend: {
+            color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+            alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+          },
+        }],
+      },
+      primitive: {
+        topology: 'triangle-list',
+        cullMode: 'front',
+      },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'less-equal',
+      },
+    });
+
+    this.postPipeline = device.createRenderPipeline({
+      label: 'PostProcessPipeline',
+      layout: device.createPipelineLayout({
+        label: 'PostProcessPipelineLayout',
+        bindGroupLayouts: [
+          this.layouts.engineGroupLayout,
+          this.postGroup1Layout,
+        ],
+      }),
+      vertex: { module: postMod, entryPoint: 'vs_post' },
+      fragment: {
+        module: postMod,
+        entryPoint: 'fs_post',
+        targets: [{ format: this.gpu.presentationFormat }],
+      },
+      primitive: { topology: 'triangle-list' },
+    });
+
+    this.pipPipeline = device.createRenderPipeline({
+      label: 'PipOverlayPipeline',
+      layout: 'auto',
+      vertex: { module: pipMod, entryPoint: 'vs_pip' },
+      fragment: {
+        module: pipMod,
+        entryPoint: 'fs_pip',
+        targets: [{ format: this.gpu.presentationFormat }],
+      },
+      primitive: { topology: 'triangle-list' },
+    });
+
+    // Tier 0: 全引擎唯一全局 BindGroup
+    this.engineGroup0 = device.createBindGroup({
+      label: 'Tier0_EngineBindGroup',
+      layout: this.layouts.engineGroupLayout,
+      entries: [{ binding: 0, resource: { buffer: this.engineUniformBuffer } }],
+    });
+
+    this._ensureGBufferBindGroups(this.mainGBuffer);
+  }
+
+  _getSceneCache(scene) {
+    if (!scene._renderCache) {
+      const cache = new SceneRenderCache(this.gpu.device, scene);
+      scene._renderCache = cache;
+      this._ensureSceneIndirectCapacity(scene, cache, 32, 256);
+    }
+    return scene._renderCache;
+  }
+
+  _getCameraGBuffer(camera) {
+    if (!camera.renderTarget) {
+      this.mainGBuffer.resize(this.gpu.width, this.gpu.height);
+      this._ensureGBufferBindGroups(this.mainGBuffer);
+      return this.mainGBuffer;
+    }
+
+    const rt = camera.renderTarget;
+    let gbuf = this.rtGBuffers.get(rt);
+    if (!gbuf) {
+      gbuf = new GBuffer(this.gpu, `RT_${rt.label}`);
+      this.rtGBuffers.set(rt, gbuf);
+      this._allRtGBuffers.push(gbuf);
+    }
+    gbuf.resize(rt.width, rt.height);
+    this._ensureGBufferBindGroups(gbuf);
+    return gbuf;
+  }
+
+  _ensureGBufferBindGroups(gbuf) {
+    if (gbuf.dirLightGroup3 && gbuf.pointLightGroup3 && gbuf.postGroup1) {
+      return;
+    }
+    const { device } = this.gpu;
+    const v = gbuf.views;
+
+    gbuf.dirLightGroup3 = device.createBindGroup({
+      layout: this.dirLightGroup3Layout,
+      entries: [
+        { binding: 0, resource: v.rt0 },
+        { binding: 1, resource: v.rt1 },
+        { binding: 2, resource: v.rt2 },
+        { binding: 3, resource: v.depth },
+        { binding: 4, resource: this.shadowArrayView },
+        { binding: 5, resource: this.shadowCmpSampler },
+      ],
+    });
+
+    gbuf.pointLightGroup3 = device.createBindGroup({
+      layout: this.pointLightGroup3Layout,
+      entries: [
+        { binding: 0, resource: v.rt0 },
+        { binding: 1, resource: v.rt1 },
+        { binding: 2, resource: v.rt2 },
+        { binding: 3, resource: v.depth },
+      ],
+    });
+
+    gbuf.postGroup1 = device.createBindGroup({
+      layout: this.postGroup1Layout,
+      entries: [
+        { binding: 0, resource: v.hdr },
+        { binding: 1, resource: v.rt0 },
+        { binding: 2, resource: v.rt1 },
+        { binding: 3, resource: v.rt2 },
+        { binding: 4, resource: v.depth },
+      ],
+    });
+  }
+
+  _ensureSceneIndirectCapacity(scene, cache, requiredArgs, requiredVisibleIds) {
+    const { device } = this.gpu;
+    let reallocated = false;
+
+    if (requiredArgs > cache.indirectCapacityArgs) {
+      cache.indirectCapacityArgs = Math.max(32, requiredArgs * 2);
+      cache.indirectArgsBuffer?.destroy();
+      cache.indirectArgsBuffer = device.createBuffer({
+        label: `${scene.name}_IndirectDrawArgs`,
+        size: cache.indirectCapacityArgs * 20,
+        usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+      });
+
+      cache.bucketBaseOffsetsBuffer?.destroy();
+      cache.bucketBaseOffsetsBuffer = device.createBuffer({
+        label: `${scene.name}_BucketBaseOffsets`,
+        size: Math.max(16, cache.indirectCapacityArgs * 4),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      reallocated = true;
+    }
+
+    if (requiredVisibleIds > cache.visibleCapacity) {
+      cache.visibleCapacity = Math.max(256, requiredVisibleIds * 2);
+      cache.visibleInstanceIdsBuffer?.destroy();
+      cache.visibleInstanceIdsBuffer = device.createBuffer({
+        label: `${scene.name}_VisibleInstanceIds`,
+        size: cache.visibleCapacity * 4,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+      });
+      reallocated = true;
+    }
+
+    if (reallocated) {
+      this._rebuildSceneBindGroups(scene, cache);
+    }
+  }
+
+  _rebuildSceneBindGroups(scene, cache) {
+    const { device } = this.gpu;
+
+    cache.viewDrawGroup2 = device.createBindGroup({
+      label: `${scene.name}_ViewDrawGroup2`,
+      layout: this.layouts.viewDrawGroup2Layout,
+      entries: [
+        { binding: 0, resource: { buffer: this.viewUniformBuffer, offset: 0, size: ViewUniformSchema.byteSize } },
+        { binding: 1, resource: { buffer: cache.visibleInstanceIdsBuffer } },
+        { binding: 2, resource: { buffer: cache.drawOffsetBuffer, offset: 0, size: 16 } },
+      ],
+    });
+
+    cache.resetBindGroup = device.createBindGroup({
+      layout: this.resetPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.resetParamsBuffer } },
+        { binding: 1, resource: { buffer: cache.indirectArgsBuffer } },
+      ],
+    });
+
+    cache.cullingGroup2 = device.createBindGroup({
+      layout: this.cullingGroup2Layout,
+      entries: [
+        { binding: 0, resource: { buffer: this.cullingParamsBuffer } },
+        { binding: 1, resource: { buffer: cache.activePageIdsBuffer } },
+        { binding: 2, resource: { buffer: scene.pageNodeIdsBuffer } },
+        { binding: 3, resource: { buffer: this.frustumsBuffer } },
+        { binding: 4, resource: { buffer: cache.bucketBaseOffsetsBuffer } },
+        { binding: 5, resource: { buffer: cache.indirectArgsBuffer } },
+        { binding: 6, resource: { buffer: cache.visibleInstanceIdsBuffer } },
+        { binding: 7, resource: { buffer: scene.nodeVisibilityBuffer } },
+      ],
+    });
+
+    cache.dirLightGroup2 = device.createBindGroup({
+      layout: this.dirLightGroup2Layout,
+      entries: [
+        { binding: 0, resource: { buffer: this.viewUniformBuffer, offset: 0, size: ViewUniformSchema.byteSize } },
+        { binding: 1, resource: { buffer: cache.dirLightBuffer } },
+      ],
+    });
+
+    cache.pointLightGroup2 = device.createBindGroup({
+      layout: this.pointLightGroup2Layout,
+      entries: [
+        { binding: 0, resource: { buffer: this.viewUniformBuffer, offset: 0, size: ViewUniformSchema.byteSize } },
+        { binding: 1, resource: { buffer: cache.pointLightBuffer } },
+      ],
+    });
+  }
+
+  async _getOrCreateSurfacePipeline(effect, passMode) {
+    const key = `${effect.id}:${passMode}`;
+    if (this.pipelineCache.has(key)) {
+      return this.pipelineCache.get(key);
+    }
+
+    const { device } = this.gpu;
+    const assembled = ShaderAssembler.buildSurfaceShader(
+      effect,
+      passMode,
+      this.gpu.supportsIndirectFirstInstance
+    );
+    const module = await this.gpu.createShaderModule(key, assembled.code, assembled.sections);
+
+    const vertexBuffers = [{
+      arrayStride: 48,
+      attributes: [
+        { shaderLocation: 0, offset: 0, format: 'float32x3' },
+        { shaderLocation: 1, offset: 12, format: 'float32x3' },
+        { shaderLocation: 2, offset: 24, format: 'float32x2' },
+        { shaderLocation: 3, offset: 32, format: 'float32x4' },
+      ],
+    }];
+
+    const cullMode = effect.doubleSided ? 'none' : 'back';
+    let pipeline;
+
+    if (passMode === 'gbuffer') {
+      pipeline = device.createRenderPipeline({
+        label: `GBuffer_${effect.id}`,
+        layout: this.geometryPipelineLayout,
+        vertex: { module, entryPoint: 'vs_main', buffers: vertexBuffers },
+        fragment: {
+          module,
+          entryPoint: 'fs_main',
+          targets: [
+            { format: 'rgba8unorm-srgb' },
+            { format: 'rg16float' },
+            { format: 'rgba8unorm' },
+            { format: 'rgba16float' },
+          ],
+        },
+        primitive: { topology: 'triangle-list', cullMode },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: true,
+          depthCompare: 'greater',
+        },
+      });
+    } else {
+      pipeline = device.createRenderPipeline({
+        label: `Shadow_${effect.id}`,
+        layout: this.geometryPipelineLayout,
+        vertex: { module, entryPoint: 'vs_main', buffers: vertexBuffers },
+        fragment: effect.alphaMask ? { module, entryPoint: 'fs_shadow', targets: [] } : undefined,
+        primitive: { topology: 'triangle-list', cullMode },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: true,
+          depthCompare: 'greater',
+        },
+      });
+    }
+
+    this.pipelineCache.set(key, pipeline);
+    return pipeline;
+  }
+
+  async warmUpPipelines() {
+    for (const mat of this.resources.materials) {
+      await this._getOrCreateSurfacePipeline(mat.effect, 'gbuffer');
+      await this._getOrCreateSurfacePipeline(mat.effect, 'shadow');
+    }
+  }
+
+  _syncSceneIndirectTemplates(scene, cache, viewCount) {
+    const buckets = scene.buckets;
+    const bucketCount = buckets.length;
+    if (bucketCount === 0) {
+      scene.bucketsDirty = false;
+      cache.totalInstancesPerView = 0;
+      cache.lastViewCount = viewCount;
+      return;
+    }
+
+    let totalInstances = 0;
+    const baseOffsets = new Uint32Array(bucketCount);
+    for (let b = 0; b < bucketCount; b++) {
+      baseOffsets[b] = totalInstances;
+      totalInstances += buckets[b].refCount;
+    }
+    cache.totalInstancesPerView = totalInstances;
+
+    const totalArgs = viewCount * bucketCount;
+    const neededVisible = Math.max(1, viewCount * totalInstances);
+    this._ensureSceneIndirectCapacity(scene, cache, totalArgs, neededVisible);
+
+    const { device } = this.gpu;
+    const argsData = new Uint32Array(totalArgs * 5);
+    for (let v = 0; v < viewCount; v++) {
+      for (let b = 0; b < bucketCount; b++) {
+        const argIdx = v * bucketCount + b;
+        const mesh = this.resources.meshes[buckets[b].meshId];
+        const firstInst = v * totalInstances + baseOffsets[b];
+        const base = argIdx * 5;
+        argsData[base + 0] = mesh.indexCount;
+        argsData[base + 1] = 0;
+        argsData[base + 2] = 0;
+        argsData[base + 3] = 0;
+        argsData[base + 4] = this.gpu.supportsIndirectFirstInstance ? firstInst : 0;
+      }
+    }
+
+    if (!this.gpu.supportsIndirectFirstInstance && totalArgs > cache.drawOffsetCapacity) {
+      cache.drawOffsetCapacity = totalArgs * 2;
+      cache.drawOffsetBuffer.destroy();
+      cache.drawOffsetBuffer = device.createBuffer({
+        label: `${scene.name}_DrawOffsetDynamicUniform`,
+        size: cache.drawOffsetCapacity * DRAW_OFFSET_STRIDE,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      this._rebuildSceneBindGroups(scene, cache);
+    }
+
+    if (!this.gpu.supportsIndirectFirstInstance) {
+      const offsetData = new Uint32Array((totalArgs * DRAW_OFFSET_STRIDE) >>> 2);
+      const strideU32 = DRAW_OFFSET_STRIDE >>> 2;
+      for (let v = 0; v < viewCount; v++) {
+        for (let b = 0; b < bucketCount; b++) {
+          const argIdx = v * bucketCount + b;
+          offsetData[argIdx * strideU32] = v * totalInstances + baseOffsets[b];
+        }
+      }
+      device.queue.writeBuffer(cache.drawOffsetBuffer, 0, offsetData);
+    }
+
+    cache.bucketBaseOffsets = baseOffsets;
+    cache.lastViewCount = viewCount;
+    device.queue.writeBuffer(cache.bucketBaseOffsetsBuffer, 0, baseOffsets);
+    device.queue.writeBuffer(cache.indirectArgsBuffer, 0, argsData);
+    scene.bucketsDirty = false;
+  }
+
+  _writeViewUniform(viewId, viewMat, projMat, viewProjMat, invViewProjMat, invProjMat, pos, near, far, isShadow) {
+    const strideF = VIEW_UNIFORM_STRIDE >>> 2;
+    const base = viewId * strideF;
+    const fOff = ViewUniformSchema.f32Offsets;
+    const uOff = ViewUniformSchema.u32Offsets;
+
+    this.viewUniformF32.set(viewMat, base + fOff.view);
+    this.viewUniformF32.set(projMat, base + fOff.proj);
+    this.viewUniformF32.set(viewProjMat, base + fOff.viewProj);
+    this.viewUniformF32.set(invViewProjMat, base + fOff.invViewProj);
+    this.viewUniformF32.set(invProjMat, base + fOff.invProj);
+    this.viewUniformF32.set(pos, base + fOff.position);
+    this.viewUniformF32[base + fOff.near] = near;
+    this.viewUniformF32[base + fOff.far] = far;
+    this.viewUniformU32[base + uOff.viewId] = viewId;
+    this.viewUniformU32[base + uOff.isShadow] = isShadow ? 1 : 0;
+
+    const fBase = viewId * FrustumSchema.f32Length;
+    const planesView = this.frustumsStaging.f32.subarray(fBase, fBase + 24);
+    Frustum.extractPlanesFromViewProj(planesView, viewProjMat);
+  }
+
+  render(scene, camerasInput, timeSec, deltaSec, frameId, options = {}) {
+    const { device } = this.gpu;
+    const cameras = Array.isArray(camerasInput) ? camerasInput : [camerasInput];
+    const shadowViewId = cameras.length;
+    const viewCount = cameras.length + 1;
+    if (viewCount > MAX_VIEWS) {
+      throw new Error(`[DeferredRenderer] Exceeded MAX_VIEWS=${MAX_VIEWS}`);
+    }
+
+    const cache = this._getSceneCache(scene);
+    const bucketCount = scene.buckets.length;
+    if (scene.bucketsDirty || cache.lastViewCount !== viewCount) {
+      this._syncSceneIndirectTemplates(scene, cache, viewCount);
+    }
+
+    // 1. 上传 Tier 0 EngineUniforms（全引擎共享）
+    {
+      const { f32, u32, buffer } = this.engineStaging;
+      const fOff = EngineUniformSchema.f32Offsets;
+      const uOff = EngineUniformSchema.u32Offsets;
+      f32[fOff.time] = timeSec;
+      f32[fOff.deltaTime] = deltaSec;
+      u32[uOff.frameId] = frameId;
+      u32[uOff.debugMode] = this.debugMode;
+      device.queue.writeBuffer(this.engineUniformBuffer, 0, buffer);
+    }
+
+    // 2. 写入全部 Camera (0..N-1) 与 Shadow (N) 的视图矩阵与视锥
+    for (let i = 0; i < cameras.length; i++) {
+      const cam = cameras[i];
+      this._writeViewUniform(
+        i,
+        cam.viewMat,
+        cam.projMat,
+        cam.viewProjMat,
+        cam.invViewProjMat,
+        cam.invProjMat,
+        cam.eyePos,
+        cam.near,
+        cam.far,
+        false
+      );
+    }
+
+    const dirLight = scene.dirLight;
+    const dir = dirLight.direction;
+    const dLen = Math.hypot(dir[0], dir[1], dir[2]);
+    const nx = dir[0] / dLen, ny = dir[1] / dLen, nz = dir[2] / dLen;
+    const shadowEye = [-nx * 25, -ny * 25, -nz * 25];
+    const shadowUp = Math.abs(ny) > 0.99 ? [0, 0, 1] : [0, 1, 0];
+    const shadowView = Mat4.lookAt(Mat4.create(), shadowEye, [0, 0, 0], shadowUp);
+    const ext = dirLight.shadowExtent;
+    const shadowProj = Mat4.orthoReversedZ(Mat4.create(), -ext, ext, -ext, ext, 1.0, 60.0);
+    const shadowVP = Mat4.multiply(Mat4.create(), shadowProj, shadowView);
+    const shadowInvVP = Mat4.invert(Mat4.create(), shadowVP);
+    const shadowInvP = Mat4.invert(Mat4.create(), shadowProj);
+
+    this._writeViewUniform(shadowViewId, shadowView, shadowProj, shadowVP, shadowInvVP, shadowInvP, shadowEye, 1.0, 60.0, true);
+
+    device.queue.writeBuffer(this.viewUniformBuffer, 0, this.viewUniformStaging, 0, viewCount * VIEW_UNIFORM_STRIDE);
+    device.queue.writeBuffer(this.frustumsBuffer, 0, this.frustumsStaging.buffer, 0, viewCount * FrustumSchema.byteSize);
+
+    // 上传本 Scene 的方向光
+    {
+      const { f32, i32, buffer } = this.dirLightStaging;
+      const fOff = DirectionalLightSchema.f32Offsets;
+      const iOff = DirectionalLightSchema.i32Offsets;
+      f32.set(shadowVP, fOff.lightViewProj);
+      f32.set([nx, ny, nz], fOff.direction);
+      f32[fOff.intensity] = dirLight.intensity;
+      f32.set(dirLight.color, fOff.color);
+      i32[iOff.shadowLayer] = dirLight.shadowLayer;
+      f32[fOff.shadowBias] = dirLight.shadowBias;
+      f32[fOff.normalBias] = dirLight.normalBias;
+      f32[fOff.shadowTexelSize] = 1.0 / this.shadowSize;
+      device.queue.writeBuffer(cache.dirLightBuffer, 0, buffer);
+    }
+
+    // 上传本 Scene 的点光源
+    const ptCount = scene.pointLights.length;
+    if (ptCount > cache.pointLightCapacity) {
+      cache.pointLightCapacity = Math.max(cache.pointLightCapacity * 2, ptCount);
+      cache.pointLightStaging = PointLightSchema.createArray(cache.pointLightCapacity);
+      cache.pointLightBuffer.destroy();
+      cache.pointLightBuffer = device.createBuffer({
+        label: `${scene.name}_PointLights`,
+        size: cache.pointLightCapacity * PointLightSchema.byteSize,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this._rebuildSceneBindGroups(scene, cache);
+    }
+    if (ptCount > 0) {
+      const { f32, u32, buffer } = cache.pointLightStaging;
+      const fOff = PointLightSchema.f32Offsets;
+      const uOff = PointLightSchema.u32Offsets;
+      const stride = PointLightSchema.f32Length;
+      for (let i = 0; i < ptCount; i++) {
+        const l = scene.pointLights[i];
+        const b = i * stride;
+        f32.set(l.color, b + fOff.color);
+        f32[b + fOff.intensity] = l.intensity;
+        f32.set(l.localOffset, b + fOff.localOffset);
+        f32[b + fOff.radius] = l.radius;
+        u32[b + uOff.nodeId] = l.nodeId;
+        u32[b + uOff.flags] = l.flags;
+      }
+      device.queue.writeBuffer(cache.pointLightBuffer, 0, buffer, 0, ptCount * PointLightSchema.byteSize);
+    }
+
+    const encoder = device.createCommandEncoder({ label: 'TieredDeferredFrameEncoder' });
+
+    // 3. Patch + Scene 层级 Transform Update（写 Tier 1 SceneUniforms + 更新矩阵）
+    scene.encodeUpdate(encoder, this.engineGroup0, viewCount, deltaSec);
+    const dispatchTable = scene.dispatchTable;
+    const activePageCount = dispatchTable.totalActivePages;
+
+    // 4. ResetIndirectPass + One-Pass Multi-Frustum Culling
+    if (bucketCount > 0 && activePageCount > 0) {
+      const totalArgs = viewCount * bucketCount;
+      const shadowViewMask = 1 << shadowViewId;
+      device.queue.writeBuffer(this.resetParamsBuffer, 0, new Uint32Array([totalArgs, 0, 0, 0]));
+      device.queue.writeBuffer(cache.activePageIdsBuffer, 0, dispatchTable.packedPageIds);
+      device.queue.writeBuffer(
+        this.cullingParamsBuffer,
+        0,
+        new Uint32Array([cache.totalInstancesPerView, activePageCount, shadowViewMask, 0])
+      );
+
+      const resetPass = encoder.beginComputePass({ label: 'ResetIndirectPass' });
+      resetPass.setPipeline(this.resetPipeline);
+      resetPass.setBindGroup(0, cache.resetBindGroup);
+      resetPass.dispatchWorkgroups(Math.ceil(totalArgs / 64));
+      resetPass.end();
+
+      const cullPass = encoder.beginComputePass({ label: 'MultiFrustumCullingPass' });
+      cullPass.setPipeline(this.cullingPipeline);
+      cullPass.setBindGroup(0, this.engineGroup0);
+      cullPass.setBindGroup(1, scene.sharedReadGroup1);
+      cullPass.setBindGroup(2, cache.cullingGroup2);
+      cullPass.dispatchWorkgroups(activePageCount);
+      cullPass.end();
+    }
+
+    // 5. Shadow Pass（单层，消费 viewId = shadowViewId）
+    {
+      const shadowPass = encoder.beginRenderPass({
+        label: 'ShadowPass_Layer0',
+        colorAttachments: [],
+        depthStencilAttachment: {
+          view: this.shadowLayerView,
+          depthClearValue: 0.0,
+          depthLoadOp: 'clear',
+          depthStoreOp: 'store',
+        },
+      });
+      this._drawBuckets(scene, cache, shadowPass, shadowViewId, 'shadow');
+      shadowPass.end();
+    }
+
+    // 6. 遍历所有 Camera 输出到各自 GBuffer -> Lighting -> 目标 RenderTarget/SwapChain
+    const swapView = this.gpu.context.getCurrentTexture().createView();
+
+    for (let camIdx = 0; camIdx < cameras.length; camIdx++) {
+      const cam = cameras[camIdx];
+      const gbuf = this._getCameraGBuffer(cam);
+      const v = gbuf.views;
+      const camDynOffset = camIdx * VIEW_UNIFORM_STRIDE;
+
+      // 6a. Thin G-Buffer Geometry Pass
+      const gbufferPass = encoder.beginRenderPass({
+        label: `ThinGBufferPass_Cam${camIdx}`,
+        colorAttachments: [
+          { view: v.rt0, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' },
+          { view: v.rt1, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+          { view: v.rt2, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+          { view: v.hdr, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' },
+        ],
+        depthStencilAttachment: {
+          view: v.depth,
+          depthClearValue: 0.0,
+          depthLoadOp: 'clear',
+          depthStoreOp: 'store',
+        },
+      });
+      this._drawBuckets(scene, cache, gbufferPass, camIdx, 'gbuffer');
+      gbufferPass.end();
+
+      // 6b. Deferred Lighting Pass
+      const lightPass = encoder.beginRenderPass({
+        label: `DeferredLightingPass_Cam${camIdx}`,
+        colorAttachments: [{
+          view: v.hdr,
+          loadOp: 'load',
+          storeOp: 'store',
+        }],
+        depthStencilAttachment: {
+          view: v.depth,
+          depthReadOnly: true,
+        },
+      });
+
+      lightPass.setPipeline(this.dirLightPipeline);
+      lightPass.setBindGroup(0, this.engineGroup0);
+      lightPass.setBindGroup(1, scene.sharedReadGroup1);
+      lightPass.setBindGroup(2, cache.dirLightGroup2, [camDynOffset]);
+      lightPass.setBindGroup(3, gbuf.dirLightGroup3);
+      lightPass.draw(3, 1, 0, 0);
+
+      if (ptCount > 0) {
+        lightPass.setPipeline(this.pointLightPipeline);
+        lightPass.setBindGroup(0, this.engineGroup0);
+        lightPass.setBindGroup(1, scene.sharedReadGroup1);
+        lightPass.setBindGroup(2, cache.pointLightGroup2, [camDynOffset]);
+        lightPass.setBindGroup(3, gbuf.pointLightGroup3);
+        lightPass.setVertexBuffer(0, this.sphereMesh.vertexBuffer);
+        lightPass.setIndexBuffer(this.sphereMesh.indexBuffer, this.sphereMesh.indexFormat);
+        lightPass.drawIndexed(this.sphereMesh.indexCount, ptCount, 0, 0, 0);
+      }
+
+      lightPass.end();
+
+      // 6c. Post-Process 输出
+      const targetView = cam.renderTarget ? cam.renderTarget.view : swapView;
+      const postPass = encoder.beginRenderPass({
+        label: `PostProcessPass_Cam${camIdx}`,
+        colorAttachments: [{
+          view: targetView,
+          clearValue: { r: 0, g: 0, b: 0, a: 1 },
+          loadOp: 'clear',
+          storeOp: 'store',
+        }],
+      });
+      postPass.setPipeline(this.postPipeline);
+      postPass.setBindGroup(0, this.engineGroup0);
+      postPass.setBindGroup(1, gbuf.postGroup1);
+      postPass.draw(3, 1, 0, 0);
+      postPass.end();
+    }
+
+    // 7. PIP 叠加预览
+    if (options.pipTarget && options.pipTarget.view) {
+      const wRatio = 0.28;
+      const hRatio = 0.28;
+      const margin = 0.04;
+      const rect = new Float32Array([
+        1.0 - margin - wRatio * 2,
+        1.0 - margin - hRatio * 2,
+        1.0 - margin,
+        1.0 - margin,
+      ]);
+      device.queue.writeBuffer(this.pipRectBuffer, 0, rect);
+
+      if (!this._cachedPipGroup || this._cachedPipView !== options.pipTarget.view) {
+        this._cachedPipView = options.pipTarget.view;
+        this._cachedPipGroup = device.createBindGroup({
+          layout: this.pipPipeline.getBindGroupLayout(0),
+          entries: [
+            { binding: 0, resource: { buffer: this.pipRectBuffer } },
+            { binding: 1, resource: options.pipTarget.view },
+            { binding: 2, resource: this.pipSampler },
+          ],
+        });
+      }
+
+      const pipPass = encoder.beginRenderPass({
+        label: 'PipOverlayPass',
+        colorAttachments: [{
+          view: swapView,
+          loadOp: 'load',
+          storeOp: 'store',
+        }],
+      });
+      pipPass.setPipeline(this.pipPipeline);
+      pipPass.setBindGroup(0, this._cachedPipGroup);
+      pipPass.draw(6, 1, 0, 0);
+      pipPass.end();
+    }
+
+    device.queue.submit([encoder.finish()]);
+
+    this.lastStats = {
+      sceneName: scene.name,
+      activeNodes: scene.allocator.activeNodeCount,
+      activePages: activePageCount,
+      maxDepth: dispatchTable.maxDepth,
+      buckets: bucketCount,
+      pointLights: ptCount,
+      cameraCount: cameras.length,
+    };
+  }
+
+  _drawBuckets(scene, cache, renderPass, viewId, passMode) {
+    const buckets = scene.buckets;
+    const bucketCount = buckets.length;
+    if (bucketCount === 0) return;
+
+    renderPass.setBindGroup(0, this.engineGroup0);
+    renderPass.setBindGroup(1, scene.sharedReadGroup1);
+
+    const mats = this.resources.materials;
+    const sorted = [...buckets].sort((a, b) => {
+      const ea = mats[a.materialId].effect.id;
+      const eb = mats[b.materialId].effect.id;
+      if (ea !== eb) return ea < eb ? -1 : 1;
+      return a.materialId - b.materialId;
+    });
+
+    let lastPipeline = null;
+    let lastMaterialId = -1;
+    const viewDynOffset = viewId * VIEW_UNIFORM_STRIDE;
+
+    for (const b of sorted) {
+      if (b.refCount === 0) continue;
+      const mat = this.resources.materials[b.materialId];
+      const pipeline = this.pipelineCache.get(`${mat.effect.id}:${passMode}`);
+      if (!pipeline) continue;
+
+      if (pipeline !== lastPipeline) {
+        renderPass.setPipeline(pipeline);
+        lastPipeline = pipeline;
+      }
+
+      const argIdx = viewId * bucketCount + b.bucketId;
+      const drawDynOffset = this.gpu.supportsIndirectFirstInstance ? 0 : argIdx * DRAW_OFFSET_STRIDE;
+      renderPass.setBindGroup(2, cache.viewDrawGroup2, [viewDynOffset, drawDynOffset]);
+
+      if (b.materialId !== lastMaterialId) {
+        renderPass.setBindGroup(3, mat.bindGroup);
+        lastMaterialId = b.materialId;
+      }
+
+      const mesh = this.resources.meshes[b.meshId];
+      renderPass.setVertexBuffer(0, mesh.vertexBuffer);
+      renderPass.setIndexBuffer(mesh.indexBuffer, mesh.indexFormat);
+      renderPass.drawIndexedIndirect(cache.indirectArgsBuffer, argIdx * 20);
+    }
+  }
+
+  dispose() {
+    this.mainGBuffer.dispose();
+    for (const g of this._allRtGBuffers) {
+      g.dispose();
+    }
+    this.shadowTex?.destroy();
+    this.viewUniformBuffer?.destroy();
+    this.frustumsBuffer?.destroy();
+    this.resetParamsBuffer?.destroy();
+    this.cullingParamsBuffer?.destroy();
+    this.pipRectBuffer?.destroy();
+  }
+}

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const isLastDance = process.argv.includes('--lastdance');
 var mainWin = undefined;
 var reloading = true;
 const createWindow = () => {
@@ -24,8 +25,8 @@ const createWindow = () => {
         app.dock.setIcon(image);
     }
 
-    win.loadFile('./three.js/editor/index.html');
-    win.webContents.openDevTools();
+    win.loadFile(isLastDance ? './LastDance/index.html' : './three.js/editor/index.html');
+    //win.webContents.openDevTools();
     win.on('close', (e) => {
       e.preventDefault();
       
@@ -67,7 +68,7 @@ app.whenReady().then(() => {
       const { canceled, filePaths } = await dialog.showOpenDialog({ properties: ['openFile'] });
       if (canceled) return null;
       
-      const content = fs.readFileSync(filePaths[0], 'utf-8');
+      const content = fs.readFileSync(filePaths[0]);
       return content; // 返回文件内容给渲染进程
     });
 
@@ -77,6 +78,11 @@ app.whenReady().then(() => {
         contents[idx] = fs.readFileSync(path);
       });
       return contents;
+    });
+
+    ipcMain.handle('dialog:readFile', async (event, path) => {
+      const content = fs.readFileSync(path);
+      return new Blob([content]);
     });
 
     ipcMain.handle('dialog:getOpenFilePaths', async (event) => {
