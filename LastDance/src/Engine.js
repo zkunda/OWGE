@@ -671,12 +671,16 @@ export class Engine {
       extraLine = `OrbitArena: ${d.ringNodes?.length ?? 0} orbiting satellites with local moons\n`;
     }
 
+    const valErr = this.gpu.firstError && this.gpu.firstError !== this.gpu.lastError
+      ? `${this.gpu.firstError} (Last: ${this.gpu.lastError})`
+      : (this.gpu.lastError || 'OK');
+
     this.hudEl.textContent =
       `LastDance Engine [Scene ${this.activeSceneIdx + 1}/${this.scenes.length}: ${this.activeScene.name}]\n` +
       `Res: ${this.gpu.width}x${this.gpu.height} | FPS: ${this.currentFps} | Cams: ${s.cameraCount} (PIP[P]: ${this.enablePipCamera ? 'ON' : 'OFF'}) | View: ${debugNames[this.renderer.debugMode]}\n` +
       `Nodes: ${s.activeNodes} | ActivePages: ${s.activePages} | MaxDepth: ${s.maxDepth} | Buckets: ${s.buckets} | PtLights: ${s.pointLights} | Emitters: ${s.emitterCount ?? 0}\n` +
       extraLine +
-      `indirect-first-instance: ${this.gpu.supportsIndirectFirstInstance} | Validation: ${this.gpu.lastError ? this.gpu.lastError : 'OK'}\n` +
+      `indirect-first-instance: ${this.gpu.supportsIndirectFirstInstance} | Validation: ${valErr}\n` +
       `Controls: Drag=Orbit | Wheel=Zoom | [S]=SwitchScene | [P]=TogglePIP | [R]=Reparent | [A]=AutoReparent | [0-4]=Debug`;
   }
 

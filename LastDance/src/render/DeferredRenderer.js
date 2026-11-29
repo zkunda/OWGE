@@ -170,8 +170,12 @@ export class DeferredRenderer {
     this._allRtGBuffers = [];
 
     this.debugMode = 0;
+    this.useRenderBundles = typeof location !== 'undefined'
+      ? !new URLSearchParams(location.search).has('nobundle')
+      : true;
     this.pipelineCache = new Map();
     this.pipelineVersion = 0;
+    this._validatedFirstFrame = false;
 
     this.engineStaging = EngineUniformSchema.createArray(1);
     this._frameDeltaSec = 0;
@@ -339,24 +343,28 @@ export class DeferredRenderer {
     const postMod = await this.gpu.createShaderModule('PostProcess', buildPostProcessWGSL(isSrgbSwapchain));
     const pipMod = await this.gpu.createShaderModule('PipOverlay', buildPipOverlayWGSL());
 
-    this.resetPipeline = device.createComputePipeline({
-      label: 'ResetIndirectPipeline',
-      layout: 'auto',
-      compute: { module: resetMod, entryPoint: 'cs_reset_indirect' },
-    });
+    this.resetPipeline = this.gpu.trackValidation('Create_ResetIndirectPipeline', () =>
+      device.createComputePipeline({
+        label: 'ResetIndirectPipeline',
+        layout: 'auto',
+        compute: { module: resetMod, entryPoint: 'cs_reset_indirect' },
+      })
+    );
 
-    this.cullingPipeline = device.createComputePipeline({
-      label: 'MultiFrustumCullingPipeline',
-      layout: device.createPipelineLayout({
-        label: 'CullingPipelineLayout',
-        bindGroupLayouts: [
-          this.layouts.engineGroupLayout,
-          this.layouts.sceneReadGroup1Layout,
-          this.cullingGroup2Layout,
-        ],
-      }),
-      compute: { module: cullMod, entryPoint: 'cs_cull' },
-    });
+    this.cullingPipeline = this.gpu.trackValidation('Create_MultiFrustumCullingPipeline', () =>
+      device.createComputePipeline({
+        label: 'MultiFrustumCullingPipeline',
+        layout: device.createPipelineLayout({
+          label: 'CullingPipelineLayout',
+          bindGroupLayouts: [
+            this.layouts.engineGroupLayout,
+            this.layouts.sceneReadGroup1Layout,
+            this.cullingGroup2Layout,
+          ],
+        }),
+        compute: { module: cullMod, entryPoint: 'cs_cull' },
+      })
+    );
 
     this.shadowCmpSampler = device.createSampler({
       label: 'ShadowCompareSamplerReversedZ',
@@ -371,107 +379,115 @@ export class DeferredRenderer {
       minFilter: 'linear',
     });
 
-    this.dirLightPipeline = device.createRenderPipeline({
-      label: 'DirectionalLightPipeline',
-      layout: device.createPipelineLayout({
-        label: 'DirLightPipelineLayout',
-        bindGroupLayouts: [
-          this.layouts.engineGroupLayout,
-          this.layouts.sceneReadGroup1Layout,
-          this.dirLightGroup2Layout,
-          this.dirLightGroup3Layout,
-        ],
-      }),
-      vertex: { module: dirLightMod, entryPoint: 'vs_fullscreen' },
-      fragment: {
-        module: dirLightMod,
-        entryPoint: 'fs_dir_lighting',
-        targets: [{
-          format: 'rgba16float',
-          blend: {
-            color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
-            alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
-          },
-        }],
-      },
-      primitive: { topology: 'triangle-list' },
-      depthStencil: {
-        format: 'depth32float',
-        depthWriteEnabled: false,
-        depthCompare: 'always',
-      },
-    });
+    this.dirLightPipeline = this.gpu.trackValidation('Create_DirectionalLightPipeline', () =>
+      device.createRenderPipeline({
+        label: 'DirectionalLightPipeline',
+        layout: device.createPipelineLayout({
+          label: 'DirLightPipelineLayout',
+          bindGroupLayouts: [
+            this.layouts.engineGroupLayout,
+            this.layouts.sceneReadGroup1Layout,
+            this.dirLightGroup2Layout,
+            this.dirLightGroup3Layout,
+          ],
+        }),
+        vertex: { module: dirLightMod, entryPoint: 'vs_fullscreen' },
+        fragment: {
+          module: dirLightMod,
+          entryPoint: 'fs_dir_lighting',
+          targets: [{
+            format: 'rgba16float',
+            blend: {
+              color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+              alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+            },
+          }],
+        },
+        primitive: { topology: 'triangle-list' },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: false,
+          depthCompare: 'always',
+        },
+      })
+    );
 
-    this.pointLightPipeline = device.createRenderPipeline({
-      label: 'PointLightVolumePipeline',
-      layout: device.createPipelineLayout({
-        label: 'PointLightPipelineLayout',
-        bindGroupLayouts: [
-          this.layouts.engineGroupLayout,
-          this.layouts.sceneReadGroup1Layout,
-          this.pointLightGroup2Layout,
-          this.pointLightGroup3Layout,
-        ],
-      }),
-      vertex: {
-        module: pointLightMod,
-        entryPoint: 'vs_light_volume',
-        buffers: [{
-          arrayStride: 48,
-          attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
-        }],
-      },
-      fragment: {
-        module: pointLightMod,
-        entryPoint: 'fs_light_volume',
-        targets: [{
-          format: 'rgba16float',
-          blend: {
-            color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
-            alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
-          },
-        }],
-      },
-      primitive: {
-        topology: 'triangle-list',
-        cullMode: 'front',
-      },
-      depthStencil: {
-        format: 'depth32float',
-        depthWriteEnabled: false,
-        depthCompare: 'less-equal',
-      },
-    });
+    this.pointLightPipeline = this.gpu.trackValidation('Create_PointLightVolumePipeline', () =>
+      device.createRenderPipeline({
+        label: 'PointLightVolumePipeline',
+        layout: device.createPipelineLayout({
+          label: 'PointLightPipelineLayout',
+          bindGroupLayouts: [
+            this.layouts.engineGroupLayout,
+            this.layouts.sceneReadGroup1Layout,
+            this.pointLightGroup2Layout,
+            this.pointLightGroup3Layout,
+          ],
+        }),
+        vertex: {
+          module: pointLightMod,
+          entryPoint: 'vs_light_volume',
+          buffers: [{
+            arrayStride: 48,
+            attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+          }],
+        },
+        fragment: {
+          module: pointLightMod,
+          entryPoint: 'fs_light_volume',
+          targets: [{
+            format: 'rgba16float',
+            blend: {
+              color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+              alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+            },
+          }],
+        },
+        primitive: {
+          topology: 'triangle-list',
+          cullMode: 'front',
+        },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: false,
+          depthCompare: 'less-equal',
+        },
+      })
+    );
 
-    this.postPipeline = device.createRenderPipeline({
-      label: 'PostProcessPipeline',
-      layout: device.createPipelineLayout({
-        label: 'PostProcessPipelineLayout',
-        bindGroupLayouts: [
-          this.layouts.engineGroupLayout,
-          this.postGroup1Layout,
-        ],
-      }),
-      vertex: { module: postMod, entryPoint: 'vs_post' },
-      fragment: {
-        module: postMod,
-        entryPoint: 'fs_post',
-        targets: [{ format: this.gpu.presentationFormat }],
-      },
-      primitive: { topology: 'triangle-list' },
-    });
+    this.postPipeline = this.gpu.trackValidation('Create_PostProcessPipeline', () =>
+      device.createRenderPipeline({
+        label: 'PostProcessPipeline',
+        layout: device.createPipelineLayout({
+          label: 'PostProcessPipelineLayout',
+          bindGroupLayouts: [
+            this.layouts.engineGroupLayout,
+            this.postGroup1Layout,
+          ],
+        }),
+        vertex: { module: postMod, entryPoint: 'vs_post' },
+        fragment: {
+          module: postMod,
+          entryPoint: 'fs_post',
+          targets: [{ format: this.gpu.presentationFormat }],
+        },
+        primitive: { topology: 'triangle-list' },
+      })
+    );
 
-    this.pipPipeline = device.createRenderPipeline({
-      label: 'PipOverlayPipeline',
-      layout: 'auto',
-      vertex: { module: pipMod, entryPoint: 'vs_pip' },
-      fragment: {
-        module: pipMod,
-        entryPoint: 'fs_pip',
-        targets: [{ format: this.gpu.presentationFormat }],
-      },
-      primitive: { topology: 'triangle-list' },
-    });
+    this.pipPipeline = this.gpu.trackValidation('Create_PipOverlayPipeline', () =>
+      device.createRenderPipeline({
+        label: 'PipOverlayPipeline',
+        layout: 'auto',
+        vertex: { module: pipMod, entryPoint: 'vs_pip' },
+        fragment: {
+          module: pipMod,
+          entryPoint: 'fs_pip',
+          targets: [{ format: this.gpu.presentationFormat }],
+        },
+        primitive: { topology: 'triangle-list' },
+      })
+    );
 
     // Tier 0: 全引擎唯一全局 BindGroup
     this.engineGroup0 = device.createBindGroup({
@@ -680,40 +696,44 @@ export class DeferredRenderer {
     let pipeline;
 
     if (passMode === 'gbuffer') {
-      pipeline = device.createRenderPipeline({
-        label: `GBuffer_${effect.id}`,
-        layout: this.geometryPipelineLayout,
-        vertex: { module, entryPoint: 'vs_main', buffers: vertexBuffers },
-        fragment: {
-          module,
-          entryPoint: 'fs_main',
-          targets: [
-            { format: 'rgba8unorm-srgb' },
-            { format: 'rg16float' },
-            { format: 'rgba8unorm' },
-            { format: 'rgba16float' },
-          ],
-        },
-        primitive: { topology: 'triangle-list', cullMode },
-        depthStencil: {
-          format: 'depth32float',
-          depthWriteEnabled: true,
-          depthCompare: 'greater',
-        },
-      });
+      pipeline = this.gpu.trackValidation(`Create_GBuffer_${effect.id}`, () =>
+        device.createRenderPipeline({
+          label: `GBuffer_${effect.id}`,
+          layout: this.geometryPipelineLayout,
+          vertex: { module, entryPoint: 'vs_main', buffers: vertexBuffers },
+          fragment: {
+            module,
+            entryPoint: 'fs_main',
+            targets: [
+              { format: 'rgba8unorm-srgb' },
+              { format: 'rg16float' },
+              { format: 'rgba8unorm' },
+              { format: 'rgba16float' },
+            ],
+          },
+          primitive: { topology: 'triangle-list', cullMode },
+          depthStencil: {
+            format: 'depth32float',
+            depthWriteEnabled: true,
+            depthCompare: 'greater',
+          },
+        })
+      );
     } else {
-      pipeline = device.createRenderPipeline({
-        label: `Shadow_${effect.id}`,
-        layout: this.geometryPipelineLayout,
-        vertex: { module, entryPoint: 'vs_main', buffers: vertexBuffers },
-        fragment: effect.alphaMask ? { module, entryPoint: 'fs_shadow', targets: [] } : undefined,
-        primitive: { topology: 'triangle-list', cullMode },
-        depthStencil: {
-          format: 'depth32float',
-          depthWriteEnabled: true,
-          depthCompare: 'greater',
-        },
-      });
+      pipeline = this.gpu.trackValidation(`Create_Shadow_${effect.id}`, () =>
+        device.createRenderPipeline({
+          label: `Shadow_${effect.id}`,
+          layout: this.geometryPipelineLayout,
+          vertex: { module, entryPoint: 'vs_main', buffers: vertexBuffers },
+          fragment: { module, entryPoint: 'fs_shadow', targets: [] },
+          primitive: { topology: 'triangle-list', cullMode },
+          depthStencil: {
+            format: 'depth32float',
+            depthWriteEnabled: true,
+            depthCompare: 'greater',
+          },
+        })
+      );
     }
 
     this.pipelineCache.set(key, pipeline);
@@ -1035,10 +1055,18 @@ export class DeferredRenderer {
 
     const encoder = device.createCommandEncoder({ label: 'TieredDeferredFrameEncoder' });
 
+    const track = !this._validatedFirstFrame
+      ? (label, fn) => this.gpu.trackValidation(label, fn)
+      : (_label, fn) => fn();
+
     // 3. Patch + Scene 层级 Transform Update（写 Tier 1 SceneUniforms + 更新矩阵）
-    scene.encodeUpdate(encoder, this.engineGroup0, viewCount, deltaSec);
+    track('SceneUpdate', () => {
+      scene.encodeUpdate(encoder, this.engineGroup0, viewCount, deltaSec);
+    });
     // 3.5 GPU Particle 3-Pass 自驱模拟（此时 nodesBuffer 已有本帧最新 worldMatrix）
-    scene.particles?.encodeSimulate(encoder, this.engineGroup0, deltaSec);
+    track('ParticleSimulate', () => {
+      scene.particles?.encodeSimulate(encoder, this.engineGroup0, deltaSec);
+    });
     const dispatchTable = scene.dispatchTable;
     const activePageCount = dispatchTable.totalActivePages;
 
@@ -1074,38 +1102,48 @@ export class DeferredRenderer {
         device.queue.writeBuffer(cache.cullingParamsBuffer, 0, this.cullingParamsStaging);
       }
 
-      const resetPass = encoder.beginComputePass({ label: 'ResetIndirectPass' });
-      resetPass.setPipeline(this.resetPipeline);
-      resetPass.setBindGroup(0, cache.resetBindGroup);
-      resetPass.dispatchWorkgroups(Math.ceil(totalArgs / 64));
-      resetPass.end();
+      track('ResetIndirectPass', () => {
+        const resetPass = encoder.beginComputePass({ label: 'ResetIndirectPass' });
+        resetPass.setPipeline(this.resetPipeline);
+        resetPass.setBindGroup(0, cache.resetBindGroup);
+        resetPass.dispatchWorkgroups(Math.ceil(totalArgs / 64));
+        resetPass.end();
+      });
 
-      const cullPass = encoder.beginComputePass({ label: 'MultiFrustumCullingPass' });
-      cullPass.setPipeline(this.cullingPipeline);
-      cullPass.setBindGroup(0, this.engineGroup0);
-      cullPass.setBindGroup(1, scene.sharedReadGroup1);
-      cullPass.setBindGroup(2, cache.cullingGroup2);
-      cullPass.dispatchWorkgroups(activePageCount);
-      cullPass.end();
+      track('MultiFrustumCullingPass', () => {
+        const cullPass = encoder.beginComputePass({ label: 'MultiFrustumCullingPass' });
+        cullPass.setPipeline(this.cullingPipeline);
+        cullPass.setBindGroup(0, this.engineGroup0);
+        cullPass.setBindGroup(1, scene.sharedReadGroup1);
+        cullPass.setBindGroup(2, cache.cullingGroup2);
+        cullPass.dispatchWorkgroups(activePageCount);
+        cullPass.end();
+      });
     }
 
     // 5. Shadow Pass（单层，消费 viewId = shadowViewId，使用预录 RenderBundle）
     {
-      const shadowPass = encoder.beginRenderPass({
-        label: 'ShadowPass_Layer0',
-        colorAttachments: [],
-        depthStencilAttachment: {
-          view: this.shadowLayerView,
-          depthClearValue: 0.0,
-          depthLoadOp: 'clear',
-          depthStoreOp: 'store',
-        },
+      const shadowBundle = this.useRenderBundles
+        ? track('ShadowBundle', () => this._getOrCreateRenderBundle(scene, cache, shadowViewId, 'shadow'))
+        : null;
+      track('ShadowPass', () => {
+        const shadowPass = encoder.beginRenderPass({
+          label: 'ShadowPass_Layer0',
+          colorAttachments: [],
+          depthStencilAttachment: {
+            view: this.shadowLayerView,
+            depthClearValue: 0.0,
+            depthLoadOp: 'clear',
+            depthStoreOp: 'store',
+          },
+        });
+        if (this.useRenderBundles) {
+          if (shadowBundle) shadowPass.executeBundles([shadowBundle]);
+        } else {
+          this._recordBucketDraws(scene, cache, shadowPass, shadowViewId, 'shadow');
+        }
+        shadowPass.end();
       });
-      const shadowBundle = this._getOrCreateRenderBundle(scene, cache, shadowViewId, 'shadow');
-      if (shadowBundle) {
-        shadowPass.executeBundles([shadowBundle]);
-      }
-      shadowPass.end();
     }
 
     // 6. 遍历所有 Camera 输出到各自 GBuffer -> Lighting -> 目标 RenderTarget/SwapChain
@@ -1118,64 +1156,37 @@ export class DeferredRenderer {
       const camDynOffset = camIdx * VIEW_UNIFORM_STRIDE;
 
       // 6a. Thin G-Buffer Geometry Pass（使用预录 RenderBundle）
-      const gbufferPass = encoder.beginRenderPass({
-        label: `ThinGBufferPass_Cam${camIdx}`,
-        colorAttachments: [
-          { view: v.rt0, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' },
-          { view: v.rt1, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
-          { view: v.rt2, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
-          { view: v.hdr, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' },
-        ],
-        depthStencilAttachment: {
-          view: v.depth,
-          depthClearValue: 0.0,
-          depthLoadOp: 'clear',
-          depthStoreOp: 'store',
-        },
+      const gbufferBundle = this.useRenderBundles
+        ? track(`GBufferBundle_Cam${camIdx}`, () => this._getOrCreateRenderBundle(scene, cache, camIdx, 'gbuffer'))
+        : null;
+      track(`ThinGBufferPass_Cam${camIdx}`, () => {
+        const gbufferPass = encoder.beginRenderPass({
+          label: `ThinGBufferPass_Cam${camIdx}`,
+          colorAttachments: [
+            { view: v.rt0, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' },
+            { view: v.rt1, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+            { view: v.rt2, clearValue: { r: 0, g: 0, b: 0, a: 0 }, loadOp: 'clear', storeOp: 'store' },
+            { view: v.hdr, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' },
+          ],
+          depthStencilAttachment: {
+            view: v.depth,
+            depthClearValue: 0.0,
+            depthLoadOp: 'clear',
+            depthStoreOp: 'store',
+          },
+        });
+        if (this.useRenderBundles) {
+          if (gbufferBundle) gbufferPass.executeBundles([gbufferBundle]);
+        } else {
+          this._recordBucketDraws(scene, cache, gbufferPass, camIdx, 'gbuffer');
+        }
+        gbufferPass.end();
       });
-      const gbufferBundle = this._getOrCreateRenderBundle(scene, cache, camIdx, 'gbuffer');
-      if (gbufferBundle) {
-        gbufferPass.executeBundles([gbufferBundle]);
-      }
-      gbufferPass.end();
 
       // 6b. Deferred Lighting Pass
-      const lightPass = encoder.beginRenderPass({
-        label: `DeferredLightingPass_Cam${camIdx}`,
-        colorAttachments: [{
-          view: v.hdr,
-          loadOp: 'load',
-          storeOp: 'store',
-        }],
-        depthStencilAttachment: {
-          view: v.depth,
-          depthReadOnly: true,
-        },
-      });
-
-      lightPass.setPipeline(this.dirLightPipeline);
-      lightPass.setBindGroup(0, this.engineGroup0);
-      lightPass.setBindGroup(1, scene.sharedReadGroup1);
-      lightPass.setBindGroup(2, cache.dirLightGroup2, [camDynOffset]);
-      lightPass.setBindGroup(3, gbuf.dirLightGroup3);
-      lightPass.draw(3, 1, 0, 0);
-
-      if (ptCount > 0) {
-        lightPass.setPipeline(this.pointLightPipeline);
-        // 与 dirLightPipeline 共用 @group(0)/@group(1) 布局，直接延续绑定
-        lightPass.setBindGroup(2, cache.pointLightGroup2, [camDynOffset]);
-        lightPass.setBindGroup(3, gbuf.pointLightGroup3);
-        lightPass.setVertexBuffer(0, this.sphereMesh.vertexBuffer);
-        lightPass.setIndexBuffer(this.sphereMesh.indexBuffer, this.sphereMesh.indexFormat);
-        lightPass.drawIndexed(this.sphereMesh.indexCount, ptCount, 0, 0, 0);
-      }
-
-      lightPass.end();
-
-      // 6c. Forward Transparent Pass（GPU Particle Multi-Camera Billboard + Soft Particles）
-      if (scene.particles && scene.particles.emitters.length > 0) {
-        const forwardPass = encoder.beginRenderPass({
-          label: `ForwardTransparentPass_Cam${camIdx}`,
+      track(`DeferredLightingPass_Cam${camIdx}`, () => {
+        const lightPass = encoder.beginRenderPass({
+          label: `DeferredLightingPass_Cam${camIdx}`,
           colorAttachments: [{
             view: v.hdr,
             loadOp: 'load',
@@ -1186,26 +1197,65 @@ export class DeferredRenderer {
             depthReadOnly: true,
           },
         });
-        scene.particles.encodeRender(forwardPass, this.engineGroup0, gbuf.particleViewGroup2, camDynOffset);
-        forwardPass.end();
+
+        lightPass.setPipeline(this.dirLightPipeline);
+        lightPass.setBindGroup(0, this.engineGroup0);
+        lightPass.setBindGroup(1, scene.sharedReadGroup1);
+        lightPass.setBindGroup(2, cache.dirLightGroup2, [camDynOffset]);
+        lightPass.setBindGroup(3, gbuf.dirLightGroup3);
+        lightPass.draw(3, 1, 0, 0);
+
+        if (ptCount > 0) {
+          lightPass.setPipeline(this.pointLightPipeline);
+          // 与 dirLightPipeline 共用 @group(0)/@group(1) 布局，直接延续绑定
+          lightPass.setBindGroup(2, cache.pointLightGroup2, [camDynOffset]);
+          lightPass.setBindGroup(3, gbuf.pointLightGroup3);
+          lightPass.setVertexBuffer(0, this.sphereMesh.vertexBuffer);
+          lightPass.setIndexBuffer(this.sphereMesh.indexBuffer, this.sphereMesh.indexFormat);
+          lightPass.drawIndexed(this.sphereMesh.indexCount, ptCount, 0, 0, 0);
+        }
+
+        lightPass.end();
+      });
+
+      // 6c. Forward Transparent Pass（GPU Particle Multi-Camera Billboard + Soft Particles）
+      if (scene.particles && scene.particles.emitters.length > 0) {
+        track(`ForwardTransparentPass_Cam${camIdx}`, () => {
+          const forwardPass = encoder.beginRenderPass({
+            label: `ForwardTransparentPass_Cam${camIdx}`,
+            colorAttachments: [{
+              view: v.hdr,
+              loadOp: 'load',
+              storeOp: 'store',
+            }],
+            depthStencilAttachment: {
+              view: v.depth,
+              depthReadOnly: true,
+            },
+          });
+          scene.particles.encodeRender(forwardPass, this.engineGroup0, gbuf.particleViewGroup2, camDynOffset);
+          forwardPass.end();
+        });
       }
 
       // 6d. Post-Process 输出
       const targetView = cam.renderTarget ? cam.renderTarget.view : swapView;
-      const postPass = encoder.beginRenderPass({
-        label: `PostProcessPass_Cam${camIdx}`,
-        colorAttachments: [{
-          view: targetView,
-          clearValue: { r: 0, g: 0, b: 0, a: 1 },
-          loadOp: 'clear',
-          storeOp: 'store',
-        }],
+      track(`PostProcessPass_Cam${camIdx}`, () => {
+        const postPass = encoder.beginRenderPass({
+          label: `PostProcessPass_Cam${camIdx}`,
+          colorAttachments: [{
+            view: targetView,
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+            loadOp: 'clear',
+            storeOp: 'store',
+          }],
+        });
+        postPass.setPipeline(this.postPipeline);
+        postPass.setBindGroup(0, this.engineGroup0);
+        postPass.setBindGroup(1, gbuf.postGroup1);
+        postPass.draw(3, 1, 0, 0);
+        postPass.end();
       });
-      postPass.setPipeline(this.postPipeline);
-      postPass.setBindGroup(0, this.engineGroup0);
-      postPass.setBindGroup(1, gbuf.postGroup1);
-      postPass.draw(3, 1, 0, 0);
-      postPass.end();
     }
 
     // 7. PIP 叠加预览
@@ -1222,21 +1272,26 @@ export class DeferredRenderer {
         });
       }
 
-      const pipPass = encoder.beginRenderPass({
-        label: 'PipOverlayPass',
-        colorAttachments: [{
-          view: swapView,
-          loadOp: 'load',
-          storeOp: 'store',
-        }],
+      track('PipOverlayPass', () => {
+        const pipPass = encoder.beginRenderPass({
+          label: 'PipOverlayPass',
+          colorAttachments: [{
+            view: swapView,
+            loadOp: 'load',
+            storeOp: 'store',
+          }],
+        });
+        pipPass.setPipeline(this.pipPipeline);
+        pipPass.setBindGroup(0, this._cachedPipGroup);
+        pipPass.draw(6, 1, 0, 0);
+        pipPass.end();
       });
-      pipPass.setPipeline(this.pipPipeline);
-      pipPass.setBindGroup(0, this._cachedPipGroup);
-      pipPass.draw(6, 1, 0, 0);
-      pipPass.end();
     }
 
-    device.queue.submit([encoder.finish()]);
+    track('CommandEncoderFinish', () => {
+      device.queue.submit([encoder.finish()]);
+    });
+    this._validatedFirstFrame = true;
     scene.particles?.swapBuffers();
 
     this.lastStats = {
@@ -1282,7 +1337,7 @@ export class DeferredRenderer {
           }
     );
 
-    const drawCount = this._recordBucketDraws(scene, cache, bundleEncoder, viewId, passMode);
+    const drawCount = this._recordBucketDraws(scene, cache, bundleEncoder, viewId, passMode, true);
     if (drawCount === 0) return null;
 
     const bundle = bundleEncoder.finish({
@@ -1296,19 +1351,13 @@ export class DeferredRenderer {
     return bundle;
   }
 
-  _recordBucketDraws(scene, cache, passEncoder, viewId, passMode) {
+  _recordBucketDraws(scene, cache, passEncoder, viewId, passMode, isBundle = false) {
     const sorted = cache.sortedBuckets;
     const bucketCount = scene.buckets.length;
     if (bucketCount === 0 || sorted.length === 0) return 0;
 
-    passEncoder.setBindGroup(0, this.engineGroup0);
-    passEncoder.setBindGroup(1, scene.sharedReadGroup1);
-
     const viewDynOffset = viewId * VIEW_UNIFORM_STRIDE;
     const supportsFirstInst = this.gpu.supportsIndirectFirstInstance;
-    if (supportsFirstInst) {
-      passEncoder.setBindGroup(2, cache.viewDrawGroup2, [viewDynOffset, 0]);
-    }
 
     let lastPipeline = null;
     let lastMaterialId = -1;
@@ -1321,22 +1370,30 @@ export class DeferredRenderer {
       const pipeline = this.pipelineCache.get(`${mat.effect.id}:${passMode}`);
       if (!pipeline) continue;
 
-      if (pipeline !== lastPipeline) {
+      if (isBundle || pipeline !== lastPipeline) {
         passEncoder.setPipeline(pipeline);
         lastPipeline = pipeline;
       }
 
       const argIdx = viewId * bucketCount + b.bucketId;
+      if (isBundle || drawCount === 0) {
+        passEncoder.setBindGroup(0, this.engineGroup0);
+        passEncoder.setBindGroup(1, scene.sharedReadGroup1);
+        if (supportsFirstInst) {
+          passEncoder.setBindGroup(2, cache.viewDrawGroup2, [viewDynOffset, 0]);
+        }
+      }
+
       if (!supportsFirstInst) {
         passEncoder.setBindGroup(2, cache.viewDrawGroup2, [viewDynOffset, argIdx * DRAW_OFFSET_STRIDE]);
       }
 
-      if (b.materialId !== lastMaterialId) {
+      if (isBundle || b.materialId !== lastMaterialId) {
         passEncoder.setBindGroup(3, mat.bindGroup);
         lastMaterialId = b.materialId;
       }
 
-      if (b.meshId !== lastMeshId) {
+      if (isBundle || b.meshId !== lastMeshId) {
         const mesh = this.resources.meshes[b.meshId];
         passEncoder.setVertexBuffer(0, mesh.vertexBuffer);
         passEncoder.setIndexBuffer(mesh.indexBuffer, mesh.indexFormat);

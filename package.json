@@ -8,7 +8,10 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "lastdance": "electron . --lastdance"
+    "lastdance": "electron . --lastdance",
+    "web:pack": "node WebServer/pack.mjs",
+    "web:serve": "node WebServer/server.mjs --pack",
+    "web:https": "node WebServer/server.mjs --pack --https"
   },
   "devDependencies": {
     "electron": "^39.2.7"

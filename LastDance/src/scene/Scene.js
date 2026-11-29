@@ -38,11 +38,13 @@ async function getSharedScenePipelines(gpu) {
     const patchModule = await gpu.createShaderModule('PatchNodesCS', buildPatchNodesWGSL());
     const transformModule = await gpu.createShaderModule('TransformUpdateCS', buildTransformUpdateWGSL());
 
-    const patchPipeline = device.createComputePipeline({
-      label: 'PatchNodesPipeline',
-      layout: 'auto',
-      compute: { module: patchModule, entryPoint: 'cs_patch' },
-    });
+    const patchPipeline = gpu.trackValidation('Create_PatchNodesPipeline', () =>
+      device.createComputePipeline({
+        label: 'PatchNodesPipeline',
+        layout: 'auto',
+        compute: { module: patchModule, entryPoint: 'cs_patch' },
+      })
+    );
 
     const transformLevelGroup2Layout = device.createBindGroupLayout({
       label: 'Tier2_TransformLevelGroupLayout',
@@ -57,18 +59,20 @@ async function getSharedScenePipelines(gpu) {
       ],
     });
 
-    const transformPipeline = device.createComputePipeline({
-      label: 'TransformUpdatePipeline',
-      layout: device.createPipelineLayout({
-        label: 'TransformPipelineLayout',
-        bindGroupLayouts: [
-          layouts.engineGroupLayout,
-          layouts.sceneComputeGroup1Layout,
-          transformLevelGroup2Layout,
-        ],
-      }),
-      compute: { module: transformModule, entryPoint: 'cs_transform' },
-    });
+    const transformPipeline = gpu.trackValidation('Create_TransformUpdatePipeline', () =>
+      device.createComputePipeline({
+        label: 'TransformUpdatePipeline',
+        layout: device.createPipelineLayout({
+          label: 'TransformPipelineLayout',
+          bindGroupLayouts: [
+            layouts.engineGroupLayout,
+            layouts.sceneComputeGroup1Layout,
+            transformLevelGroup2Layout,
+          ],
+        }),
+        compute: { module: transformModule, entryPoint: 'cs_transform' },
+      })
+    );
 
     return {
       patchPipeline,

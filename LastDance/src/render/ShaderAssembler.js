@@ -289,8 +289,9 @@ fn fs_main(in : VertexOut) -> GBufferOut {
     out.rt3_emissive = vec4f(surf.emissive, 1.0);
     return out;
 }`;
-    } else if (passMode === 'shadow' && effect.alphaMask) {
-      fsEntry = /* wgsl */ `
+    } else if (passMode === 'shadow') {
+      if (effect.alphaMask) {
+        fsEntry = /* wgsl */ `
 @fragment
 fn fs_shadow(in : VertexOut) {
     let surf = user_fragment(in, uMaterial);
@@ -298,6 +299,13 @@ fn fs_shadow(in : VertexOut) {
         discard;
     }
 }`;
+      } else {
+        // 空片元入口：保持 targets: [] 零颜色输出，同时满足 Safari/WebKit RenderBundleEncoder.setPipeline 校验
+        fsEntry = /* wgsl */ `
+@fragment
+fn fs_shadow() {
+}`;
+      }
     }
 
     return ShaderAssembler.assembleSections([

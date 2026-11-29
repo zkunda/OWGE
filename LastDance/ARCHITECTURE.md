@@ -127,7 +127,7 @@
   - 引擎主入口 `vs_main` 统一负责 Indirect 实例查询、`worldMatrix` 变换与 `viewProj` 投影，保证主相机与 Shadow Pass 顶点动画完全一致。
 - **Fragment Hook**：`fn user_fragment(in: VertexOut, mat: MaterialData) -> SurfaceOutput`
   - 仅负责产出标准化线性空间 `SurfaceOutput`（`albedo / alpha / normalWS / metallic / roughness / ao / emissive / shadingModelId / flags`），**禁止**在 Geometry 阶段做光照计算或直接操作 G-Buffer 压缩编码。
-  - 引擎自动根据 `passMode`（`'gbuffer'` / `'shadow'`）及材质配置（`alphaMask`、`doubleSided`）派生 `fs_main` 或 `fs_shadow`（不透明阴影走纯深度无片元通道）。
+  - 引擎自动根据 `passMode`（`'gbuffer'` / `'shadow'`）及材质配置（`alphaMask`、`doubleSided`）派生 `fs_main` 或 `fs_shadow`（不透明阴影生成空 `@fragment fn fs_shadow() {}` 且 `targets: []`，在零颜色带宽开销下兼容 Safari/WebKit `GPURenderBundle` 校验）。
 
 ### 5.3 运行时 `ShaderAssembler` 5 段式拼接与 `StructSchema` 对齐
 - **内存布局单点真源（`StructSchema`）**：核心数据结构体（`EngineUniforms`、`SceneUniforms`、`ViewUniforms`、`SceneNode`、`NodePatch`、`MaterialData`、`Frustum`、`DirectionalLight`、`PointLight`）通过轻量 `defineStruct` 工具统一定义，按 WGSL 对齐规则自动生成 JS 字节偏移常量与 WGSL `struct` 源码，杜绝内存布局错位。
@@ -151,9 +151,12 @@
 
 - **按材质拆桶绘制**：`DrawBucket = (meshId, materialId)`。同 Mesh 同材质的所有实例合并进同一桶单次 `drawIndexedIndirect`；不同材质拆分为独立桶，`sortedBuckets` 仅在 `bucketsDirty` 时按 `(effect.id, materialId)` 重排并缓存，以最小化 `setPipeline` 和 `setBindGroup(3)` 切换次数。
 - **零变体贴图缺失兜底**：标准 PBR 材质缺失某张贴图时绑定引擎默认 `1×1` 纹理，保持所有标准 PBR 物体共用同一个 `GBuffer` Pipeline。
-- **`GPURenderBundle` 预录制与冗余绑定消除**：
+- **`GPURenderBundle` 预录制与跨浏览器兼容规范**：
   - `ShadowPass` 与各相机 `ThinGBufferPass` 的 `drawIndexedIndirect` 命令序列在 `SceneRenderCache` 中预录为 `GPURenderBundle`（仅在 `bucketsDirty`、`viewCount` 变更、缓冲区扩容或材质管线版本变化时重建），每帧主循环仅调用 `pass.executeBundles([bundle])`。
-  - 支持 `'indirect-first-instance'` 时将 `@group(2)` 绑定提至桶遍历循环外，并对相邻同 `meshId` 去重 `setVertexBuffer` / `setIndexBuffer`；`DeferredLightingPass` 中 `PointLightVolume` 直接延续 `DirectionalLight` 兼容布局的 `@group(0)` / `@group(1)` 绑定。
+  - **Apple Metal / Safari WebKit 兼容两点约束**：
+    1. 录制 `GPURenderBundle` 时为每个桶显式写出完整绑定（`setPipeline`、`setBindGroup(0..3)`、`setVertexBuffer`、`setIndexBuffer`），兼容 Metal `MTLIndirectCommandBuffer` 间接槽位不跨绘制继承状态的特性；
+    2. 不透明 `Shadow` 管线统一附带空片元 `fs_shadow()`（`targets: []`），避免 Safari/WebKit `RenderBundleEncoder.setPipeline` 对 `fragment: undefined` 校验失败，使 `ShadowPass` 与 `ThinGBufferPass` 在 Chrome 与 Safari 下均原生走 `GPURenderBundle`。
+  - 直接非 Bundle 回退路径仍保留跨桶状态去重，并在支持 `'indirect-first-instance'` 时将 `@group(2)` 提至循环外；`DeferredLightingPass` 中 `PointLightVolume` 直接延续 `DirectionalLight` 兼容布局的 `@group(0)` / `@group(1)` 绑定。
 - **脏检查上传与零每帧临时分配**：
   - `beginFrame()` 与 `render()` 解耦，Tier 0 `EngineUniforms` 每帧仅上传 1 次；静态常量（如 `pipRectBuffer`）在初始化时写入。
   - `resetParamsBuffer` / `cullingParamsBuffer` 归属各 `SceneRenderCache` 并复用预分配 Staging `Uint32Array`；`activePageIdsBuffer`、`dirLightBuffer`（含 Shadow 正交矩阵缓存）与 `pointLightBuffer` 仅在参数或 `dispatchTable` 实际变化时上传。

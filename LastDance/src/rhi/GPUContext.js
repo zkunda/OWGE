@@ -17,12 +17,16 @@ export class GPUContext {
     this.context = context;
     this.presentationFormat = presentationFormat;
     this.supportsIndirectFirstInstance = device.features.has('indirect-first-instance');
+    this.firstError = null;
     this.lastError = null;
     this.width = 1;
     this.height = 1;
 
     this.device.addEventListener('uncapturederror', (event) => {
       const msg = event.error?.message || String(event.error);
+      if (!this.firstError) {
+        this.firstError = msg;
+      }
       this.lastError = msg;
       console.error(`[WebGPU UncapturedError] ${msg}`);
     });
@@ -141,6 +145,29 @@ export class GPUContext {
     }
 
     return module;
+  }
+
+  /**
+   * 同步包裹一段 GPU 创建或 Pass 录制，精确记录首个带标签的 Validation Error
+   * @template T
+   * @param {string} label
+   * @param {() => T} fn
+   * @returns {T}
+   */
+  trackValidation(label, fn) {
+    this.device.pushErrorScope('validation');
+    try {
+      return fn();
+    } finally {
+      this.device.popErrorScope().then((err) => {
+        if (err) {
+          const msg = `[${label}] ${err.message}`;
+          if (!this.firstError) this.firstError = msg;
+          this.lastError = msg;
+          console.error(`[WebGPU Validation:${label}] ${err.message}`);
+        }
+      });
+    }
   }
 
   /**

@@ -76,7 +76,7 @@ test('ShaderAssembler produces valid GBuffer and Shadow shaders with custom Hook
 
   const opaqueEffect = { id: 'opaque_std', alphaMask: false };
   const shadowOpaque = ShaderAssembler.buildSurfaceShader(opaqueEffect, 'shadow', true);
-  assert.ok(!shadowOpaque.code.includes('fn fs_shadow('));
+  assert.ok(shadowOpaque.code.includes('fn fs_shadow()'));
   assert.ok(!shadowOpaque.code.includes('fn user_fragment('));
 });
 

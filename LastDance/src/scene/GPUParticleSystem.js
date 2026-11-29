@@ -78,14 +78,16 @@ async function getSharedParticleBase(gpu) {
     // 注意：buildParticlePrepareShader 依赖 @group(1) nodes 但 cs_prepare 本身没用到，只传组0
     const prepareAsm = ShaderAssembler.buildParticlePrepareShader();
     const prepareMod = await gpu.createShaderModule('ParticlePrepareCS', prepareAsm.code, prepareAsm.sections);
-    const preparePipeline = device.createComputePipeline({
-      label: 'ParticlePreparePipeline',
-      layout: device.createPipelineLayout({
-        label: 'ParticlePreparePipelineLayout',
-        bindGroupLayouts: [prepareGroup0Layout],
-      }),
-      compute: { module: prepareMod, entryPoint: 'cs_prepare' },
-    });
+    const preparePipeline = gpu.trackValidation('Create_ParticlePreparePipeline', () =>
+      device.createComputePipeline({
+        label: 'ParticlePreparePipeline',
+        layout: device.createPipelineLayout({
+          label: 'ParticlePreparePipelineLayout',
+          bindGroupLayouts: [prepareGroup0Layout],
+        }),
+        compute: { module: prepareMod, entryPoint: 'cs_prepare' },
+      })
+    );
 
     const simPipelineLayout = device.createPipelineLayout({
       label: 'ParticleSimPipelineLayout',
@@ -150,17 +152,21 @@ async function getEffectPipelines(gpu, base, effect) {
   const simAsm = ShaderAssembler.buildParticleSimulateShader(effect);
   const simMod = await gpu.createShaderModule(`ParticleSim_${effect.id}`, simAsm.code, simAsm.sections);
 
-  const emitPipeline = device.createComputePipeline({
-    label: `ParticleEmit_${effect.id}`,
-    layout: base.simPipelineLayout,
-    compute: { module: simMod, entryPoint: 'cs_emit' },
-  });
+  const emitPipeline = gpu.trackValidation(`Create_ParticleEmit_${effect.id}`, () =>
+    device.createComputePipeline({
+      label: `ParticleEmit_${effect.id}`,
+      layout: base.simPipelineLayout,
+      compute: { module: simMod, entryPoint: 'cs_emit' },
+    })
+  );
 
-  const simPipeline = device.createComputePipeline({
-    label: `ParticleSimulate_${effect.id}`,
-    layout: base.simPipelineLayout,
-    compute: { module: simMod, entryPoint: 'cs_simulate' },
-  });
+  const simPipeline = gpu.trackValidation(`Create_ParticleSimulate_${effect.id}`, () =>
+    device.createComputePipeline({
+      label: `ParticleSimulate_${effect.id}`,
+      layout: base.simPipelineLayout,
+      compute: { module: simMod, entryPoint: 'cs_simulate' },
+    })
+  );
 
   const renAsm = ShaderAssembler.buildParticleRenderShader(effect);
   const renMod = await gpu.createShaderModule(`ParticleRender_${effect.id}`, renAsm.code, renAsm.sections);
@@ -175,22 +181,24 @@ async function getEffectPipelines(gpu, base, effect) {
         alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
       };
 
-  const renderPipeline = device.createRenderPipeline({
-    label: `ParticleRender_${effect.id}`,
-    layout: base.renderPipelineLayout,
-    vertex: { module: renMod, entryPoint: 'vs_particle' },
-    fragment: {
-      module: renMod,
-      entryPoint: 'fs_particle',
-      targets: [{ format: 'rgba16float', blend: blendState }],
-    },
-    primitive: { topology: 'triangle-list', cullMode: 'none' },
-    depthStencil: {
-      format: 'depth32float',
-      depthWriteEnabled: false,
-      depthCompare: 'greater-equal',
-    },
-  });
+  const renderPipeline = gpu.trackValidation(`Create_ParticleRender_${effect.id}`, () =>
+    device.createRenderPipeline({
+      label: `ParticleRender_${effect.id}`,
+      layout: base.renderPipelineLayout,
+      vertex: { module: renMod, entryPoint: 'vs_particle' },
+      fragment: {
+        module: renMod,
+        entryPoint: 'fs_particle',
+        targets: [{ format: 'rgba16float', blend: blendState }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'none' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: false,
+        depthCompare: 'greater-equal',
+      },
+    })
+  );
 
   const entry = { emitPipeline, simPipeline, renderPipeline };
   base.effectCache.set(key, entry);
