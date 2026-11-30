@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "name": "CargoHookMat_VFS",
+
+  "shader": "/shaders/pulse_stripe.wgsl",
+
+  "renderState": {
+    "alphaMode": "opaque",
+    "doubleSided": false,
+    "castShadow": true
+  },
+
+  "params": {
+    "baseColor": [1, 0, 0, 1.0],
+    "emissive": [0.0, 0.0, 0.0],
+    "metallic": 0.3,
+    "roughness": 0.35,
+    "ao": 1.0,
+    "normalScale": 1.0,
+    "alphaCutoff": 0.5,
+    "shadingModelId": 0,
+    "uvTransform": {
+      "offset": [0.0, 0.0],
+      "scale": [1.0, 1.0],
+      "rotation": 0.0
+    },
+    "custom0": [0.2, 1.0, 0.6, 1.0],
+    "custom1": [0.0, 0.0, 0.0, 0.0]
+  },
+
+  "textures": {
+    "albedo": null,
+    "normal": null,
+    "mr": null,
+    "emissive": null,
+    "custom0": null,
+    "custom1": null
+  },
+
+  "sampler": {
+    "addressModeU": "repeat",
+    "addressModeV": "repeat",
+    "magFilter": "linear",
+    "minFilter": "linear",
+    "mipmapFilter": "linear",
+    "maxAnisotropy": 4
+  }
+}

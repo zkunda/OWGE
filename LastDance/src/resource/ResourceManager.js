@@ -5,8 +5,35 @@
 import { MaterialDataSchema, SkeletonBoneMetaSchema } from '../rhi/StructSchema.js';
 import { getSharedLayouts } from '../rhi/SharedLayouts.js';
 import { PagedSlabAllocator } from '../rhi/PagedSlabAllocator.js';
+import { VirtualFileSystem, MemoryFileSystem, normalizeLogicalPath } from './VirtualFileSystem.js';
+import { ElectronLocalFileSystem } from './ElectronLocalFileSystem.js';
+import { ManifestManager } from './ManifestManager.js';
+import { readKTX2HeaderFromHandle, readKTX2LevelData } from './KTX2Parser.js';
+import { parseGLB } from './GLBParser.js';
+import { ShaderAssembler } from '../render/ShaderAssembler.js';
 
 const INVALID_ID = 0xFFFFFFFF;
+
+export const DEFAULT_PBR_SHADER_PATH = '/engine/shaders/pbr.wgsl';
+
+const BUILTIN_PBR_WGSL = /* wgsl */ `
+fn user_vertex(in : VertexInput, node : SceneNode, instanceIdx : u32) -> VertexSurface {
+    return default_vertex(in);
+}
+
+fn user_fragment(in : VertexOut, mat : MaterialData) -> SurfaceOutput {
+    return default_fragment(in, mat);
+}
+`;
+
+const TEXTURE_SLOT_DEFAULT_COLORSPACE = Object.freeze({
+  albedo: 'srgb',
+  normal: 'linear',
+  mr: 'linear',
+  emissive: 'srgb',
+  custom0: 'linear',
+  custom1: 'linear',
+});
 
 export const DefaultPBRShader = {
   id: 'default_pbr',
@@ -25,9 +52,16 @@ export const DefaultSkinnedPBRShader = {
 export class ResourceManager {
   /**
    * @param {import('../rhi/GPUContext.js').GPUContext} gpu
+   * @param {{ vfs?: VirtualFileSystem }} [options]
    */
-  constructor(gpu) {
+  constructor(gpu, options = {}) {
     this.gpu = gpu;
+    this.vfs = options.vfs || new VirtualFileSystem();
+    this.engineFS = new MemoryFileSystem('EngineBuiltins');
+    this.engineFS.setFile(DEFAULT_PBR_SHADER_PATH, BUILTIN_PBR_WGSL);
+    this.vfs.mount('/engine/', this.engineFS, -100);
+    this.electronLocalFS = null;
+    this.manifestManager = null;
     this.meshes = [];
     this.materials = [];
     this.textures = [];
@@ -41,8 +75,12 @@ export class ResourceManager {
     this._textureCache = new Map();
     this._meshCache = new Map();
     this._skeletonCache = new Map();
+    this._shaderCache = new Map();
+    this._materialCache = new Map();
     this._pendingTextureLoads = new Map();
     this._pendingMeshLoads = new Map();
+    this._pendingShaderLoads = new Map();
+    this._pendingMaterialLoads = new Map();
     this._pendingDestroyResources = [];
 
     this.skeletonSlabAllocator = new PagedSlabAllocator(2);
@@ -51,6 +89,10 @@ export class ResourceManager {
 
     this.materialDirtyVersion = 0;
     this.gpuTextureBytes = 0;
+
+    this._mipmapShaderModule = null;
+    this._mipmapBindGroupLayout = null;
+    this._mipmapPipelines = new Map();
   }
 
   /**
@@ -75,6 +117,32 @@ export class ResourceManager {
     };
 
     this._ensureSkeletonBuffer(this.skeletonSlabAllocator.totalCapacityBones);
+  }
+
+  /**
+   * 若当前运行于 Electron 环境且 preload 暴露了 window.lastdanceFS，则自动挂载本地白名单资产目录作为高优先级 VFS Overlay
+   * @param {{ priority?: number, bridge?: object }} [options]
+   */
+  async mountElectronLocalFS({ priority = 1000, bridge = globalThis.lastdanceFS } = {}) {
+    if (!ElectronLocalFileSystem.isAvailable(bridge)) {
+      return null;
+    }
+    const localFS = new ElectronLocalFileSystem({ bridge });
+    await localFS.init();
+    this.vfs.mountOverlay(localFS, priority);
+    this.electronLocalFS = localFS;
+    return localFS;
+  }
+
+  /**
+   * Web / 移动端浏览器资产引导：加载根 manifest.json，命中 IndexedDB 或下载 .pak 并挂载到 VFS
+   * @param {{ manifestUrl?: string, fetchImpl?: typeof fetch, cacheDB?: import('./PakCacheDB.js').PakCacheDB, baseUrl?: string }} [options]
+   */
+  async mountWebAssets({ manifestUrl = './manifest.json', fetchImpl, cacheDB, baseUrl } = {}) {
+    const manager = new ManifestManager(this.vfs, { fetchImpl, cacheDB, baseUrl });
+    await manager.loadRootManifest(manifestUrl);
+    this.manifestManager = manager;
+    return manager;
   }
 
   _ensureSkeletonBuffer(capacityBones) {
@@ -197,6 +265,238 @@ export class ResourceManager {
     const cacheKey = options ? this.makeTextureCacheKey(key, options) : key;
     const hit = this._textureCache.get(cacheKey);
     return hit && !hit.disposed ? hit : null;
+  }
+
+  /**
+   * 通过 VFS 加载纹理（支持开源 .ktx2 容器按 Mip readRange 流式上传，以及 PNG/WebP/JPG + GPU Blit Mipmap 生成）
+   * @param {string} logicalPath
+   * @param {{ colorSpace?: 'linear' | 'srgb', mipmapped?: boolean, persistent?: boolean }} [options]
+   */
+  async loadTexture(logicalPath, { colorSpace = 'linear', mipmapped = true, persistent = false } = {}) {
+    const normPath = normalizeLogicalPath(logicalPath);
+    const isKTX2 = normPath.toLowerCase().endsWith('.ktx2');
+
+    // .ktx2 自身携带精确 vkFormat（含 sRGB/Linear 与 Mip 级数），按规范化路径缓存
+    const cacheOpts = isKTX2 ? { colorSpace: 'ktx2', mipmapped: true } : { colorSpace, mipmapped };
+
+    return this.loadSharedTexture(normPath, cacheOpts, async () => {
+      const handle = this.vfs.resolveHandle(normPath);
+      if (!handle) {
+        throw new Error(`[ResourceManager] Texture not found in VFS: ${normPath}`);
+      }
+
+      if (isKTX2) {
+        return this._loadKTX2Texture(normPath, handle, persistent);
+      }
+      return this._loadImageTexture(normPath, handle, { colorSpace, mipmapped, persistent });
+    });
+  }
+
+  async _loadKTX2Texture(normPath, handle, persistent) {
+    const { device } = this.gpu;
+    const header = await readKTX2HeaderFromHandle(handle);
+    const { formatInfo } = header;
+
+    if (formatInfo.isASTC && !this.gpu.supportsASTC) {
+      throw new Error(
+        `[ResourceManager] Device does not support ASTC texture format "${formatInfo.gpuFormat}" for ${normPath}`
+      );
+    }
+
+    const texture = device.createTexture({
+      label: normPath,
+      size: [header.width, header.height, 1],
+      mipLevelCount: header.levelCount,
+      format: formatInfo.gpuFormat,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+
+    let totalBytes = 0;
+    // 按 KTX2 文件物理顺序（从小 Mip 到大 Mip）逐级 readRange 上传，对顺序 I/O 更友好
+    for (let level = header.levelCount - 1; level >= 0; level--) {
+      const lvl = header.levels[level];
+      const buf = await readKTX2LevelData(handle, header, level);
+      totalBytes += buf.byteLength;
+      device.queue.writeTexture(
+        { texture, mipLevel: level },
+        new Uint8Array(buf),
+        { bytesPerRow: lvl.bytesPerRow, rowsPerImage: lvl.rowsPerImage },
+        [lvl.copyWidth, lvl.copyHeight, 1]
+      );
+    }
+
+    return {
+      label: normPath,
+      texture,
+      width: header.width,
+      height: header.height,
+      format: formatInfo.gpuFormat,
+      byteSize: totalBytes,
+      persistent,
+    };
+  }
+
+  async _loadImageTexture(normPath, handle, { colorSpace, mipmapped, persistent }) {
+    const { device } = this.gpu;
+    if (typeof createImageBitmap !== 'function') {
+      throw new Error(`[ResourceManager] createImageBitmap is unavailable in this environment for ${normPath}`);
+    }
+
+    const rawBuf = await handle.readAll();
+    const bitmap = await createImageBitmap(new Blob([rawBuf]), { colorSpaceConversion: 'none' });
+    const width = bitmap.width;
+    const height = bitmap.height;
+    const format = colorSpace === 'srgb' ? 'rgba8unorm-srgb' : 'rgba8unorm';
+    const mipLevelCount = mipmapped ? (Math.floor(Math.log2(Math.max(width, height))) + 1) : 1;
+
+    const renderAttachmentFlag = typeof GPUTextureUsage !== 'undefined' && GPUTextureUsage.RENDER_ATTACHMENT
+      ? GPUTextureUsage.RENDER_ATTACHMENT
+      : 16;
+
+    const texture = device.createTexture({
+      label: normPath,
+      size: [width, height, 1],
+      mipLevelCount,
+      format,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | renderAttachmentFlag,
+    });
+
+    device.queue.copyExternalImageToTexture(
+      { source: bitmap },
+      { texture, mipLevel: 0 },
+      [width, height]
+    );
+    if (typeof bitmap.close === 'function') {
+      bitmap.close();
+    }
+
+    if (mipLevelCount > 1) {
+      this._generateMipmaps(texture, format, mipLevelCount);
+    }
+
+    let totalBytes = 0;
+    let w = width;
+    let h = height;
+    for (let i = 0; i < mipLevelCount; i++) {
+      totalBytes += w * h * 4;
+      w = Math.max(1, w >> 1);
+      h = Math.max(1, h >> 1);
+    }
+
+    return {
+      label: normPath,
+      texture,
+      width,
+      height,
+      format,
+      byteSize: totalBytes,
+      persistent,
+    };
+  }
+
+  _getMipmapBlitPipeline(format) {
+    let pipeline = this._mipmapPipelines.get(format);
+    if (pipeline) return pipeline;
+
+    const { device } = this.gpu;
+    if (!this._mipmapShaderModule) {
+      this._mipmapShaderModule = device.createShaderModule({
+        label: 'ResourceManager_MipmapBlit',
+        code: /* wgsl */ `
+          struct VSOut {
+            @builtin(position) pos : vec4f,
+            @location(0) uv : vec2f,
+          };
+          @vertex
+          fn vs_main(@builtin(vertex_index) vid : u32) -> VSOut {
+            var pos = array<vec2f, 3>(
+              vec2f(-1.0, -1.0),
+              vec2f( 3.0, -1.0),
+              vec2f(-1.0,  3.0)
+            );
+            var out : VSOut;
+            let p = pos[vid];
+            out.pos = vec4f(p, 0.0, 1.0);
+            out.uv = vec2f(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+            return out;
+          }
+          @group(0) @binding(0) var srcTex : texture_2d<f32>;
+          @group(0) @binding(1) var srcSampler : sampler;
+          @fragment
+          fn fs_main(in : VSOut) -> @location(0) vec4f {
+            return textureSample(srcTex, srcSampler, in.uv);
+          }
+        `,
+      });
+    }
+
+    if (!this._mipmapBindGroupLayout) {
+      this._mipmapBindGroupLayout = device.createBindGroupLayout({
+        label: 'ResourceManager_MipmapBlit_BGL',
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+          { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        ],
+      });
+    }
+
+    const layout = device.createPipelineLayout({
+      label: 'ResourceManager_MipmapBlit_PL',
+      bindGroupLayouts: [this._mipmapBindGroupLayout],
+    });
+
+    pipeline = device.createRenderPipeline({
+      label: `ResourceManager_MipmapBlit_${format}`,
+      layout,
+      vertex: { module: this._mipmapShaderModule, entryPoint: 'vs_main' },
+      fragment: {
+        module: this._mipmapShaderModule,
+        entryPoint: 'fs_main',
+        targets: [{ format }],
+      },
+      primitive: { topology: 'triangle-list' },
+    });
+
+    this._mipmapPipelines.set(format, pipeline);
+    return pipeline;
+  }
+
+  _generateMipmaps(texture, format, mipLevelCount) {
+    const { device } = this.gpu;
+    const pipeline = this._getMipmapBlitPipeline(format);
+    const sampler = this.getSampler({
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'nearest',
+    });
+
+    const encoder = device.createCommandEncoder({ label: 'ResourceManager_GenerateMipmaps' });
+    for (let mip = 1; mip < mipLevelCount; mip++) {
+      const srcView = texture.createView({ baseMipLevel: mip - 1, mipLevelCount: 1 });
+      const dstView = texture.createView({ baseMipLevel: mip, mipLevelCount: 1 });
+      const bindGroup = device.createBindGroup({
+        layout: this._mipmapBindGroupLayout,
+        entries: [
+          { binding: 0, resource: srcView },
+          { binding: 1, resource: sampler },
+        ],
+      });
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view: dstView,
+          loadOp: 'clear',
+          storeOp: 'store',
+          clearValue: { r: 0, g: 0, b: 0, a: 1 },
+        }],
+      });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.draw(3);
+      pass.end();
+    }
+    device.queue.submit([encoder.finish()]);
   }
 
   /**
@@ -689,15 +989,19 @@ export class ResourceManager {
   }
 
   createMaterial({
+    key = null,
     label = 'Material',
     effect = DefaultPBRShader,
+    renderState = null,
     baseColor = [1, 1, 1, 1],
     emissive = [0, 0, 0],
     metallic = 0.0,
     roughness = 0.5,
     ao = 1.0,
+    normalScale = 1.0,
     alphaCutoff = 0.5,
     shadingModelId = 0,
+    uvTransform = null,
     custom0 = [0, 0, 0, 0],
     custom1 = [0, 0, 0, 0],
     textures = {},
@@ -705,6 +1009,13 @@ export class ResourceManager {
     samplerOptions = null,
     persistent = false,
   } = {}) {
+    if (key) {
+      const existing = this._materialCache.get(key);
+      if (existing && !existing.disposed) {
+        return existing;
+      }
+    }
+
     const { device } = this.gpu;
     const materialId = this._freeMaterialIds.length > 0 ? this._freeMaterialIds.pop() : this.materials.length;
 
@@ -715,14 +1026,41 @@ export class ResourceManager {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
+    const normalizedRenderState = {
+      alphaMode: renderState?.alphaMode ?? (effect?.alphaMask ? 'mask' : 'opaque'),
+      doubleSided: Boolean(renderState?.doubleSided ?? effect?.doubleSided ?? false),
+      castShadow: renderState?.castShadow !== undefined ? Boolean(renderState.castShadow) : true,
+    };
+
+    const normalizedUvTransform = {
+      offset: uvTransform?.offset ? [uvTransform.offset[0] ?? 0, uvTransform.offset[1] ?? 0] : [0, 0],
+      scale: uvTransform?.scale ? [uvTransform.scale[0] ?? 1, uvTransform.scale[1] ?? 1] : [1, 1],
+      rotation: uvTransform?.rotation ?? 0.0,
+    };
+
     const resolvedSampler = sampler || (samplerOptions ? this.getSampler(samplerOptions) : this.defaultSampler);
     const mat = {
       materialId,
+      key,
       label,
       effect,
+      shaderPath: effect?.path || effect?.id || DEFAULT_PBR_SHADER_PATH,
+      renderState: normalizedRenderState,
       staging,
       uniformBuffer,
-      params: { baseColor, emissive, metallic, roughness, ao, alphaCutoff, shadingModelId, custom0, custom1 },
+      params: {
+        baseColor: [...baseColor],
+        emissive: [...emissive],
+        metallic,
+        roughness,
+        ao,
+        normalScale,
+        alphaCutoff,
+        shadingModelId,
+        uvTransform: normalizedUvTransform,
+        custom0: [...custom0],
+        custom1: [...custom1],
+      },
       textures: {
         albedo: this._retainTextureSlot(textures.albedo),
         normal: this._retainTextureSlot(textures.normal),
@@ -744,7 +1082,299 @@ export class ResourceManager {
     this._rebuildMaterialBindGroup(mat);
 
     this.materials[materialId] = mat;
+    if (key) {
+      this._materialCache.set(key, mat);
+    }
     return mat;
+  }
+
+  /**
+   * 通过 VFS 加载并校验单文件 `.wgsl` Hook 着色器（按规范化路径缓存与并发去重）
+   * @param {string} logicalPath
+   */
+  async loadShader(logicalPath) {
+    const normPath = normalizeLogicalPath(logicalPath);
+    const cached = this._shaderCache.get(normPath);
+    if (cached) {
+      return cached;
+    }
+    const pending = this._pendingShaderLoads.get(normPath);
+    if (pending) {
+      return pending;
+    }
+
+    const promise = (async () => {
+      const code = await this.vfs.readText(normPath);
+      if (code.trim()) {
+        ShaderAssembler.validateHookCode(normPath, code);
+      }
+      const shaderObj = {
+        id: normPath,
+        path: normPath,
+        code,
+      };
+      this._shaderCache.set(normPath, shaderObj);
+      return shaderObj;
+    })();
+
+    this._pendingShaderLoads.set(normPath, promise);
+    try {
+      return await promise;
+    } finally {
+      this._pendingShaderLoads.delete(normPath);
+    }
+  }
+
+  /**
+   * 通过 VFS 加载 `*.material.json` 资产（支持占位纹理立即可用 + 贴图异步热替换与按路径共享合批）
+   * @param {string} logicalPath
+   * @param {{ persistent?: boolean, awaitTextures?: boolean }} [options]
+   */
+  async loadMaterial(logicalPath, { persistent = false, awaitTextures = true } = {}) {
+    const normPath = normalizeLogicalPath(logicalPath);
+    const cached = this._materialCache.get(normPath);
+    if (cached && !cached.disposed) {
+      return cached;
+    }
+    const pending = this._pendingMaterialLoads.get(normPath);
+    if (pending) {
+      return pending;
+    }
+
+    const promise = (async () => {
+      const json = await this.vfs.readJSON(normPath);
+      if (json.version !== undefined && json.version !== 1) {
+        throw new Error(`[ResourceManager] Unsupported material version ${json.version} in ${normPath}`);
+      }
+
+      const shaderPath = json.shader || DEFAULT_PBR_SHADER_PATH;
+      const shader = await this.loadShader(shaderPath);
+
+      const p = json.params || {};
+      const rs = json.renderState || {};
+      const defaultName = normPath.slice(normPath.lastIndexOf('/') + 1).replace(/\.material\.json$/i, '');
+
+      // 先以 1x1 占位纹理立刻创建材质，保证首帧零等待
+      const mat = this.createMaterial({
+        key: normPath,
+        label: json.name || defaultName || 'Material',
+        effect: shader,
+        renderState: {
+          alphaMode: rs.alphaMode ?? 'opaque',
+          doubleSided: Boolean(rs.doubleSided ?? false),
+          castShadow: rs.castShadow !== undefined ? Boolean(rs.castShadow) : true,
+        },
+        baseColor: p.baseColor ?? [1, 1, 1, 1],
+        emissive: p.emissive ?? [0, 0, 0],
+        metallic: p.metallic ?? 0.0,
+        roughness: p.roughness ?? 0.5,
+        ao: p.ao ?? 1.0,
+        normalScale: p.normalScale ?? 1.0,
+        alphaCutoff: p.alphaCutoff ?? 0.5,
+        shadingModelId: p.shadingModelId ?? 0,
+        uvTransform: p.uvTransform ?? null,
+        custom0: p.custom0 ?? [0, 0, 0, 0],
+        custom1: p.custom1 ?? [0, 0, 0, 0],
+        samplerOptions: json.sampler ?? null,
+        persistent,
+      });
+
+      const texConfig = json.textures || {};
+      const loadTasks = [];
+      for (const slot of Object.keys(TEXTURE_SLOT_DEFAULT_COLORSPACE)) {
+        const entry = texConfig[slot];
+        if (!entry) continue;
+
+        const texPath = typeof entry === 'string' ? entry : entry.path;
+        if (!texPath) continue;
+
+        const colorSpace = (typeof entry === 'object' && entry.colorSpace)
+          ? entry.colorSpace
+          : TEXTURE_SLOT_DEFAULT_COLORSPACE[slot];
+        const mipmapped = (typeof entry === 'object' && entry.mipmapped !== undefined)
+          ? Boolean(entry.mipmapped)
+          : true;
+
+        loadTasks.push(
+          this.loadTexture(texPath, { colorSpace, mipmapped, persistent }).then((tex) => [slot, tex])
+        );
+      }
+
+      if (loadTasks.length > 0) {
+        const applyTextures = Promise.all(loadTasks).then((pairs) => {
+          if (mat.disposed) return;
+          const patch = {};
+          for (const [slot, tex] of pairs) {
+            patch[slot] = tex;
+          }
+          this.setMaterialTextures(mat.materialId, patch);
+        });
+        mat.texturesReadyPromise = applyTextures;
+        if (awaitTextures) {
+          await applyTextures;
+        }
+      } else {
+        mat.texturesReadyPromise = Promise.resolve();
+      }
+
+      return mat;
+    })();
+
+    this._pendingMaterialLoads.set(normPath, promise);
+    try {
+      return await promise;
+    } finally {
+      this._pendingMaterialLoads.delete(normPath);
+    }
+  }
+
+  /**
+   * 通过 VFS 加载 `.glb`（glTF 2.0）资产，并自动注册 Skeleton、Embedded Texture、Material 与 Mesh
+   * @param {string} logicalPath
+   * @param {{ persistent?: boolean, decodeTextures?: boolean, shader?: string }} [options]
+   */
+  async loadGLB(logicalPath, {
+    persistent = false,
+    decodeTextures = true,
+    shader = DEFAULT_PBR_SHADER_PATH,
+  } = {}) {
+    const normPath = normalizeLogicalPath(logicalPath);
+    const rawBuf = await this.vfs.readAll(normPath);
+    const parsed = parseGLB(rawBuf);
+    const shaderObj = await this.loadShader(shader);
+
+    // 1. 注册骨架（GLBParser 已完成拓扑排序）
+    const skeletons = parsed.skins.map((skin, idx) =>
+      this.registerSkeleton({
+        key: `${normPath}#skin:${idx}`,
+        label: skin.name,
+        parentIndices: skin.parentIndices,
+        restPos: skin.restPos,
+        restRot: skin.restRot,
+        restScale: skin.restScale,
+        inverseBindMatrices: skin.inverseBindMatrices,
+        jointNames: skin.jointNames,
+        persistent,
+      })
+    );
+
+    // 2. 按需解码内嵌图片纹理（区分 sRGB / linear 缓存键）
+    const textures = new Map();
+    const decodeEmbeddedImage = async (imgIdx, colorSpace) => {
+      if (imgIdx < 0 || !decodeTextures || typeof createImageBitmap !== 'function') return null;
+      const img = parsed.images[imgIdx];
+      if (!img || !img.bytes) return null;
+      const key = `${normPath}#img:${imgIdx}`;
+      const cacheKey = this.makeTextureCacheKey(key, { colorSpace, mipmapped: true });
+      if (textures.has(cacheKey)) return textures.get(cacheKey);
+
+      const tex = await this.loadSharedTexture(key, { colorSpace, mipmapped: true }, async () => {
+        const blob = new Blob([img.bytes], { type: img.mimeType || 'image/png' });
+        const bitmap = await createImageBitmap(blob, { colorSpaceConversion: 'none' });
+        const width = bitmap.width;
+        const height = bitmap.height;
+        const format = colorSpace === 'srgb' ? 'rgba8unorm-srgb' : 'rgba8unorm';
+        const mipLevelCount = Math.floor(Math.log2(Math.max(width, height))) + 1;
+        const renderAttachmentFlag = typeof GPUTextureUsage !== 'undefined' && GPUTextureUsage.RENDER_ATTACHMENT
+          ? GPUTextureUsage.RENDER_ATTACHMENT
+          : 16;
+
+        const gpuTex = this.gpu.device.createTexture({
+          label: `${normPath}#img:${imgIdx}`,
+          size: [width, height, 1],
+          mipLevelCount,
+          format,
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | renderAttachmentFlag,
+        });
+        this.gpu.device.queue.copyExternalImageToTexture({ source: bitmap }, { texture: gpuTex, mipLevel: 0 }, [width, height]);
+        bitmap.close?.();
+        if (mipLevelCount > 1) {
+          this._generateMipmaps(gpuTex, format, mipLevelCount);
+        }
+
+        let byteSize = 0;
+        let w = width;
+        let h = height;
+        for (let m = 0; m < mipLevelCount; m++) {
+          byteSize += w * h * 4;
+          w = Math.max(1, w >> 1);
+          h = Math.max(1, h >> 1);
+        }
+        return { label: img.name, texture: gpuTex, width, height, format, byteSize, persistent };
+      });
+      textures.set(cacheKey, tex);
+      return tex;
+    };
+
+    // 3. 创建材质（遵循 MaterialFormat.md 的 glTF 映射规范）
+    const materials = [];
+    for (let i = 0; i < parsed.materials.length; i++) {
+      const m = parsed.materials[i];
+      const [albedoTex, normalTex, mrTex, emissiveTex] = await Promise.all([
+        decodeEmbeddedImage(m.textureIndices.albedo, 'srgb'),
+        decodeEmbeddedImage(m.textureIndices.normal, 'linear'),
+        decodeEmbeddedImage(m.textureIndices.mr, 'linear'),
+        decodeEmbeddedImage(m.textureIndices.emissive, 'srgb'),
+      ]);
+
+      const mat = this.createMaterial({
+        key: `${normPath}#mat:${i}`,
+        label: m.name,
+        effect: shaderObj,
+        renderState: m.renderState,
+        ...m.params,
+        textures: {
+          albedo: albedoTex,
+          normal: normalTex,
+          mr: mrTex,
+          emissive: emissiveTex,
+        },
+        samplerOptions: m.samplerOptions,
+        persistent,
+      });
+      materials.push(mat);
+    }
+
+    // 4. 注册网格图元（支持静态与蒙皮）
+    const meshes = parsed.meshes.map((meshDef, mIdx) => ({
+      name: meshDef.name,
+      skinIndex: meshDef.skinIndex,
+      primitives: meshDef.primitives.map((prim, pIdx) => {
+        const skel = prim.skinIndex >= 0 ? skeletons[prim.skinIndex] : null;
+        const gpuMesh = this.registerMesh({
+          key: `${normPath}#mesh:${mIdx}:${pIdx}`,
+          label: prim.label,
+          positions: prim.positions,
+          normals: prim.normals,
+          uvs: prim.uvs,
+          tangents: prim.tangents,
+          indices: prim.indices,
+          joints: prim.joints,
+          weights: prim.weights,
+          skeleton: skel,
+          bounds: prim.bounds,
+          persistent,
+        });
+        return {
+          mesh: gpuMesh,
+          materialIndex: prim.materialIndex,
+          material: prim.materialIndex >= 0 ? materials[prim.materialIndex] : null,
+          skeleton: skel,
+        };
+      }),
+    }));
+
+    return {
+      path: normPath,
+      meshes,
+      skeletons,
+      materials,
+      textures: Array.from(textures.values()),
+      nodes: parsed.nodes,
+      scenes: parsed.scenes,
+      animations: parsed.animations,
+      raw: parsed,
+    };
   }
 
   retainMaterial(matOrId) {
@@ -759,6 +1389,9 @@ export class ResourceManager {
     mat.refCount = Math.max(0, mat.refCount - 1);
     if (force || (!mat.persistent && mat.refCount === 0)) {
       mat.disposed = true;
+      if (mat.key && this._materialCache.get(mat.key) === mat) {
+        this._materialCache.delete(mat.key);
+      }
       for (const slot of Object.keys(mat.textures)) {
         this._releaseTextureSlot(mat.textures[slot]);
         mat.textures[slot] = null;
@@ -870,6 +1503,7 @@ export class ResourceManager {
     const fOff = MaterialDataSchema.f32Offsets;
     const uOff = MaterialDataSchema.u32Offsets;
     const p = mat.params;
+    const uvT = p.uvTransform || { offset: [0, 0], scale: [1, 1], rotation: 0.0 };
 
     f32.set(p.baseColor, fOff.baseColor);
     f32.set(p.emissive, fOff.emissive);
@@ -878,6 +1512,16 @@ export class ResourceManager {
     f32[fOff.ao] = p.ao;
     f32[fOff.alphaCutoff] = p.alphaCutoff;
     u32[uOff.shadingModelId] = p.shadingModelId;
+
+    f32[fOff.uvOffsetScale + 0] = uvT.offset[0] ?? 0.0;
+    f32[fOff.uvOffsetScale + 1] = uvT.offset[1] ?? 0.0;
+    f32[fOff.uvOffsetScale + 2] = uvT.scale[0] ?? 1.0;
+    f32[fOff.uvOffsetScale + 3] = uvT.scale[1] ?? 1.0;
+    f32[fOff.uvRotation] = uvT.rotation ?? 0.0;
+    f32[fOff.normalScale] = p.normalScale ?? 1.0;
+    u32[uOff.pad0] = 0;
+    u32[uOff.pad1] = 0;
+
     f32.set(p.custom0, fOff.custom0);
     f32.set(p.custom1, fOff.custom1);
 

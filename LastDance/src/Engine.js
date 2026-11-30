@@ -191,6 +191,14 @@ export class Engine {
 
     this.resources = new ResourceManager(this.gpu);
     this.resources.init();
+    const localFS = await this.resources.mountElectronLocalFS();
+    if (!localFS && typeof window !== 'undefined' && /^https?:$/i.test(window.location?.protocol || '')) {
+      try {
+        await this.resources.mountWebAssets();
+      } catch (err) {
+        console.warn('[Engine] Web manifest not loaded, falling back to built-in assets:', err.message);
+      }
+    }
 
     this.renderer = new DeferredRenderer(this.gpu, this.resources);
     await this.renderer.init(this.engineUniformBuffer);
@@ -276,15 +284,17 @@ export class Engine {
       roughness: 0.22,
       persistent: true,
     });
-    const cargoMat = this.resources.createMaterial({
-      label: 'CargoHookMat',
-      effect: PulseStripeShader,
-      baseColor: [0.24, 0.85, 0.55, 1.0],
-      metallic: 0.3,
-      roughness: 0.35,
-      custom0: [0.2, 1.0, 0.6, 1.0],
-      persistent: true,
-    });
+    const cargoMat = this.resources.vfs.exists('/materials/cargo_pulse.material.json')
+      ? await this.resources.loadMaterial('/materials/cargo_pulse.material.json', { persistent: true })
+      : this.resources.createMaterial({
+          label: 'CargoHookMat',
+          effect: PulseStripeShader,
+          baseColor: [0.24, 0.85, 0.55, 1.0],
+          metallic: 0.3,
+          roughness: 0.35,
+          custom0: [0.2, 1.0, 0.6, 1.0],
+          persistent: true,
+        });
     const violetPulseMat = this.resources.createMaterial({
       label: 'VioletPulseMat',
       effect: PulseStripeShader,
@@ -682,13 +692,20 @@ export class Engine {
     const valErr = this.gpu.firstError && this.gpu.firstError !== this.gpu.lastError
       ? `${this.gpu.firstError} (Last: ${this.gpu.lastError})`
       : (this.gpu.lastError || 'OK');
+    let vfsInfo = 'MemoryOnly';
+    if (this.resources.electronLocalFS) {
+      vfsInfo = `ElectronLocalFS(${this.resources.electronLocalFS.fileCount} files)`;
+    } else if (this.resources.manifestManager) {
+      const m = this.resources.manifestManager.getSummary();
+      vfsInfo = `PakVFS(${m.pakCount} paks, ${m.totalFiles} files, idbHits=${m.cacheHits})`;
+    }
 
     this.hudEl.textContent =
       `LastDance Engine [Scene ${this.activeSceneIdx + 1}/${this.scenes.length}: ${this.activeScene.name}]\n` +
       `Res: ${this.gpu.width}x${this.gpu.height} | FPS: ${this.currentFps} | Cams: ${s.cameraCount} (PIP[P]: ${this.enablePipCamera ? 'ON' : 'OFF'}) | View: ${debugNames[this.renderer.debugMode]}\n` +
       `Nodes: ${s.activeNodes} | ActivePages: ${s.activePages} | MaxDepth: ${s.maxDepth} | Buckets: ${s.buckets} | PtLights: ${s.pointLights} | Emitters: ${s.emitterCount ?? 0}\n` +
       extraLine +
-      `indirect-first-instance: ${this.gpu.supportsIndirectFirstInstance} | Validation: ${valErr}\n` +
+      `VFS: ${vfsInfo} | indirect-first-instance: ${this.gpu.supportsIndirectFirstInstance} | Validation: ${valErr}\n` +
       `Controls: Drag=Orbit | Wheel=Zoom | [S]=SwitchScene | [P]=TogglePIP | [R]=Reparent | [A]=AutoReparent | [0-4]=Debug`;
   }
 

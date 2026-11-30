@@ -16,4 +16,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
   windowCloseReady: () => {
     ipcRenderer.send('close-window-ready');
   }
-})
+});
+
+contextBridge.exposeInMainWorld('lastdanceFS', {
+  getRoot: () => ipcRenderer.invoke('vfs:getRoot'),
+  listIndex: () => ipcRenderer.invoke('vfs:listIndex'),
+  stat: (logicalPath) => ipcRenderer.invoke('vfs:stat', logicalPath),
+  readAll: (logicalPath) => ipcRenderer.invoke('vfs:readAll', logicalPath),
+  readRange: (logicalPath, offset, length) => ipcRenderer.invoke('vfs:readRange', logicalPath, offset, length),
+});

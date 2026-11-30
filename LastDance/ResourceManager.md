@@ -16,7 +16,7 @@
 │    - GPU Blit Mipmap 生成器 & Sampler 缓存池                                │
 ├───────────────────────────────────────────────────────────────────────────┤
 │ 3. 资产二级解析层 (Texture / Mesh / GLB / Material Parsers)                │
-│    - 贴图二级 Header (.ldtex)：width/height/format/mipCount/Mip Tail 偏移   │
+│    - 开源贴图容器 (.ktx2)：80 B Header + Level Index，原生支持 Mip 按需切片  │
 │    - 普通图 (PNG/WebP/JPG -> ImageBitmap) 与压缩块 (仅 ASTC + RGBA8 兜底)     │
 ├───────────────────────────────────────────────────────────────────────────┤
 │ 2. 包与版本缓存层 (ManifestManager + PakCacheDB + PakFileSystem)          │
@@ -50,7 +50,7 @@
    - 用于开发期散文件热替换、紧急全服补丁包、或开发环境兜底仓库。
 2. **最长前缀挂载表（Longest Prefix Walk，`Map<mountPrefix, MountNode[]>`）**：
    - 每个包或子清单在 `manifest` 中显式声明自己的 `mount` 前缀（如 `"/"`、`"/characters/"`、`"/characters/hero_001/"`、`"/maps/forest/trees/"`）。
-   - 查找 `/characters/hero_001/textures/albedo.ldtex` 时，使用 `lastIndexOf('/')` 从最深父目录逐级剥离回溯查 `Map`：
+   - 查找 `/characters/hero_001/textures/albedo.ktx2` 时，使用 `lastIndexOf('/')` 从最深父目录逐级剥离回溯查 `Map`：
      1. `/characters/hero_001/textures/` → 未命中
      2. `/characters/hero_001/` → **命中 `hero_001.pak`**（若找不到或需要继续兜底，再向 `/characters/` → `/` 回溯）
    - 查找复杂度仅取决于目录深度 D（通常 2~5 次哈希查询），与 `.pak` 总数量无关。
@@ -97,7 +97,7 @@
 
 ---
 
-## 4. `.pak` 一级目录与纹理二级 Header 规范
+## 4. `.pak` 一级目录与开源 `.ktx2` 纹理容器规范
 
 ### 4.1 `.pak` 一级格式（只管归档，不懂资产类型）
 - **设计原则**：极简二进制索引，支持零拷贝切片。
@@ -106,12 +106,12 @@
   - `TOC Entries[]`：每条记录 `pathOffset (u32)`、`pathLen (u32)`、`dataOffset (u64/u53)`、`rawSize (u32)`、`storedSize (u32)`、`codec (u8: 0=RAW, 1=DEFLATE)`（Payload 起始偏移按 **16 字节对齐**）。
   - `Data Payload`：各资产连续存放。
 
-### 4.2 纹理二级 Header（`.ldtex`）
-从 `.pak` 取到某贴图的 `(offset, size)` 后，贴图解码器只读取该资产块内的二级头：
-- **布局建议（Mip Tail 前置，兼容未来流式升级）**：
-  - `TextureHeader`（64 B）：`magic ('LDTX')`、`version`、`width`、`height`、`depthOrLayers`、`mipCount`、`mipTailFirstLevel`、`gpuFormat`（映射 `rgba8unorm(-srgb)` / `astc-4x4-*` 等枚举）、`samplerFlags`（wrap/filter/anisotropy）、`flags`（`isNormal` / `isSRGB` / `isCubemap`）。
-  - `MipTable[mipCount]`：每级记录 `{ offset, byteLength, rowPitch }`（相对本资产起点）。
-  - **数据存放顺序**：`Header + MipTable` 后紧跟 `Mip Tail`（低清层连续打包），随后是 `Mip N..0`。即便当前 `.pak` 已在内存，依然只先上传 `Mip Tail` 到小尺寸 `GPUTexture` 立即出图，按相机距离/显存预算再异步按需升级 `GPUTexture` 分辨率。
+### 4.2 纹理容器（标准 `.ktx2` / Khronos KTX 2.0）
+放弃自定义 `.ldtex`，直接采用 Khronos 开源标准 **`.ktx2`** 作为压缩与预生成 Mipmap 的贴图容器（零依赖纯 JS 解析 Header 与 Level Index）：
+- **天然适配 `readRange` 流式读取**：
+  - 固定 **80 B Header**（含 `vkFormat`、`pixelWidth`、`pixelHeight`、`levelCount`、`supercompressionScheme`）紧跟 **`levelCount × 24 B` Level Index**（记录每级 Mip 的 `byteOffset`、`byteLength`、`uncompressedByteLength`）。
+  - KTX 2.0 规范强制 Mip 数据按 **从小到大（低清 Mip 在前，高清 Mip 0 在后）** 排列，天然满足 Mip Tail 前置，通过 `FileHandle.readRange()` 即可先拉低清出图、按需再拉高清级。
+- **格式支持范围**：原生映射 `VK_FORMAT_ASTC_*`（ASTC 4×4/6×6/8×8/10×10，UNORM/SRGB）与未压缩 `VK_FORMAT_R8G8B8A8_UNORM/SRGB`、`VK_FORMAT_R16G16B16A16_SFLOAT`。
 
 ---
 

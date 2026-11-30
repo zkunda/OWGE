@@ -670,8 +670,27 @@ export class DeferredRenderer {
     cache.invalidateRenderBundles();
   }
 
+  _resolveSurfaceVariant(mat, mesh = null) {
+    const effect = mat.effect;
+    const rs = mat.renderState;
+    const alphaMode = rs?.alphaMode ?? (effect.alphaMask ? 'mask' : 'opaque');
+    const doubleSided = Boolean(rs?.doubleSided ?? effect.doubleSided ?? false);
+    const skinned = Boolean((mesh && mesh.isSkinned) || effect.skinned);
+    const variantKey = `${effect.id}|${alphaMode}|${doubleSided ? 'ds' : 'ccw'}|${skinned ? 'skin' : 'static'}`;
+    return {
+      ...effect,
+      id: effect.id,
+      alphaMode,
+      alphaMask: alphaMode === 'mask',
+      doubleSided,
+      skinned,
+      variantKey,
+    };
+  }
+
   async _getOrCreateSurfacePipeline(effect, passMode) {
-    const key = `${effect.id}:${passMode}`;
+    const baseKey = effect.variantKey || effect.id;
+    const key = `${baseKey}:${passMode}`;
     if (this.pipelineCache.has(key)) {
       return this.pipelineCache.get(key);
     }
@@ -707,9 +726,9 @@ export class DeferredRenderer {
     let pipeline;
 
     if (passMode === 'gbuffer') {
-      pipeline = this.gpu.trackValidation(`Create_GBuffer_${effect.id}`, () =>
+      pipeline = this.gpu.trackValidation(`Create_GBuffer_${baseKey}`, () =>
         device.createRenderPipeline({
-          label: `GBuffer_${effect.id}`,
+          label: `GBuffer_${baseKey}`,
           layout: this.geometryPipelineLayout,
           vertex: { module, entryPoint: 'vs_main', buffers: vertexBuffers },
           fragment: {
@@ -731,9 +750,9 @@ export class DeferredRenderer {
         })
       );
     } else {
-      pipeline = this.gpu.trackValidation(`Create_Shadow_${effect.id}`, () =>
+      pipeline = this.gpu.trackValidation(`Create_Shadow_${baseKey}`, () =>
         device.createRenderPipeline({
-          label: `Shadow_${effect.id}`,
+          label: `Shadow_${baseKey}`,
           layout: this.geometryPipelineLayout,
           vertex: { module, entryPoint: 'vs_main', buffers: vertexBuffers },
           fragment: { module, entryPoint: 'fs_shadow', targets: [] },
@@ -755,24 +774,26 @@ export class DeferredRenderer {
   async warmUpPipelines() {
     for (const mat of this.resources.materials) {
       if (!mat) continue;
-      await this._getOrCreateSurfacePipeline(mat.effect, 'gbuffer');
-      await this._getOrCreateSurfacePipeline(mat.effect, 'shadow');
+      const variant = this._resolveSurfaceVariant(mat);
+      await this._getOrCreateSurfacePipeline(variant, 'gbuffer');
+      await this._getOrCreateSurfacePipeline(variant, 'shadow');
     }
   }
 
-  _requestSurfacePipeline(effect) {
-    if (!effect || this._pendingPipelines.has(effect.id)) return;
+  _requestSurfacePipeline(variant) {
+    const baseKey = variant?.variantKey || variant?.id;
+    if (!variant || this._pendingPipelines.has(baseKey)) return;
     const promise = (async () => {
       try {
-        await this._getOrCreateSurfacePipeline(effect, 'gbuffer');
-        await this._getOrCreateSurfacePipeline(effect, 'shadow');
+        await this._getOrCreateSurfacePipeline(variant, 'gbuffer');
+        await this._getOrCreateSurfacePipeline(variant, 'shadow');
       } catch (err) {
-        console.error(`[DeferredRenderer] Failed to compile surface pipeline "${effect.id}":`, err);
+        console.error(`[DeferredRenderer] Failed to compile surface pipeline "${baseKey}":`, err);
       } finally {
-        this._pendingPipelines.delete(effect.id);
+        this._pendingPipelines.delete(baseKey);
       }
     })();
-    this._pendingPipelines.set(effect.id, promise);
+    this._pendingPipelines.set(baseKey, promise);
   }
 
   _syncSceneIndirectTemplates(scene, cache, viewCount) {
@@ -839,18 +860,21 @@ export class DeferredRenderer {
     }
 
     const mats = this.resources.materials;
+    const meshes = this.resources.meshes;
     for (const b of buckets) {
       const mat = mats[b.materialId];
+      const mesh = meshes[b.meshId];
       if (!mat) continue;
-      if (!this.pipelineCache.has(`${mat.effect.id}:gbuffer`) || !this.pipelineCache.has(`${mat.effect.id}:shadow`)) {
-        this._requestSurfacePipeline(mat.effect);
+      const variant = this._resolveSurfaceVariant(mat, mesh);
+      if (!this.pipelineCache.has(`${variant.variantKey}:gbuffer`) || !this.pipelineCache.has(`${variant.variantKey}:shadow`)) {
+        this._requestSurfacePipeline(variant);
       }
     }
 
     cache.sortedBuckets = [...buckets].sort((a, b) => {
-      const ea = mats[a.materialId]?.effect?.id || '';
-      const eb = mats[b.materialId]?.effect?.id || '';
-      if (ea !== eb) return ea < eb ? -1 : 1;
+      const va = mats[a.materialId] ? this._resolveSurfaceVariant(mats[a.materialId], meshes[a.meshId]).variantKey : '';
+      const vb = mats[b.materialId] ? this._resolveSurfaceVariant(mats[b.materialId], meshes[b.meshId]).variantKey : '';
+      if (va !== vb) return va < vb ? -1 : 1;
       return a.materialId - b.materialId;
     });
     cache.invalidateRenderBundles();
@@ -1426,12 +1450,13 @@ export class DeferredRenderer {
       const mat = this.resources.materials[b.materialId];
       const mesh = this.resources.meshes[b.meshId];
       if (!mat || !mesh) continue;
-      const pipeline = this.pipelineCache.get(`${mat.effect.id}:${passMode}`);
+      const variant = this._resolveSurfaceVariant(mat, mesh);
+      const pipeline = this.pipelineCache.get(`${variant.variantKey}:${passMode}`);
       if (!pipeline) {
-        this._requestSurfacePipeline(mat.effect);
+        this._requestSurfacePipeline(variant);
         continue;
       }
-      if (mat.effect.skinned && !mesh.skinVertexBuffer) {
+      if (variant.skinned && !mesh.skinVertexBuffer) {
         continue;
       }
 

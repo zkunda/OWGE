@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { packFilesToPak } from '../LastDance/src/resource/PakFileSystem.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -8,6 +10,21 @@ const DEFAULT_SOURCE_DIR = path.join(ROOT_DIR, 'LastDance');
 const DEFAULT_OUT_DIR = path.join(__dirname, 'dist');
 
 const IGNORED_NAMES = new Set(['.DS_Store', 'Thumbs.db']);
+
+function collectAssetFiles(dir, relPrefix = '', out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (IGNORED_NAMES.has(entry.name)) continue;
+    const full = path.join(dir, entry.name);
+    const logical = `${relPrefix}/${entry.name}`;
+    if (entry.isDirectory()) {
+      collectAssetFiles(full, logical, out);
+    } else if (entry.isFile()) {
+      out.push({ path: logical, data: fs.readFileSync(full) });
+    }
+  }
+  return out;
+}
 
 function copyRecursive(src, dst, stats) {
   const stat = fs.statSync(src);
@@ -63,11 +80,50 @@ export function packEngine(options = {}) {
 
   copyRecursive(srcDir, path.join(outDir, 'src'), stats);
 
+  // 将 LastDance/assets/ 打包为 paks/boot.pak 并生成根 manifest.json（同时保留 assets/ 目录便于直连调试）
+  const assetsSrc = path.join(sourceDir, 'assets');
+  const assetFiles = collectAssetFiles(assetsSrc);
+  const manifest = {
+    version: 1,
+    paks: [],
+    submanifests: [],
+  };
+
+  if (assetFiles.length > 0) {
+    copyRecursive(assetsSrc, path.join(outDir, 'assets'), stats);
+
+    const pakBytes = packFilesToPak(assetFiles);
+    const hash = crypto.createHash('sha256').update(pakBytes).digest('hex').slice(0, 16);
+    const paksDir = path.join(outDir, 'paks');
+    fs.mkdirSync(paksDir, { recursive: true });
+    const bootPakPath = path.join(paksDir, 'boot.pak');
+    fs.writeFileSync(bootPakPath, pakBytes);
+    stats.files += 1;
+    stats.bytes += pakBytes.byteLength;
+
+    manifest.paks.push({
+      name: 'boot',
+      url: './paks/boot.pak',
+      version: hash,
+      hash,
+      size: pakBytes.byteLength,
+      mount: '/',
+    });
+  }
+
+  const manifestPath = path.join(outDir, 'manifest.json');
+  const manifestJson = JSON.stringify(manifest, null, 2) + '\n';
+  fs.writeFileSync(manifestPath, manifestJson, 'utf8');
+  stats.files += 1;
+  stats.bytes += Buffer.byteLength(manifestJson, 'utf8');
+
   const buildInfo = {
     engine: 'LastDance',
     packedAt: new Date().toISOString(),
     files: stats.files,
     totalBytes: stats.bytes,
+    pakCount: manifest.paks.length,
+    assetCount: assetFiles.length,
   };
   fs.writeFileSync(
     path.join(outDir, 'build-info.json'),

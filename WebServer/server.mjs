@@ -29,6 +29,8 @@ const MIME_TYPES = {
   '.wasm': 'application/wasm',
   '.gltf': 'model/gltf+json; charset=utf-8',
   '.glb': 'model/gltf-binary',
+  '.ktx2': 'image/ktx2',
+  '.pak': 'application/octet-stream',
   '.bin': 'application/octet-stream',
 };
 
@@ -233,8 +235,47 @@ function createRequestHandler(serveRoot) {
 
     const ext = path.extname(filePath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+    const fileSize = fs.statSync(filePath).size;
+    const rangeHeader = req.headers.range;
+
+    if (rangeHeader && typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+      if (match) {
+        const start = match[1] ? Number(match[1]) : 0;
+        const end = match[2] ? Math.min(fileSize - 1, Number(match[2])) : fileSize - 1;
+        if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < fileSize) {
+          const chunkLength = end - start + 1;
+          res.writeHead(206, {
+            'Content-Type': contentType,
+            'Accept-Ranges': 'bytes',
+            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+            'Content-Length': String(chunkLength),
+            'Cache-Control': 'no-store',
+          });
+          if (method === 'HEAD') {
+            res.end();
+            return;
+          }
+          const rangeStream = fs.createReadStream(filePath, { start, end });
+          rangeStream.on('error', () => {
+            if (!res.headersSent) {
+              res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+            }
+            res.end('Internal Server Error');
+          });
+          rangeStream.pipe(res);
+          return;
+        }
+        res.writeHead(416, { 'Content-Range': `bytes */${fileSize}` });
+        res.end();
+        return;
+      }
+    }
+
     res.writeHead(200, {
       'Content-Type': contentType,
+      'Accept-Ranges': 'bytes',
+      'Content-Length': String(fileSize),
       'Cache-Control': 'no-store',
     });
 

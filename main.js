@@ -5,6 +5,67 @@ import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isLastDance = process.argv.includes('--lastdance');
+
+function resolveAssetsRootArg() {
+  for (let i = 0; i < process.argv.length; i++) {
+    const arg = process.argv[i];
+    if (arg.startsWith('--assets-dir=')) {
+      return path.resolve(arg.slice('--assets-dir='.length));
+    }
+    if (arg === '--assets-dir' && process.argv[i + 1]) {
+      return path.resolve(process.argv[i + 1]);
+    }
+  }
+  return path.resolve(__dirname, 'LastDance', 'assets');
+}
+
+const lastDanceAssetsRoot = resolveAssetsRootArg();
+
+function resolveSafeVfsPath(logicalPath) {
+  if (typeof logicalPath !== 'string' || logicalPath.includes('\0')) {
+    throw new Error(`[VFS] Invalid logical path: ${String(logicalPath)}`);
+  }
+  const normalized = logicalPath.replaceAll('\\', '/').replace(/^\/+/, '');
+  const segments = normalized.split('/').filter(Boolean);
+  for (const seg of segments) {
+    if (seg === '..' || seg === '.') {
+      throw new Error(`[VFS] Path traversal rejected: ${logicalPath}`);
+    }
+  }
+  const fullPath = path.resolve(lastDanceAssetsRoot, ...segments);
+  const rootPrefix = lastDanceAssetsRoot.endsWith(path.sep)
+    ? lastDanceAssetsRoot
+    : lastDanceAssetsRoot + path.sep;
+  const cmpFull = process.platform === 'win32' ? fullPath.toLowerCase() : fullPath;
+  const cmpRoot = process.platform === 'win32' ? lastDanceAssetsRoot.toLowerCase() : lastDanceAssetsRoot;
+  const cmpPrefix = process.platform === 'win32' ? rootPrefix.toLowerCase() : rootPrefix;
+  if (cmpFull !== cmpRoot && !cmpFull.startsWith(cmpPrefix)) {
+    throw new Error(`[VFS] Path escapes asset root: ${logicalPath}`);
+  }
+  return fullPath;
+}
+
+async function scanVfsDirectory(dirPath, relPrefix = '', results = []) {
+  let entries;
+  try {
+    entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return results;
+    throw err;
+  }
+  for (const entry of entries) {
+    if (entry.name === '.git' || entry.name === '.DS_Store') continue;
+    const full = path.join(dirPath, entry.name);
+    const logical = `${relPrefix}/${entry.name}`;
+    if (entry.isDirectory()) {
+      await scanVfsDirectory(full, logical, results);
+    } else if (entry.isFile()) {
+      const st = await fs.promises.stat(full);
+      results.push({ path: logical, size: st.size, mtimeMs: st.mtimeMs });
+    }
+  }
+  return results;
+}
 var mainWin = undefined;
 var reloading = true;
 const createWindow = () => {
@@ -123,6 +184,52 @@ app.whenReady().then(() => {
 
     ipcMain.handle('dialog:saveFile', async(event, path, content) => {
       fs.writeFileSync(path, Buffer.from(content), 'utf8');
+    });
+
+    // LastDance VFS 只读白名单资产目录 IPC（仅限 lastDanceAssetsRoot 下）
+    ipcMain.handle('vfs:getRoot', async () => {
+      return {
+        root: lastDanceAssetsRoot.replaceAll('\\', '/'),
+        exists: fs.existsSync(lastDanceAssetsRoot),
+      };
+    });
+
+    ipcMain.handle('vfs:listIndex', async () => {
+      return scanVfsDirectory(lastDanceAssetsRoot);
+    });
+
+    ipcMain.handle('vfs:stat', async (event, logicalPath) => {
+      const fullPath = resolveSafeVfsPath(logicalPath);
+      try {
+        const st = await fs.promises.stat(fullPath);
+        if (!st.isFile()) return null;
+        return { size: st.size, mtimeMs: st.mtimeMs };
+      } catch (err) {
+        if (err && err.code === 'ENOENT') return null;
+        throw err;
+      }
+    });
+
+    ipcMain.handle('vfs:readAll', async (event, logicalPath) => {
+      const fullPath = resolveSafeVfsPath(logicalPath);
+      const buf = await fs.promises.readFile(fullPath);
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    });
+
+    ipcMain.handle('vfs:readRange', async (event, logicalPath, offset, length) => {
+      const fullPath = resolveSafeVfsPath(logicalPath);
+      const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
+      const safeLength = Math.max(0, Math.floor(Number(length) || 0));
+      if (safeLength === 0) return new Uint8Array(0);
+
+      const fh = await fs.promises.open(fullPath, 'r');
+      try {
+        const buf = Buffer.allocUnsafe(safeLength);
+        const { bytesRead } = await fh.read(buf, 0, safeLength, safeOffset);
+        return new Uint8Array(buf.buffer, buf.byteOffset, bytesRead);
+      } finally {
+        await fh.close();
+      }
     });
 
     //Menu.setApplicationMenu(menu);

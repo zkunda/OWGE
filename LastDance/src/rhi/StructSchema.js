@@ -201,6 +201,11 @@ export const MaterialDataSchema = defineStruct('MaterialData', [
   ['ao', 'f32'],
   ['alphaCutoff', 'f32'],
   ['shadingModelId', 'u32'],
+  ['uvOffsetScale', 'vec4f'],
+  ['uvRotation', 'f32'],
+  ['normalScale', 'f32'],
+  ['pad0', 'u32'],
+  ['pad1', 'u32'],
   ['custom0', 'vec4f'],
   ['custom1', 'vec4f'],
 ]);

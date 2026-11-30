@@ -129,7 +129,18 @@ fn sampleAlbedoLod(uv : vec2f, lod : f32) -> vec4f { return textureSampleLevel(a
 fn sampleCustomTex0Lod(uv : vec2f, lod : f32) -> vec4f { return textureSampleLevel(customTex0, matSampler, uv, lod); }
 fn sampleCustomTex1Lod(uv : vec2f, lod : f32) -> vec4f { return textureSampleLevel(customTex1, matSampler, uv, lod); }
 
-fn engine_applyNormalMap(in : VertexOut, tangentNormal : vec3f) -> vec3f {
+fn engine_transformUV(uv : vec2f, mat : MaterialData) -> vec2f {
+    let scaled = uv * mat.uvOffsetScale.zw;
+    let c = cos(mat.uvRotation);
+    let s = sin(mat.uvRotation);
+    let rotated = vec2f(
+        scaled.x * c - scaled.y * s,
+        scaled.x * s + scaled.y * c
+    );
+    return rotated + mat.uvOffsetScale.xy;
+}
+
+fn engine_applyNormalMapScaled(in : VertexOut, tangentNormal : vec3f, normalScale : f32) -> vec3f {
     let N = normalize(in.worldNormal);
     let T_raw = in.worldTangent.xyz;
     let tLen = length(T_raw);
@@ -138,8 +149,13 @@ fn engine_applyNormalMap(in : VertexOut, tangentNormal : vec3f) -> vec3f {
     }
     let T = normalize(T_raw - N * dot(N, T_raw));
     let B = cross(N, T) * in.worldTangent.w;
-    let mapN = tangentNormal * 2.0 - 1.0;
+    var mapN = tangentNormal * 2.0 - 1.0;
+    mapN = vec3f(mapN.xy * normalScale, mapN.z);
     return normalize(T * mapN.x + B * mapN.y + N * mapN.z);
+}
+
+fn engine_applyNormalMap(in : VertexOut, tangentNormal : vec3f) -> vec3f {
+    return engine_applyNormalMapScaled(in, tangentNormal, 1.0);
 }
 
 fn default_vertex(in : VertexInput) -> VertexSurface {
@@ -153,15 +169,16 @@ fn default_vertex(in : VertexInput) -> VertexSurface {
 }
 
 fn default_fragment(in : VertexOut, mat : MaterialData) -> SurfaceOutput {
-    let albedoSample = sampleAlbedo(in.uv);
-    let normalSample = sampleNormal(in.uv).xyz;
-    let mrSample = sampleMR(in.uv);
-    let emissiveSample = sampleEmissive(in.uv).rgb;
+    let uv = engine_transformUV(in.uv, mat);
+    let albedoSample = sampleAlbedo(uv);
+    let normalSample = sampleNormal(uv).xyz;
+    let mrSample = sampleMR(uv);
+    let emissiveSample = sampleEmissive(uv).rgb;
 
     var surf : SurfaceOutput;
     surf.albedo = mat.baseColor.rgb * albedoSample.rgb;
     surf.alpha = mat.baseColor.a * albedoSample.a;
-    surf.normalWS = engine_applyNormalMap(in, normalSample);
+    surf.normalWS = engine_applyNormalMapScaled(in, normalSample, mat.normalScale);
     surf.metallic = clamp(mat.metallic * mrSample.b, 0.0, 1.0);
     surf.roughness = clamp(mat.roughness * mrSample.g, 0.04, 1.0);
     surf.ao = clamp(mat.ao * mrSample.r, 0.0, 1.0);
@@ -210,7 +227,17 @@ export class ShaderAssembler {
   }
 
   /**
+   * 去除 WGSL 注释，用于准确检测单文件 .wgsl 中是否定义了 user_vertex / user_fragment
+   */
+  static stripComments(code) {
+    return (code || '')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '');
+  }
+
+  /**
    * 组装标准 Surface Shader（支持 'gbuffer' 与 'shadow' 两种 Pass 模式）
+   * 同时支持单文件 `.wgsl`（`effect.code`）与旧式拆分字段（`effect.vertex` / `effect.fragment`）
    */
   static buildSurfaceShader(effect, passMode, useIndirectFirstInstance = true) {
     const structsCode = [
@@ -222,29 +249,60 @@ export class ShaderAssembler {
       SURFACE_FIXED_STRUCTS_WGSL,
     ].join('\n\n');
 
-    let hookVsCode;
-    if (effect.vertex && effect.vertex.trim()) {
-      ShaderAssembler.validateHookCode(`${effect.id}.vertex`, effect.vertex);
-      hookVsCode = effect.vertex;
-    } else {
-      hookVsCode = /* wgsl */ `
+    const isAlphaMask = Boolean(effect.alphaMask || effect.alphaMode === 'mask');
+    const needsFragment = passMode === 'gbuffer' || isAlphaMask;
+
+    const defaultVsFallback = /* wgsl */ `
 fn user_vertex(in : VertexInput, node : SceneNode, instanceIdx : u32) -> VertexSurface {
     return default_vertex(in);
 }`;
-    }
-
-    const needsFragment = passMode === 'gbuffer' || Boolean(effect.alphaMask);
-    let hookFsCode = '';
-    if (needsFragment) {
-      if (effect.fragment && effect.fragment.trim()) {
-        ShaderAssembler.validateHookCode(`${effect.id}.fragment`, effect.fragment);
-        hookFsCode = effect.fragment;
-      } else {
-        hookFsCode = /* wgsl */ `
+    const defaultFsFallback = /* wgsl */ `
 fn user_fragment(in : VertexOut, mat : MaterialData) -> SurfaceOutput {
     return default_fragment(in, mat);
 }`;
+
+    let hookSections;
+    if (typeof effect.code === 'string') {
+      const trimmed = effect.code.trim();
+      if (trimmed) {
+        ShaderAssembler.validateHookCode(effect.id || 'shader.wgsl', effect.code);
       }
+      const stripped = ShaderAssembler.stripComments(trimmed);
+      const hasUserVertex = /\bfn\s+user_vertex\b/.test(stripped);
+      const hasUserFragment = /\bfn\s+user_fragment\b/.test(stripped);
+
+      hookSections = [];
+      if (trimmed) {
+        hookSections.push({ name: 'hook_wgsl', code: effect.code });
+      }
+      if (!hasUserVertex) {
+        hookSections.push({ name: 'hook_vs_default', code: defaultVsFallback });
+      }
+      if (needsFragment && !hasUserFragment) {
+        hookSections.push({ name: 'hook_fs_default', code: defaultFsFallback });
+      }
+    } else {
+      let hookVsCode;
+      if (effect.vertex && effect.vertex.trim()) {
+        ShaderAssembler.validateHookCode(`${effect.id}.vertex`, effect.vertex);
+        hookVsCode = effect.vertex;
+      } else {
+        hookVsCode = defaultVsFallback;
+      }
+
+      let hookFsCode = '';
+      if (needsFragment) {
+        if (effect.fragment && effect.fragment.trim()) {
+          ShaderAssembler.validateHookCode(`${effect.id}.fragment`, effect.fragment);
+          hookFsCode = effect.fragment;
+        } else {
+          hookFsCode = defaultFsFallback;
+        }
+      }
+      hookSections = [
+        { name: 'hook_vs', code: hookVsCode },
+        { name: 'hook_fs', code: hookFsCode },
+      ];
     }
 
     const instanceLookup = useIndirectFirstInstance
@@ -323,7 +381,7 @@ ${vsSkinStep}
 
     let fsEntry = '';
     if (passMode === 'gbuffer') {
-      const alphaCheck = effect.alphaMask
+      const alphaCheck = isAlphaMask
         ? 'if (surf.alpha < uMaterial.alphaCutoff) { discard; }'
         : '';
       fsEntry = /* wgsl */ `
@@ -345,7 +403,7 @@ fn fs_main(in : VertexOut) -> GBufferOut {
     return out;
 }`;
     } else if (passMode === 'shadow') {
-      if (effect.alphaMask) {
+      if (isAlphaMask) {
         fsEntry = /* wgsl */ `
 @fragment
 fn fs_shadow(in : VertexOut) {
@@ -368,8 +426,7 @@ fn fs_shadow() {
       { name: 'math', code: COMMON_MATH_WGSL },
       { name: 'bindings', code: SURFACE_FIXED_BINDINGS_WGSL },
       { name: 'helpers', code: SURFACE_HELPERS_AND_DEFAULTS_WGSL },
-      { name: 'hook_vs', code: hookVsCode },
-      { name: 'hook_fs', code: hookFsCode },
+      ...hookSections,
       { name: 'entry', code: `${vsEntry}\n\n${fsEntry}` },
     ]);
   }
