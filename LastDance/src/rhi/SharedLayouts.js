@@ -35,11 +35,13 @@ export function getSharedLayouts(gpu) {
   });
 
   // @group(1) 只读版：供 Culling / Geometry / Shadow / Lighting / Particle 跨管线共享
+  // 注意：@binding(2) boneMatrices 仅开放 VERTEX 阶段可见性，避免挤占 MultiFrustumCullingPipeline COMPUTE 阶段已用满的 8 个 Storage Buffer 配额
   const sceneReadGroup1Layout = device.createBindGroupLayout({
     label: 'Tier1_SceneReadGroupLayout',
     entries: [
       { binding: 0, visibility: ALL_STAGES, buffer: { type: 'uniform' } },
       { binding: 1, visibility: ALL_STAGES, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
     ],
   });
 

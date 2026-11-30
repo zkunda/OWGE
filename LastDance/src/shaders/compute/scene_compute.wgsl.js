@@ -48,6 +48,10 @@ fn cs_patch(@builtin(global_invocation_id) gid : vec3u) {
     nodes[id].meshId = p.meshId;
     nodes[id].materialId = p.materialId;
     nodes[id].bucketId = p.bucketId;
+    nodes[id].skinOffset = p.skinOffset;
+    nodes[id].animFlags = p.animFlags;
+    nodes[id].custom0 = p.custom0;
+    nodes[id].custom1 = p.custom1;
 }
 `;
 }

@@ -16,7 +16,7 @@ import {
 } from '../rhi/StructSchema.js';
 import { getSharedLayouts } from '../rhi/SharedLayouts.js';
 import { ShaderAssembler } from './ShaderAssembler.js';
-import { createSphereMesh } from './ResourceManager.js';
+import { createSphereMesh } from '../resource/ResourceManager.js';
 import { GBuffer } from './GBuffer.js';
 import {
   buildResetIndirectWGSL,
@@ -134,6 +134,7 @@ class SceneRenderCache {
     this.shadowBundle = null;
     this.gbufferBundles = [];
     this.bundlePipelineVersion = -1;
+    this.lastMaterialDirtyVersion = -1;
   }
 
   invalidateRenderBundles() {
@@ -157,7 +158,7 @@ class SceneRenderCache {
 export class DeferredRenderer {
   /**
    * @param {import('../rhi/GPUContext.js').GPUContext} gpu
-   * @param {import('./ResourceManager.js').ResourceManager} resources
+   * @param {import('../resource/ResourceManager.js').ResourceManager} resources
    */
   constructor(gpu, resources) {
     this.gpu = gpu;
@@ -174,6 +175,7 @@ export class DeferredRenderer {
       ? !new URLSearchParams(location.search).has('nobundle')
       : true;
     this.pipelineCache = new Map();
+    this._pendingPipelines = new Map();
     this.pipelineVersion = 0;
     this._validatedFirstFrame = false;
 
@@ -691,6 +693,15 @@ export class DeferredRenderer {
         { shaderLocation: 3, offset: 32, format: 'float32x4' },
       ],
     }];
+    if (effect.skinned) {
+      vertexBuffers.push({
+        arrayStride: 16,
+        attributes: [
+          { shaderLocation: 4, offset: 0, format: 'uint16x4' },
+          { shaderLocation: 5, offset: 8, format: 'unorm16x4' },
+        ],
+      });
+    }
 
     const cullMode = effect.doubleSided ? 'none' : 'back';
     let pipeline;
@@ -743,9 +754,25 @@ export class DeferredRenderer {
 
   async warmUpPipelines() {
     for (const mat of this.resources.materials) {
+      if (!mat) continue;
       await this._getOrCreateSurfacePipeline(mat.effect, 'gbuffer');
       await this._getOrCreateSurfacePipeline(mat.effect, 'shadow');
     }
+  }
+
+  _requestSurfacePipeline(effect) {
+    if (!effect || this._pendingPipelines.has(effect.id)) return;
+    const promise = (async () => {
+      try {
+        await this._getOrCreateSurfacePipeline(effect, 'gbuffer');
+        await this._getOrCreateSurfacePipeline(effect, 'shadow');
+      } catch (err) {
+        console.error(`[DeferredRenderer] Failed to compile surface pipeline "${effect.id}":`, err);
+      } finally {
+        this._pendingPipelines.delete(effect.id);
+      }
+    })();
+    this._pendingPipelines.set(effect.id, promise);
   }
 
   _syncSceneIndirectTemplates(scene, cache, viewCount) {
@@ -780,7 +807,7 @@ export class DeferredRenderer {
         const mesh = this.resources.meshes[buckets[b].meshId];
         const firstInst = v * totalInstances + baseOffsets[b];
         const base = argIdx * 5;
-        argsData[base + 0] = mesh.indexCount;
+        argsData[base + 0] = mesh ? mesh.indexCount : 0;
         argsData[base + 1] = 0;
         argsData[base + 2] = 0;
         argsData[base + 3] = 0;
@@ -812,9 +839,17 @@ export class DeferredRenderer {
     }
 
     const mats = this.resources.materials;
+    for (const b of buckets) {
+      const mat = mats[b.materialId];
+      if (!mat) continue;
+      if (!this.pipelineCache.has(`${mat.effect.id}:gbuffer`) || !this.pipelineCache.has(`${mat.effect.id}:shadow`)) {
+        this._requestSurfacePipeline(mat.effect);
+      }
+    }
+
     cache.sortedBuckets = [...buckets].sort((a, b) => {
-      const ea = mats[a.materialId].effect.id;
-      const eb = mats[b.materialId].effect.id;
+      const ea = mats[a.materialId]?.effect?.id || '';
+      const eb = mats[b.materialId]?.effect?.id || '';
       if (ea !== eb) return ea < eb ? -1 : 1;
       return a.materialId - b.materialId;
     });
@@ -881,6 +916,20 @@ export class DeferredRenderer {
 
     const cache = this._getSceneCache(scene);
     const bucketCount = scene.buckets.length;
+
+    // 逐级 Dirty：若全局共享材质发生变更，检查本场景引用的桶是否受影响并置位 bucketsDirty
+    if (cache.lastMaterialDirtyVersion !== this.resources.materialDirtyVersion) {
+      const mats = this.resources.materials;
+      for (const b of scene.buckets) {
+        const mat = mats[b.materialId];
+        if (mat && mat.dirtyVersion > cache.lastMaterialDirtyVersion) {
+          scene.bucketsDirty = true;
+          break;
+        }
+      }
+      cache.lastMaterialDirtyVersion = this.resources.materialDirtyVersion;
+    }
+
     if (scene.bucketsDirty || cache.lastViewCount !== viewCount) {
       this._syncSceneIndirectTemplates(scene, cache, viewCount);
     }
@@ -1292,6 +1341,7 @@ export class DeferredRenderer {
       device.queue.submit([encoder.finish()]);
     });
     this._validatedFirstFrame = true;
+    this.resources.flushPendingDestroys();
     scene.particles?.swapBuffers();
 
     this.lastStats = {
@@ -1351,6 +1401,13 @@ export class DeferredRenderer {
     return bundle;
   }
 
+  /**
+   * 录制所有 DrawBucket 的间接绘制指令。
+   * 注意：当 `isBundle === true`（Safari GPURenderBundle 兼容路径）时，必须对每次 draw
+   * 显式重绑 pipeline、bindGroup(0..3) 与 vertex/index buffer，切勿“优化”为跨 draw 去重；
+   * 否则在 Safari/WebKit WebGPU 的 GPURenderBundle 编码/执行路径下会触发状态丢失或校验异常。
+   * （直绘路径 `isBundle === false` 仍保留去重优化。）
+   */
   _recordBucketDraws(scene, cache, passEncoder, viewId, passMode, isBundle = false) {
     const sorted = cache.sortedBuckets;
     const bucketCount = scene.buckets.length;
@@ -1367,9 +1424,18 @@ export class DeferredRenderer {
     for (const b of sorted) {
       if (b.refCount === 0) continue;
       const mat = this.resources.materials[b.materialId];
+      const mesh = this.resources.meshes[b.meshId];
+      if (!mat || !mesh) continue;
       const pipeline = this.pipelineCache.get(`${mat.effect.id}:${passMode}`);
-      if (!pipeline) continue;
+      if (!pipeline) {
+        this._requestSurfacePipeline(mat.effect);
+        continue;
+      }
+      if (mat.effect.skinned && !mesh.skinVertexBuffer) {
+        continue;
+      }
 
+      // Safari GPURenderBundle 兼容要求（见 commit 63d003e）：Bundle 内每次 draw 必须显式重绑全套状态，不可省去 `isBundle ||`
       if (isBundle || pipeline !== lastPipeline) {
         passEncoder.setPipeline(pipeline);
         lastPipeline = pipeline;
@@ -1394,8 +1460,10 @@ export class DeferredRenderer {
       }
 
       if (isBundle || b.meshId !== lastMeshId) {
-        const mesh = this.resources.meshes[b.meshId];
         passEncoder.setVertexBuffer(0, mesh.vertexBuffer);
+        if (mesh.skinVertexBuffer) {
+          passEncoder.setVertexBuffer(1, mesh.skinVertexBuffer);
+        }
         passEncoder.setIndexBuffer(mesh.indexBuffer, mesh.indexFormat);
         lastMeshId = b.meshId;
       }

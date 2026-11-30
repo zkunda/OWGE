@@ -170,6 +170,10 @@ export const SceneNodeSchema = defineStruct('SceneNode', [
   ['materialId', 'u32'],
   ['bucketId', 'u32'],
   ['lastUpdatedFrame', 'u32'],
+  ['skinOffset', 'u32'],
+  ['animFlags', 'u32'],
+  ['custom0', 'u32'],
+  ['custom1', 'u32'],
 ]);
 
 export const NodePatchSchema = defineStruct('NodePatch', [
@@ -183,6 +187,10 @@ export const NodePatchSchema = defineStruct('NodePatch', [
   ['meshId', 'u32'],
   ['materialId', 'u32'],
   ['bucketId', 'u32'],
+  ['skinOffset', 'u32'],
+  ['animFlags', 'u32'],
+  ['custom0', 'u32'],
+  ['custom1', 'u32'],
 ]);
 
 export const MaterialDataSchema = defineStruct('MaterialData', [
@@ -265,4 +273,21 @@ export const EmitterUniformSchema = defineStruct('EmitterData', [
   ['maxParticles', 'u32'],
   ['rngSeed', 'u32'],
   ['softDistance', 'f32'],
+]);
+
+export const SkeletonBoneMetaSchema = defineStruct('SkeletonBoneMeta', [
+  ['restPos', 'vec3f'],
+  ['parentIndex', 'u32'],
+  ['restRot', 'vec4f'],
+  ['restScale', 'vec3f'],
+  ['depth', 'u32'],
+  ['inverseBindMatrix', 'mat4x4f'],
+]);
+
+export const LocalBonePoseSchema = defineStruct('LocalBonePose', [
+  ['pos', 'vec3f'],
+  ['pad0', 'f32'],
+  ['rot', 'vec4f'],
+  ['scale', 'vec3f'],
+  ['pad1', 'f32'],
 ]);

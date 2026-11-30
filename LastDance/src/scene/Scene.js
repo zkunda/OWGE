@@ -10,8 +10,10 @@
 
 import { LevelPageAllocator, INVALID_ID, PAGE_SIZE } from './LevelPageAllocator.js';
 import { GPUParticleSystem } from './GPUParticleSystem.js';
+import { SkinMesh } from './SkinMesh.js';
 import { SceneUniformSchema, SceneNodeSchema, NodePatchSchema } from '../rhi/StructSchema.js';
 import { getSharedLayouts } from '../rhi/SharedLayouts.js';
+import { PagedSlabAllocator } from '../rhi/PagedSlabAllocator.js';
 import {
   buildPatchNodesWGSL,
   buildTransformUpdateWGSL,
@@ -88,11 +90,12 @@ async function getSharedScenePipelines(gpu) {
 export class Scene {
   /**
    * @param {import('../rhi/GPUContext.js').GPUContext} gpu
-   * @param {{ name?: string, maxPages?: number }} [options]
+   * @param {{ name?: string, maxPages?: number, resources?: import('../resource/ResourceManager.js').ResourceManager }} [options]
    */
-  constructor(gpu, { name = 'Scene', maxPages = 256 } = {}) {
+  constructor(gpu, { name = 'Scene', maxPages = 256, resources = null } = {}) {
     this.gpu = gpu;
     this.name = name;
+    this.resources = resources;
     this.allocator = new LevelPageAllocator(maxPages);
     this.maxPages = maxPages;
     this.maxNodes = maxPages * PAGE_SIZE;
@@ -105,6 +108,14 @@ export class Scene {
     this.meshIds = new Uint32Array(this.maxNodes).fill(INVALID_ID);
     this.materialIds = new Uint32Array(this.maxNodes).fill(INVALID_ID);
     this.bucketIds = new Uint32Array(this.maxNodes).fill(INVALID_ID);
+    this.skinOffsets = new Uint32Array(this.maxNodes).fill(INVALID_ID);
+    this.animFlags = new Uint32Array(this.maxNodes);
+    this.nodeCustom0 = new Uint32Array(this.maxNodes);
+    this.nodeCustom1 = new Uint32Array(this.maxNodes);
+
+    this.boneSlabAllocator = new PagedSlabAllocator(2);
+    this.boneMatricesBuffer = null;
+    this._boneMatricesCapacity = 0;
 
     /** @type {Set<number>} */
     this.dirtyNodes = new Set();
@@ -201,7 +212,50 @@ export class Scene {
     });
 
     this.pipelines = await getSharedScenePipelines(this.gpu);
+    this._ensureBoneMatricesBuffer(this.boneSlabAllocator.totalCapacityBones);
     this._rebuildBindGroups();
+  }
+
+  _ensureBoneMatricesBuffer(capacityBones) {
+    if (this.boneMatricesBuffer && this._boneMatricesCapacity >= capacityBones) {
+      return;
+    }
+
+    const { device } = this.gpu;
+    const prevBuffer = this.boneMatricesBuffer;
+    const prevCapacity = this._boneMatricesCapacity;
+    const nextByteSize = capacityBones * 64;
+
+    const storageFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.STORAGE ? GPUBufferUsage.STORAGE : 128;
+    const copyDstFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.COPY_DST ? GPUBufferUsage.COPY_DST : 8;
+    const copySrcFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.COPY_SRC ? GPUBufferUsage.COPY_SRC : 4;
+
+    const nextBuffer = device.createBuffer({
+      label: `${this.name}_BoneMatrices`,
+      size: nextByteSize,
+      usage: storageFlag | copyDstFlag | copySrcFlag,
+    });
+
+    if (prevBuffer && prevCapacity > 0 && typeof device.createCommandEncoder === 'function') {
+      const enc = device.createCommandEncoder({ label: `${this.name}_GrowBoneMatrices` });
+      enc.copyBufferToBuffer(prevBuffer, 0, nextBuffer, 0, prevCapacity * 64);
+      device.queue.submit([enc.finish()]);
+    }
+
+    this.boneMatricesBuffer = nextBuffer;
+    this._boneMatricesCapacity = capacityBones;
+
+    if (prevBuffer) {
+      if (this.resources?._pendingDestroyResources) {
+        this.resources._pendingDestroyResources.push(prevBuffer);
+      } else {
+        prevBuffer.destroy?.();
+      }
+      if (this.pipelines) {
+        this._rebuildBindGroups();
+      }
+      this._renderCache?.invalidateRenderBundles?.();
+    }
   }
 
   _rebuildBindGroups() {
@@ -235,6 +289,7 @@ export class Scene {
       entries: [
         { binding: 0, resource: { buffer: this.sceneUniformBuffer } },
         { binding: 1, resource: { buffer: this.nodesBuffer } },
+        { binding: 2, resource: { buffer: this.boneMatricesBuffer } },
       ],
     });
 
@@ -270,6 +325,10 @@ export class Scene {
   _addBucketRef(bucketId) {
     const b = this.buckets[bucketId];
     if (!b) return;
+    if (b.refCount === 0 && this.resources) {
+      this.resources.retainMesh?.(b.meshId);
+      this.resources.retainMaterial?.(b.materialId);
+    }
     b.refCount++;
     this.bucketsDirty = true;
   }
@@ -277,7 +336,12 @@ export class Scene {
   _removeBucketRef(bucketId) {
     const b = this.buckets[bucketId];
     if (!b) return;
+    const prev = b.refCount;
     b.refCount = Math.max(0, b.refCount - 1);
+    if (prev > 0 && b.refCount === 0 && this.resources) {
+      this.resources.releaseMesh?.(b.meshId);
+      this.resources.releaseMaterial?.(b.materialId);
+    }
     this.bucketsDirty = true;
   }
 
@@ -290,6 +354,10 @@ export class Scene {
     scale = [1, 1, 1],
     visible = true,
     castShadow = true,
+    skinOffset = INVALID_ID,
+    animFlags = 0,
+    custom0 = 0,
+    custom1 = 0,
   }) {
     const bucketId = this.getOrCreateBucket(mesh.meshId, material.materialId);
     return this.createNode({
@@ -303,7 +371,40 @@ export class Scene {
       bucketId,
       visible,
       castShadow,
+      skinOffset,
+      animFlags,
+      custom0,
+      custom1,
     });
+  }
+
+  createSkinMesh(options) {
+    return new SkinMesh(this, options);
+  }
+
+  allocSkinSlot(boneCount) {
+    const alloc = this.boneSlabAllocator.alloc(boneCount);
+    if (this.boneSlabAllocator.totalCapacityBones > this._boneMatricesCapacity) {
+      this._ensureBoneMatricesBuffer(this.boneSlabAllocator.totalCapacityBones);
+    }
+    return alloc;
+  }
+
+  freeSkinSlot(skinOffset, alignedCount) {
+    if (skinOffset !== INVALID_ID && alignedCount > 0) {
+      this.boneSlabAllocator.free(skinOffset, alignedCount);
+    }
+  }
+
+  writeBoneMatrices(skinOffset, matricesF32, boneCount = matricesF32.length >>> 4) {
+    if (skinOffset === INVALID_ID || !this.boneMatricesBuffer || boneCount <= 0) return;
+    this.gpu.device.queue.writeBuffer(
+      this.boneMatricesBuffer,
+      skinOffset * 64,
+      matricesF32.buffer,
+      matricesF32.byteOffset,
+      boneCount * 64
+    );
   }
 
   createNode({
@@ -317,6 +418,10 @@ export class Scene {
     bucketId = INVALID_ID,
     visible = true,
     castShadow = true,
+    skinOffset = INVALID_ID,
+    animFlags = 0,
+    custom0 = 0,
+    custom1 = 0,
   } = {}) {
     const nodeId = this.allocator.allocNode(parentId);
     this.localPos.set(pos, nodeId * 3);
@@ -326,6 +431,10 @@ export class Scene {
     this.meshIds[nodeId] = meshId;
     this.materialIds[nodeId] = materialId;
     this.bucketIds[nodeId] = bucketId;
+    this.skinOffsets[nodeId] = skinOffset;
+    this.animFlags[nodeId] = animFlags;
+    this.nodeCustom0[nodeId] = custom0;
+    this.nodeCustom1[nodeId] = custom1;
 
     if (bucketId !== INVALID_ID) {
       this._addBucketRef(bucketId);
@@ -400,6 +509,10 @@ export class Scene {
       this.meshIds[id] = INVALID_ID;
       this.materialIds[id] = INVALID_ID;
       this.bucketIds[id] = INVALID_ID;
+      this.skinOffsets[id] = INVALID_ID;
+      this.animFlags[id] = 0;
+      this.nodeCustom0[id] = 0;
+      this.nodeCustom1[id] = 0;
       this.dirtyNodes.add(id);
     }
   }
@@ -525,6 +638,10 @@ export class Scene {
         u32[base + uOff.meshId] = this.meshIds[nodeId];
         u32[base + uOff.materialId] = this.materialIds[nodeId];
         u32[base + uOff.bucketId] = this.bucketIds[nodeId];
+        u32[base + uOff.skinOffset] = this.skinOffsets[nodeId];
+        u32[base + uOff.animFlags] = this.animFlags[nodeId];
+        u32[base + uOff.custom0] = this.nodeCustom0[nodeId];
+        u32[base + uOff.custom1] = this.nodeCustom1[nodeId];
         i++;
       }
       this.dirtyNodes.clear();
@@ -561,6 +678,15 @@ export class Scene {
   }
 
   dispose() {
+    if (this.resources) {
+      for (const b of this.buckets) {
+        if (b.refCount > 0) {
+          b.refCount = 0;
+          this.resources.releaseMesh?.(b.meshId);
+          this.resources.releaseMaterial?.(b.materialId);
+        }
+      }
+    }
     this.particles?.dispose();
     this.sceneUniformBuffer?.destroy();
     this.nodesBuffer?.destroy();
@@ -570,6 +696,7 @@ export class Scene {
     this.patchParamsBuffer?.destroy();
     this.patchBuffer?.destroy();
     this.nodeVisibilityBuffer?.destroy();
+    this.boneMatricesBuffer?.destroy();
     if (this._renderCache) {
       this._renderCache.dispose();
       this._renderCache = null;

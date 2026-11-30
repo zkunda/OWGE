@@ -24,9 +24,10 @@ test('StructSchema enforces WGSL vec3f 16-byte alignment and 0-padding packing',
 
   // SceneNodeSchema 应紧凑无 padding
   assert.equal(SceneNodeSchema.paddingBytes, 0);
-  assert.equal(SceneNodeSchema.byteSize, 144);
+  assert.equal(SceneNodeSchema.byteSize, 160);
   assert.equal(SceneNodeSchema.offsets.parentIndex, 76);
   assert.equal(SceneNodeSchema.offsets.bucketId, 136);
+  assert.equal(SceneNodeSchema.offsets.skinOffset, 144);
   assert.ok(SceneNodeSchema.wgsl.includes('struct SceneNode {'));
   assert.ok(CameraUniformSchema.wgsl.includes('invViewProj : mat4x4f,'));
   assert.equal(CameraUniformSchema.byteSize % 16, 0);

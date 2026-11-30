@@ -46,6 +46,15 @@ struct VertexInput {
     @location(3) tangent  : vec4f,
 };
 
+struct SkinnedVertexInput {
+    @location(0) position : vec3f,
+    @location(1) normal   : vec3f,
+    @location(2) uv       : vec2f,
+    @location(3) tangent  : vec4f,
+    @location(4) joints   : vec4u,
+    @location(5) weights  : vec4f,
+};
+
 struct VertexSurface {
     localPos     : vec3f,
     localNormal  : vec3f,
@@ -87,9 +96,10 @@ const SURFACE_FIXED_BINDINGS_WGSL = /* wgsl */ `
 // Tier 0: 全引擎全局共享
 @group(0) @binding(0) var<uniform> uEngine : EngineUniforms;
 
-// Tier 1: 当前 Scene 独享（全场景节点/材质共享）
+// Tier 1: 当前 Scene 独享（全场景节点/材质/骨骼矩阵共享）
 @group(1) @binding(0) var<uniform> uScene : SceneUniforms;
 @group(1) @binding(1) var<storage, read> nodes : array<SceneNode>;
+@group(1) @binding(2) var<storage, read> boneMatrices : array<mat4x4f>;
 
 // Tier 2: 当前渲染视角与 Indirect 实例寻址
 @group(2) @binding(0) var<uniform> uView : ViewUniforms;
@@ -241,11 +251,56 @@ fn user_fragment(in : VertexOut, mat : MaterialData) -> SurfaceOutput {
       ? 'let nodeId = visibleInstanceIds[instanceIdx];'
       : 'let nodeId = visibleInstanceIds[uDrawOffset.firstInstance + instanceIdx];';
 
+    const skinningHelper = effect.skinned ? /* wgsl */ `
+fn engine_skinVertex(rawIn : SkinnedVertexInput, node : SceneNode) -> VertexInput {
+    var outIn : VertexInput;
+    outIn.uv = rawIn.uv;
+    if (node.skinOffset == ENGINE_INVALID_ID) {
+        outIn.position = rawIn.position;
+        outIn.normal = rawIn.normal;
+        outIn.tangent = rawIn.tangent;
+        return outIn;
+    }
+
+    let base = node.skinOffset;
+    let skinMat = boneMatrices[base + rawIn.joints.x] * rawIn.weights.x
+                + boneMatrices[base + rawIn.joints.y] * rawIn.weights.y
+                + boneMatrices[base + rawIn.joints.z] * rawIn.weights.z
+                + boneMatrices[base + rawIn.joints.w] * rawIn.weights.w;
+
+    outIn.position = (skinMat * vec4f(rawIn.position, 1.0)).xyz;
+
+    // 使用伴随矩阵（逆转置）变换法线，确保不等比缩放（果冻扭曲）下光照法线严格垂直于表面
+    let sc0 = skinMat[0].xyz;
+    let sc1 = skinMat[1].xyz;
+    let sc2 = skinMat[2].xyz;
+    let skinNormalMat = mat3x3f(cross(sc1, sc2), cross(sc2, sc0), cross(sc0, sc1));
+    let detSign = select(-1.0, 1.0, dot(sc0, cross(sc1, sc2)) >= 0.0);
+    let nTransformed = skinNormalMat * rawIn.normal;
+    let nLenSq = dot(nTransformed, nTransformed);
+    outIn.normal = select(rawIn.normal, normalize(nTransformed) * detSign, nLenSq > 1e-12);
+
+    let tTransformed = (skinMat * vec4f(rawIn.tangent.xyz, 0.0)).xyz;
+    let tLenSq = dot(tTransformed, tTransformed);
+    outIn.tangent = vec4f(select(rawIn.tangent.xyz, normalize(tTransformed), tLenSq > 1e-12), rawIn.tangent.w);
+    return outIn;
+}
+` : '';
+
+    const vsSignature = effect.skinned
+      ? 'fn vs_main(rawIn : SkinnedVertexInput, @builtin(instance_index) instanceIdx : u32) -> VertexOut {'
+      : 'fn vs_main(in : VertexInput, @builtin(instance_index) instanceIdx : u32) -> VertexOut {';
+    const vsSkinStep = effect.skinned
+      ? '    let in = engine_skinVertex(rawIn, node);'
+      : '';
+
     const vsEntry = /* wgsl */ `
+${skinningHelper}
 @vertex
-fn vs_main(in : VertexInput, @builtin(instance_index) instanceIdx : u32) -> VertexOut {
+${vsSignature}
     ${instanceLookup}
     let node = nodes[nodeId];
+${vsSkinStep}
     let surf = user_vertex(in, node, instanceIdx);
 
     let worldPosH = node.worldMatrix * vec4f(surf.localPos, 1.0);

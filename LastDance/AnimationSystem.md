@@ -1,0 +1,198 @@
+# LastDance GPU Skeletal Mesh & Animation System 设计稿（Draft v1）
+
+> **定位**：为 `LastDance`（WebGPU GPU-Driven 引擎）设计一套与 [ARCHITECTURE.md](./ARCHITECTURE.md) 和 [ResourceManager.md](./ResourceManager.md) 完全对齐的骨骼蒙皮与 GPU 动画更新系统。以 **标准 `.glb` 资产输入 + 引擎加载期预处理 + Compute 自驱骨骼更新 + VS 蒙皮 + CPU 协同 Root Motion** 为核心，兼顾多角色千人同屏合批、非等比果冻扭曲动画表达、骨骼挂点级联及跨平台 `GPURenderBundle` 零抖动。
+
+---
+
+## 1. 架构约束与天然红利
+
+### 1.1 必须遵守的引擎硬约束
+1. **四层 BindGroup 上限（`maxBindGroups = 4`）与共享 `geometryPipelineLayout`**：
+   - 渲染阶段 `@group(0..3)` 已由 Engine / Scene / ViewDraw / Material 占满，且所有几何与阴影管线共享同一套显式 `geometryPipelineLayout`（见 [SharedLayouts.js](./src/rhi/SharedLayouts.js) 与 [DeferredRenderer.js](./src/render/DeferredRenderer.js)）。
+   - **推论**：所有原始动画资产（`Skeleton`、`AnimationClip` 帧表、`AnimInstance` 状态、中间局部姿态）**全部隔离在 Compute Pass 自己的 BindGroup 内**；渲染阶段仅在 `@group(1)`（Scene Tier）新增 `@binding(2)` 暴露最终成品 **`boneMatrices : array<mat4x4f>`**。
+   - **WebGPU 资源上限校验**：`MultiFrustumCullingPipeline` 在 `COMPUTE` 阶段已占满 8 个 Storage Buffer（`nodes` + Culling 7 个），因此 `@group(1) @binding(2) boneMatrices` 必须将 `visibility` 限定为 **`GPUShaderStage.VERTEX`**，使其不计入 `COMPUTE` 阶段的 `maxStorageBuffersPerShaderStage = 8` 配额；渲染 `VERTEX` 阶段仅用 3 个（`nodes`、`boneMatrices`、`visibleInstanceIds`），安全裕度充足。
+2. **Safari/WebKit `GPURenderBundle` 校验与零重建原则**：
+   - `@group(1)` 新增的 `boneMatrices` 槽位在无骨骼场景也必须绑定最小占位 Buffer（如 64 B dummy buffer），保证共享布局校验通过。
+   - 动画播放期间绝不重录 `GPURenderBundle`（仅在 `boneMatrices` 容量突破上限触发 2× 扩容时才重建 `sharedReadGroup1` 并失效 RenderBundle）。
+3. **静态网格 48 B 顶点布局不变**：
+   - 静态网格保持 Stream 0（`stride = 48 B`）不动，Skinned Mesh 通过 **Stream Splitting（双流顶点输入）** 额外绑定 Stream 1（`16 B`），避免污染任何静态图元和既有管线。
+4. **`LevelPage` 层级单向依赖不变量**：
+   - [scene_compute.wgsl.js](./src/shaders/compute/scene_compute.wgsl.js) 的 `cs_transform` 按深度逐层推进。动画计算放在 `TransformUpdate` **之前**，通过写回挂点子节点的局部 TRS 并置位 `NODE_FLAG_LOCAL_DIRTY`，无侵入复用整套层级矩阵传播。
+
+### 1.2 引擎架构带来的天然红利
+1. **`DrawBucket` + `drawIndexedIndirect` 实现零成本多动作 GPU Instancing**：
+   - 同一 `meshId + materialId` 的数百个角色即便处于完全不同的动作与时间点，依然归属**同一个 `DrawBucket`**，单次 `drawIndexedIndirect` 全部画完。
+2. **Multi-Camera + Shadow Pass “算一次、画 N 次”**：
+   - 帧首 Compute 算完一次 `boneMatrices[]` 后，同帧的 `ShadowPass` 与多相机 `ThinGBufferPass` 全部直接复用，算力节省 `N+1` 倍且阴影与主画面绝对帧同步。
+3. **`ShaderAssembler` Hook 自动兼容**：
+   - 蒙皮在固定 `vs_main` 入口先于 `user_vertex` 完成，AI/用户编写的顶点特效 Hook（如受击膨胀、风吹抖动）无需重复实现蒙皮即可在 Shadow 与 GBuffer 中同步生效。
+
+---
+
+## 2. 显存组织与分页内存管理（防碎片核心设计）
+
+引擎内共有四类骨骼相关缓冲，按生命周期与体量采用针对性的分页/分块回收策略：
+
+### 2.1 `PagedSlabAllocator`：256 骨物理页 + 16 骨量子对齐（用于 `boneMatrices` / `localBonePoses` / `sharedSkeletonBuffer`）
+针对单个角色/骨架骨骼数在 `16 ~ 256` 之间变化导致的外部碎片问题，统一使用 **`PagedSlabAllocator`**：
+- **物理页规格**：每页固定 **`BONE_PAGE_BONES = 256` 根骨骼**。
+- **最小分配量子**：**`16` 根骨骼**，任何模型分配的容量向上对齐到 16 的倍数：$k = \lceil \text{boneCount} / 16 \rceil \in [1, 16]$。
+- **`u16` 位图页管理**：由于 $256 / 16 = 16$，**每页占用状态刚好用 1 个 `Uint16`（16 bit）表示**：
+  - `0x0000` = 整页全空，立刻退回全局 `freePages` 栈；
+  - 分配 $k$ 个连续 16 骨量子只需扫描 `u16` 中连续 $k$ 个 `0` bit，**保证单角色骨骼在显存内 100% 物理连续**，Render 阶段仅需单次直接访存 `boneMatrices[node.skinOffset + jointIdx]`。
+- **同档聚页（Page Affinity，防止零星小骨骼钉死大页）**：
+  - 按当前页主要服务的尺寸档（如 `16`、`32~48`、`64`、`80~128`、`144~256`）维护各自的半满页列表。
+  - `16` 骨小挂件/小兵只往 `16` 骨档的半满页塞，绝不混入 `128` 骨大角色页；当小兵整页死光 `bitmap == 0` 时，物理页立即归还 `freePages` 供任意大骨架重新切割使用。
+- **复用范围**：
+  1. **每 `Scene` 持有**：`boneMatrices[]`（64 B/骨 `mat4x4f`）与临时中间缓冲 `localBonePoses[]`（48 B/骨 `LocalBonePose`）**共享同一个 `skinOffset`**，无需两套分配器；
+  2. **`ResourceManager` 全局共享**：`sharedSkeletonBuffer`（`SkeletonBoneMeta` 静态骨架描述）复用完全同一套 `PagedSlabAllocator` 分配 `skeletonOffset`，随引用计数归零或 `leaveScope` 自动释放回收。
+
+### 2.2 `sharedClipPosesBuffer`：动画帧缓冲管理（主选方案 B + 保留方案 A）
+单个 `AnimationClip` 的数据量等于 `alignedBoneCount × frameCount`（例如 64 骨 × 5 秒 @ 30fps = `9,600` 个 Pose ≈ 460 KB），远超 256 骨页规模，因此采用专门面向大变长连续块的管理策略：
+
+- **主选方案 B：单一连续大容量 Arena Buffer + 量子对齐 + 相邻空闲块合并（Coalescing Free-List）**
+  - **非零散内存对象**：全引擎所有 `AnimationClip` 的预处理帧统一存放在 **`ResourceManager` 维护的单一连续 `GPUBuffer`（`sharedClipPosesBuffer`）** 中（初始大容量预分配，如 8~16 MB，不足时按 2× 扩容并用 `copyBufferToBuffer` 迁移，不生成海量零散小 `GPUBuffer`）。
+  - **大粒度对齐与边界合并**：每次按固定大块量子（如 `CLIP_BLOCK_ALIGN = 256 poses`，即 12 KB）向上对齐分配，避免产生几字节级碎片；释放 Clip（如 `leaveScope('forest')` 卸载整张地图时）通过边界标记 / 偏移有序链表 **立即与前后相邻空闲块合并成大容量连续空闲区**。
+  - **优势**：`AnimSampleCS` 直接线性索引 `clipOffset + frame * alignedBoneCount + boneIdx`，访存最简单直接。
+
+- **保留演进方案 A：固定大物理页 + 虚拟页表（`1024 poses/页` ≈ 48 KB/页）**
+  - *触发时机*：若未来开放世界长跑期间出现大量跨生命周期小 Clip 混装、导致单一 Arena 在总剩余空间充足时仍无法凑出连续数 MB 空间而频繁扩容，则平滑切换至此保留方案。
+  - *设计要点*：将 `sharedClipPosesBuffer` 划分为固定 `1024 poses` 物理页，每个 Clip 持有若干物理页下标存入 `clipPageTable[]`（或按页打包完整帧块，确保同一帧不跨页）。因为 `AnimSampleCS` 每骨每帧仅采样 2 帧，多查 1 次页表几乎零开销，可彻底根除外部碎片。
+
+---
+
+## 3. 核心内存布局（`StructSchema` 16 B 对齐约定）
+
+所有结构体均通过 [StructSchema.js](./src/rhi/StructSchema.js) 的 `defineStruct` 生成 JS 偏移与 WGSL 源码，确保 0 padding：
+
+### 3.1 `SceneNode`（144 B → 160 B）与 `NodePatch`（80 B → 96 B）
+在原有 `SceneNodeSchema` 尾部追加 16 B：
+```text
+SceneNode (160 Bytes, 0 padding):
+├── [0..143]   原有字段 (worldMatrix, localPos, parentIndex, localRot, localScale, flags, localBounds, meshId, materialId, bucketId, lastUpdatedFrame)
+└── [144..159] skinOffset (u32, INVALID_ID 表示静态节点), animFlags (u32), custom0 (u32), custom1 (u32)
+```
+`NodePatchSchema` 同步增加对应 4 个 `u32` 字段，`cs_patch` 负责同步写入。
+
+### 3.2 `LocalBonePose`（48 B）与 `BoneMatrix`（64 B）
+- **`LocalBonePose`（48 B，支持非等比缩放）**：
+  - `pos : vec3f` + `pad0 : f32`（16 B）
+  - `rot : vec4f`（16 B，四元数）
+  - `scale : vec3f` + `pad1 : f32`（16 B，独立三轴缩放，支持果冻/拉伸扭曲）
+- **`BoneMatrix`（64 B，`mat4x4f`）**：
+  - 最终输出到 `@group(1) @binding(2) boneMatrices : array<mat4x4f>`。
+
+### 3.3 `SkeletonBoneMeta`（112 B）与 `SkeletonHeader`（16 B）
+存放在 `ResourceManager` 的 `sharedSkeletonBuffer` 中：
+```text
+SkeletonBoneMeta (112 Bytes, 0 padding):
+├── [0..15]   restPos : vec3f, parentIndex : u32     // 原始 Bind/Rest Pose 局部平移 + 拓扑父下标 (根为 INVALID_ID)
+├── [16..31]  restRot : vec4f                        // 原始局部旋转
+├── [32..47]  restScale : vec3f, depth : u32         // 原始局部缩放 + 骨骼拓扑深度 (0..maxDepth)
+└── [48..111] inverseBindMatrix : mat4x4f            // 逆绑定矩阵 (IBM)
+```
+
+### 3.4 `AnimInstance`（64 B）与 `ClipMeta`（32 B）与 `BoneSocket`（48 B）
+- **`AnimInstance`（64 B，Per-Scene 活跃实例缓冲）**：
+  ```text
+  AnimInstance (64 Bytes, 0 padding):
+  ├── [0..15]  nodeId (u32), skeletonOffset (u32), skinOffset (u32), flags (u32)
+  ├── [16..31] clipAId (u32), clipATime (f32), boneCount (u32), blendWeight (f32)
+  ├── [32..47] clipBId (u32), clipBTime (f32), maxDepth (u32), pad0 (u32)
+  └── [48..63] layerClipId (u32), layerTime (f32), layerWeight (f32), layerMaskOffset (u32)
+  ```
+  *说明*：主动作时间 `clipATime` / `clipBTime` / `blendWeight` 由 CPU 状态机统一推进并每帧下发给活跃角色（配合 Root Motion 精确帧同步，详见第 5 节）。
+- **`ClipMeta`（32 B，`ResourceManager` 全局缓冲）**：
+  `poseOffset (u32)`, `frameCount (u32)`, `alignedBoneCount (u32)`, `sampleRate (f32)`, `duration (f32)`, `flags (u32)`, `pad0 (u32)`, `pad1 (u32)`。
+- **`BoneSocket`（48 B，Per-Scene 挂点映射表）**：
+  `animIdx (u32)`, `boneIndex (u32)`, `targetNodeId (u32)`, `pad0 (u32)`, `localOffsetPos (vec3f)`, `pad1 (f32)`, `localOffsetRot (vec4f)`。
+
+### 3.5 Skinned Mesh 顶点输入布局（Stream 0 + Stream 1）
+| 槽位 | 步长 | 属性布局 |
+| :--- | :--- | :--- |
+| **Stream 0 (`slot 0`)** | 48 B | `@location(0) position: float32x3`, `@location(1) normal: float32x3`, `@location(2) uv: float32x2`, `@location(3) tangent: float32x4`（与静态 Mesh 完全一致） |
+| **Stream 1 (`slot 1`)** | 16 B | `@location(4) joints: uint16x4` (8 B), `@location(5) weights: unorm16x4` (8 B) |
+
+---
+
+## 4. 标准 `.glb` 加载与引擎侧预处理管线
+
+引擎直接读取标准 **glTF 2.0 `.glb`** 二进制文件，在 `ResourceManager`（可配合 Worker 避免阻塞主线程）完成一次性的 GPU 友好化预处理，无需维护额外的自研二进制中间文件格式：
+
+1. **`.glb` 容器解析**：通过 `VFS`（[ResourceManager.md](./ResourceManager.md)）读取 `JSON Chunk` 与 `BIN Chunk`，按需切分网格、材质、皮肤（`skins`）与动画（`animations`）。
+2. **网格双流整理**：
+   - 提取 `POSITION / NORMAL / TEXCOORD_0 / TANGENT` 打包为 48 B Stream 0（缺失切线时自动生成 MikkTSpace/简易正交切线）；
+   - 将 `JOINTS_0`（无论是 `UNSIGNED_BYTE` 还是 `UNSIGNED_SHORT`）统一规整为 **`Uint16Array` (`uint16x4`)**；将 `WEIGHTS_0`（`FLOAT` / `UNSIGNED_BYTE` / `UNSIGNED_SHORT`）归一化后重新确保 $\sum w_k = 1.0$ 并量化为 **`Uint16Array` (`unorm16x4`)**，写入 16 B Stream 1。
+3. **骨架拓扑排序与对齐（`Skeleton`）**：
+   - 将 glTF `skin.joints` 节点树做**拓扑重排**，保证所有骨骼满足 `parentIndex < boneIndex`（根骨骼位于靠前位置），同步重映射顶点 `joints` 索引与 `inverseBindMatrices` 顺序；
+   - 计算每根骨骼的树深度 `depth` 与 `maxDepth`；
+   - 从初始局部 TRS 提取 `restPose`；向上补齐到 **16 的倍数** 后向 `sharedSkeletonBuffer` 的 `PagedSlabAllocator` 申请空间上传。
+4. **动画重采样与 Root 剥离（`AnimationClip`）**：
+   - **定频采样**：按目标采样率（默认 `30 Hz`，支持单 Clip 配置 `60 Hz`）对 glTF 稀疏关键帧（`STEP / LINEAR / CUBICSPLINE`）统一重采样为密集 `LocalBonePose` 数组；未在当前 Clip 出现动画轨道的骨骼自动填充 `Skeleton.restPose`；
+   - **Root Motion 剥离**：按 Clip 的 `rootMotionMode`（`NONE` / `XZ_ONLY` / `XZ_YAW` / `FULL_3D`），将 Root 骨骼对应自由度的局部轨迹提取为 CPU 侧轻量 `clip.rootMotionTrack`，同时将 GPU 帧表里 Root 骨骼对应的平移/偏航分量归零，保证 GPU 动画原地执行。
+
+---
+
+## 5. CPU/GPU 协同 Root Motion 闭环与帧内流水线
+
+### 5.1 Root Motion 闭环（零脚滑 + CPU 碰撞检测）
+为同时满足 **CPU 物理胶囊体碰撞/贴墙滑动/地形贴合** 与 **GPU 全骨架加速**，采用 **CPU 主导时间相位 + GPU 对齐采样**：
+
+1. **时间推进与增量求取（CPU）**：
+   - CPU `Animator` 组件根据 `dt` 推进当前播放相位 `prevTime → currTime` 与 `blendWeight`；
+   - 对 `clipA.rootMotionTrack`（过渡期间叠加 `clipB`）执行 O(1) 采样求得局部根位移增量 $\Delta p_{\text{local}}$ 与旋转增量 $\Delta q_{\text{local}}$（自动处理循环回绕跨尾帧）；
+   - 转换至角色当前世界朝向得到期望位移 $\Delta P_{\text{world}}$，送入 CPU 物理/碰撞系统解算贴墙、爬坡与重力，得到最终合法的 `finalPos` 与 `finalRot`。
+2. **双端精确同步下发（CPU → GPU）**：
+   - `finalPos / finalRot` 写进本帧 `NodePatch` 更新 `SceneNode`；
+   - 同一帧精确的 `(clipATime, clipBTime, blendWeight)` 写入活跃角色的 `AnimInstance` Staging 并上传 GPU（仅活跃且变化的角色写入，1000 角色仅约 64 KB）。
+   - **结果**：CPU 只计算 **1 根** Root 骨头参与碰撞，GPU 拿到完全一致的时间戳计算其余几十上百根骨骼，**彻底杜绝脚滑（Foot Sliding）**。
+
+### 5.2 单帧 GPU 调度时序（Single `GPUCommandEncoder`）
+```text
+1. PatchNodesCS        -> 更新 SceneNode 局部参数 (含 Root Motion 碰撞后的 finalPos/finalRot)
+2. AnimSampleCS        -> [骨骼级并行] 按 activeAnimIds 采样 Clip A/B/Layer，做 mix/nlerp 混合
+                          输出局部 TRS (含 vec3f scale) 至 localBonePoses[skinOffset + b]
+3. AnimHierarchyCS     -> [1 Workgroup = 1 骨架] 按 depth=0..maxDepth 在 Shared Memory 求 FK
+                          乘 IBM 写入 @group(1) boneMatrices[skinOffset + b]；
+                          若存在 BoneSocket，写回 socketNode.localPos/Rot 并置位 NODE_FLAG_LOCAL_DIRTY
+4. TransformUpdate     -> [原有 LevelPage 逐层 Pass] 算角色根节点 worldMatrix，并将变化
+                          自动向下传播至挂载在骨骼上的武器 SceneNode 与 GPUParticleSystem 发射器
+5. ResetIndirectPass   -> 清零 indirectArgs.instanceCount
+6. MultiFrustumCulling -> 主相机 + Shadow 一次剔除
+7. ShadowPass          -> 读取 @group(1) boneMatrices[] 执行 VS 蒙皮阴影
+8. Per-Camera GBuffer  -> 读取 @group(1) boneMatrices[] 执行 VS 蒙皮几何输出 (RenderBundle 零失效)
+```
+
+### 5.3 `AnimHierarchyCS` 片上内存优化（256 骨 + `mat4x4f` 支持）
+- `AnimHierarchyCS` 采用 `1 Workgroup = 1 角色骨架`，在 `var<workgroup>` 内按 `depth` 层次逐层调用 `workgroupBarrier()` 完成 FK。
+- **关键内存技巧**：由于任意 TRS 仿射矩阵（含任意不等比果冻缩放与组合旋转）第 4 行恒为 `(0, 0, 0, 1)`，片上 `var<workgroup>` 仅存储 **3 行 `vec4f`（48 B/骨）**——256 根骨骼仅占 **`12 KB`**，安全落入 WebGPU `16 KB` Workgroup 共享内存保障上限；最终写出至全局 `boneMatrices[]` 时补全第 4 行转置为标准列主序 `mat4x4f`（64 B/骨）。
+
+---
+
+## 6. `ShaderAssembler` 与 `DeferredRenderer` 整合规范
+
+1. **`@group(1)` 布局扩展（[SharedLayouts.js](./src/rhi/SharedLayouts.js)）**：
+   - `sceneReadGroup1Layout` 增加 `@binding(2) var<storage, read> boneMatrices : array<mat4x4f>;`。
+   - `Scene` 构造时预分配初始 `boneMatricesBuffer`（或 64 B dummy），仅在 `PagedSlabAllocator` 扩页导致 Buffer 重建时触发 `rebuildReadGroup1()` 与 `cache.invalidateRenderBundles()`。
+2. **`ShaderAssembler` 蒙皮 Hook 契约（[ShaderAssembler.js](./src/render/ShaderAssembler.js)）**：
+   - `Effect` 支持 `skinned: true`（新增默认内置 `DefaultSkinnedPBRShader`）。
+   - 当 `effect.skinned === true` 时，`vs_main` 自动读取 `@location(4) joints` 与 `@location(5) weights`、执行 4 骨骼 `mat4x4f` 混合：
+     - **位置**：`skinnedPos = (skinMat * vec4f(in.position, 1.0)).xyz`
+     - **切线**：`skinnedTangent = normalize((skinMat * vec4f(in.tangent.xyz, 0.0)).xyz)`
+     - **法线（支持非等比果冻缩放）**：对 `skinMat` 左上 `3×3` 求伴随矩阵（`mat3x3f(cross(c1, c2), cross(c2, c0), cross(c0, c1))`）变换 `in.normal` 并归一化。
+   - 随后将蒙皮后的局部坐标/法线/切线填入 `VertexInput` 传入 `user_vertex(skinnedIn, node, instanceIdx)`，再乘以 `node.worldMatrix`（支持角色整体再次被场景节点非等比缩放）。
+3. **`DeferredRenderer` 双流绘制（[DeferredRenderer.js](./src/render/DeferredRenderer.js)）**：
+   - `_getOrCreateSurfacePipeline(effect, passMode)` 根据 `effect.skinned` 决定挂接 1 个（48 B）或 2 个（48 B + 16 B）`vertexBuffers` 描述，仍共用同一个 `geometryPipelineLayout`。
+   - 录制 `GPURenderBundle` 与直接绘制循环中，遇到 `mesh.isSkinned` 时额外执行 `pass.setVertexBuffer(1, mesh.skinVertexBuffer)`，满足 Safari Metal 对间接绘制每桶完整显式绑定的要求。
+
+---
+
+## 7. 演进路线 TODO
+
+- [ ] **一期落地**：`PagedSlabAllocator`、`SceneNode` 160 B 扩展、`.glb` 预处理加载器、`AnimSampleCS` / `AnimHierarchyCS`、`ShaderAssembler` Skinned 管线与 `BoneSocket` 回写、CPU Root Motion 同步闭环。
+- [ ] **同屏人群 LOD 分帧**：为 `AnimInstance` 加入降频掩码（远景 NPC 每 2~4 帧更新一次 `boneMatrices[]`，跳过帧直接复用上一帧结果）。
+- [ ] **动态动画包围体**：在需要剧烈位移/拉伸特效时，由 `AnimHierarchyCS` 归约关键骨骼坐标写回 `SceneNode.localBounds` 防止视锥误剔除。
+- [ ] **同骨架分部件换装共享**：支持多个子网格 `SceneNode`（头盔/铠甲/披风）共享同一角色实例的 `skinOffset`（只算 1 遍骨骼驱动多套 Mesh）。
+- [ ] **动画帧数据半精度压缩**：`sharedClipPosesBuffer` 显存压力增大时，旋转四元数 `rot` 改用 `snorm16x4`（`pack4x16snorm` / `unpack4x16snorm`，不依赖 `'shader-f16'` 扩展且尾数精度高于 `f16`），位移与缩放视艺术表现需求可选 `pack2x16float`，将 `LocalBonePose` 从 48 B 压降至 24~32 B。
+- [ ] **Morph Targets / 面部表情**：复用 `SceneNode.custom0` 预留位接入 BlendShape Storage Buffer。
+- [ ] **开放世界超长流式防碎片兜底**：若 `sharedClipPosesBuffer` 长期混载出现碎片告警，切换启用 **保留方案 A（`1024 poses/页` 虚拟分页）**。

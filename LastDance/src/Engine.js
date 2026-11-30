@@ -11,7 +11,7 @@ import { INVALID_ID } from './scene/LevelPageAllocator.js';
 import { Scene } from './scene/Scene.js';
 import { Camera } from './scene/Camera.js';
 import { RenderTarget } from './render/RenderTarget.js';
-import { ResourceManager, DefaultPBRShader, createBoxMesh } from './render/ResourceManager.js';
+import { ResourceManager, DefaultPBRShader, createBoxMesh } from './resource/ResourceManager.js';
 import { DeferredRenderer } from './render/DeferredRenderer.js';
 import { Quat } from './math/Math.js';
 
@@ -23,8 +23,9 @@ const PulseStripeShader = {
     fn user_vertex(in : VertexInput, node : SceneNode, instanceIdx : u32) -> VertexSurface {
         var surf = default_vertex(in);
         let wave = sin(uScene.sceneTime * 4.0 + in.position.y * 6.0) * 0.04;
-        surf.localPos.x += surf.localNormal.x * wave;
-        surf.localPos.z += surf.localNormal.z * wave;
+        // 按位置径向缩放（而非按裂口硬法线外推），避免立方体顶面与侧面在脉冲动画时撕裂出缝隙
+        surf.localPos.x *= 1.0 + wave * 2.0;
+        surf.localPos.z *= 1.0 + wave * 2.0;
         return surf;
     }
   `,
@@ -216,7 +217,7 @@ export class Engine {
   }
 
   async createScene(options = {}) {
-    const scene = new Scene(this.gpu, options);
+    const scene = new Scene(this.gpu, { ...options, resources: this.resources });
     await scene.init();
     this.scenes.push(scene);
     if (!this.activeScene) {
@@ -249,6 +250,7 @@ export class Engine {
       baseColor: [0.32, 0.34, 0.38, 1.0],
       metallic: 0.05,
       roughness: 0.85,
+      persistent: true,
     });
     const armAMat = this.resources.createMaterial({
       label: 'ArmAMat',
@@ -256,6 +258,7 @@ export class Engine {
       baseColor: [0.85, 0.32, 0.24, 1.0],
       metallic: 0.2,
       roughness: 0.4,
+      persistent: true,
     });
     const armBMat = this.resources.createMaterial({
       label: 'ArmBMat',
@@ -263,6 +266,7 @@ export class Engine {
       baseColor: [0.22, 0.65, 0.88, 1.0],
       metallic: 0.4,
       roughness: 0.35,
+      persistent: true,
     });
     const goldMat = this.resources.createMaterial({
       label: 'GoldMat',
@@ -270,6 +274,7 @@ export class Engine {
       baseColor: [0.95, 0.78, 0.32, 1.0],
       metallic: 0.92,
       roughness: 0.22,
+      persistent: true,
     });
     const cargoMat = this.resources.createMaterial({
       label: 'CargoHookMat',
@@ -278,6 +283,7 @@ export class Engine {
       metallic: 0.3,
       roughness: 0.35,
       custom0: [0.2, 1.0, 0.6, 1.0],
+      persistent: true,
     });
     const violetPulseMat = this.resources.createMaterial({
       label: 'VioletPulseMat',
@@ -286,6 +292,7 @@ export class Engine {
       metallic: 0.55,
       roughness: 0.28,
       custom0: [0.85, 0.3, 1.0, 1.0],
+      persistent: true,
     });
     const pillarMat = this.resources.createMaterial({
       label: 'PillarMat',
@@ -293,6 +300,7 @@ export class Engine {
       baseColor: [0.68, 0.68, 0.72, 1.0],
       metallic: 0.1,
       roughness: 0.6,
+      persistent: true,
     });
 
     // === Scene 1：多层父子机械臂 + 实时 Reparent 测试场景 ===

@@ -17,6 +17,7 @@ export class GPUContext {
     this.context = context;
     this.presentationFormat = presentationFormat;
     this.supportsIndirectFirstInstance = device.features.has('indirect-first-instance');
+    this.supportsASTC = device.features.has('texture-compression-astc');
     this.firstError = null;
     this.lastError = null;
     this.width = 1;
@@ -55,6 +56,9 @@ export class GPUContext {
     const requiredFeatures = [];
     if (adapter.features.has('indirect-first-instance')) {
       requiredFeatures.push('indirect-first-instance');
+    }
+    if (adapter.features.has('texture-compression-astc')) {
+      requiredFeatures.push('texture-compression-astc');
     }
 
     const device = await adapter.requestDevice({
