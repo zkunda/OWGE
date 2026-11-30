@@ -780,6 +780,19 @@ export class DeferredRenderer {
     }
   }
 
+  async warmUpScene(scene) {
+    if (!scene) return;
+    for (const b of scene.buckets) {
+      if (!b || b.refCount === 0) continue;
+      const mat = this.resources.materials[b.materialId];
+      const mesh = this.resources.meshes[b.meshId];
+      if (!mat || !mesh) continue;
+      const variant = this._resolveSurfaceVariant(mat, mesh);
+      await this._getOrCreateSurfacePipeline(variant, 'gbuffer');
+      await this._getOrCreateSurfacePipeline(variant, 'shadow');
+    }
+  }
+
   _requestSurfacePipeline(variant) {
     const baseKey = variant?.variantKey || variant?.id;
     if (!variant || this._pendingPipelines.has(baseKey)) return;
@@ -822,16 +835,19 @@ export class DeferredRenderer {
 
     const { device } = this.gpu;
     const argsData = new Uint32Array(totalArgs * 5);
+    const argsI32 = new Int32Array(argsData.buffer);
     for (let v = 0; v < viewCount; v++) {
       for (let b = 0; b < bucketCount; b++) {
         const argIdx = v * bucketCount + b;
-        const mesh = this.resources.meshes[buckets[b].meshId];
+        const bucket = buckets[b];
+        const mesh = this.resources.meshes[bucket.meshId];
+        const sub = mesh?.subMeshes?.[bucket.subMeshIndex ?? 0] || null;
         const firstInst = v * totalInstances + baseOffsets[b];
         const base = argIdx * 5;
-        argsData[base + 0] = mesh ? mesh.indexCount : 0;
+        argsData[base + 0] = sub ? sub.indexCount : (mesh ? mesh.indexCount : 0);
         argsData[base + 1] = 0;
-        argsData[base + 2] = 0;
-        argsData[base + 3] = 0;
+        argsData[base + 2] = sub ? sub.firstIndex : 0;
+        argsI32[base + 3] = sub ? sub.baseVertex : 0;
         argsData[base + 4] = this.gpu.supportsIndirectFirstInstance ? firstInst : 0;
       }
     }
@@ -875,6 +891,7 @@ export class DeferredRenderer {
       const va = mats[a.materialId] ? this._resolveSurfaceVariant(mats[a.materialId], meshes[a.meshId]).variantKey : '';
       const vb = mats[b.materialId] ? this._resolveSurfaceVariant(mats[b.materialId], meshes[b.meshId]).variantKey : '';
       if (va !== vb) return va < vb ? -1 : 1;
+      if (a.meshId !== b.meshId) return a.meshId - b.meshId;
       return a.materialId - b.materialId;
     });
     cache.invalidateRenderBundles();

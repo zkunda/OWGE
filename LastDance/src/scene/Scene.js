@@ -108,6 +108,7 @@ export class Scene {
     this.meshIds = new Uint32Array(this.maxNodes).fill(INVALID_ID);
     this.materialIds = new Uint32Array(this.maxNodes).fill(INVALID_ID);
     this.bucketIds = new Uint32Array(this.maxNodes).fill(INVALID_ID);
+    this.bucketCounts = new Uint16Array(this.maxNodes);
     this.skinOffsets = new Uint32Array(this.maxNodes).fill(INVALID_ID);
     this.animFlags = new Uint32Array(this.maxNodes);
     this.nodeCustom0 = new Uint32Array(this.maxNodes);
@@ -123,6 +124,7 @@ export class Scene {
 
     this.buckets = [];
     this.bucketLookup = new Map();
+    this.bucketGroupLookup = new Map();
     this.bucketsDirty = true;
 
     // Tier 1: Scene 独享时间、物理环境与自定义全局参数（供全场景节点/材质/粒子共享）
@@ -143,8 +145,8 @@ export class Scene {
       color: [1.0, 0.96, 0.88],
       intensity: 3.2,
       shadowLayer: 0,
-      shadowBias: 0.0015,
-      normalBias: 0.035,
+      shadowBias: 0.0025,
+      normalBias: 0.05,
       shadowExtent: 14,
     };
     this.pointLights = [];
@@ -305,8 +307,8 @@ export class Scene {
     });
   }
 
-  getOrCreateBucket(meshId, materialId) {
-    const key = `${meshId}:${materialId}`;
+  getOrCreateBucket(meshId, materialId, subMeshIndex = 0) {
+    const key = `${meshId}:${subMeshIndex}:${materialId}`;
     let bucketId = this.bucketLookup.get(key);
     if (bucketId !== undefined) return bucketId;
 
@@ -314,12 +316,55 @@ export class Scene {
     this.buckets.push({
       bucketId,
       meshId,
+      subMeshIndex,
       materialId,
       refCount: 0,
     });
     this.bucketLookup.set(key, bucketId);
     this.bucketsDirty = true;
     return bucketId;
+  }
+
+  /**
+   * 为多 SubMesh 模型分配一段连续的 DrawBucket 区间，使单 SceneNode 经一次整体视锥裁剪后
+   * 可在 GPU 端直接向 [bucketStart .. bucketStart + subMeshCount - 1] 批量发射可见实例。
+   */
+  getOrCreateBucketGroup(mesh, materials) {
+    const subMeshes = mesh.subMeshes;
+    const subCount = Array.isArray(subMeshes) && subMeshes.length > 0 ? subMeshes.length : 1;
+    const matList = Array.isArray(materials) ? materials : [materials];
+
+    if (subCount === 1) {
+      const mat0 = matList[0];
+      return {
+        bucketId: this.getOrCreateBucket(mesh.meshId, mat0.materialId, 0),
+        bucketCount: 1,
+      };
+    }
+
+    const matIds = new Array(subCount);
+    for (let s = 0; s < subCount; s++) {
+      const m = matList[s] || matList[0];
+      matIds[s] = m.materialId;
+    }
+    const groupKey = `${mesh.meshId}|${matIds.join(',')}`;
+    const cached = this.bucketGroupLookup.get(groupKey);
+    if (cached) return cached;
+
+    const bucketStart = this.buckets.length;
+    for (let s = 0; s < subCount; s++) {
+      this.buckets.push({
+        bucketId: bucketStart + s,
+        meshId: mesh.meshId,
+        subMeshIndex: s,
+        materialId: matIds[s],
+        refCount: 0,
+      });
+    }
+    const group = { bucketId: bucketStart, bucketCount: subCount };
+    this.bucketGroupLookup.set(groupKey, group);
+    this.bucketsDirty = true;
+    return group;
   }
 
   _addBucketRef(bucketId) {
@@ -347,7 +392,8 @@ export class Scene {
 
   createMeshNode({
     mesh,
-    material,
+    material = null,
+    materials = null,
     parentId = INVALID_ID,
     pos = [0, 0, 0],
     rot = [0, 0, 0, 1],
@@ -359,7 +405,11 @@ export class Scene {
     custom0 = 0,
     custom1 = 0,
   }) {
-    const bucketId = this.getOrCreateBucket(mesh.meshId, material.materialId);
+    const resolvedMaterials = materials || (material ? [material] : null);
+    if (!resolvedMaterials || resolvedMaterials.length === 0 || !resolvedMaterials[0]) {
+      throw new Error(`[Scene.createMeshNode] Missing material/materials for mesh "${mesh?.label || mesh?.meshId}"`);
+    }
+    const { bucketId, bucketCount } = this.getOrCreateBucketGroup(mesh, resolvedMaterials);
     return this.createNode({
       parentId,
       pos,
@@ -367,8 +417,9 @@ export class Scene {
       scale,
       bounds: mesh.bounds,
       meshId: mesh.meshId,
-      materialId: material.materialId,
+      materialId: resolvedMaterials[0].materialId,
       bucketId,
+      bucketCount,
       visible,
       castShadow,
       skinOffset,
@@ -416,6 +467,7 @@ export class Scene {
     meshId = INVALID_ID,
     materialId = INVALID_ID,
     bucketId = INVALID_ID,
+    bucketCount = 1,
     visible = true,
     castShadow = true,
     skinOffset = INVALID_ID,
@@ -424,6 +476,7 @@ export class Scene {
     custom1 = 0,
   } = {}) {
     const nodeId = this.allocator.allocNode(parentId);
+    const resolvedBucketCount = bucketId !== INVALID_ID ? Math.max(1, Math.min(0xFFFF, bucketCount | 0)) : 0;
     this.localPos.set(pos, nodeId * 3);
     this.localRot.set(rot, nodeId * 4);
     this.localScale.set(scale, nodeId * 3);
@@ -431,19 +484,25 @@ export class Scene {
     this.meshIds[nodeId] = meshId;
     this.materialIds[nodeId] = materialId;
     this.bucketIds[nodeId] = bucketId;
+    this.bucketCounts[nodeId] = resolvedBucketCount;
     this.skinOffsets[nodeId] = skinOffset;
     this.animFlags[nodeId] = animFlags;
     this.nodeCustom0[nodeId] = custom0;
     this.nodeCustom1[nodeId] = custom1;
 
     if (bucketId !== INVALID_ID) {
-      this._addBucketRef(bucketId);
+      for (let s = 0; s < resolvedBucketCount; s++) {
+        this._addBucketRef(bucketId + s);
+      }
     }
 
     let flags = NODE_FLAG_ACTIVE | NODE_FLAG_LOCAL_DIRTY;
     if (visible) flags |= NODE_FLAG_VISIBLE;
     if (castShadow) flags |= NODE_FLAG_CAST_SHADOW;
-    this.flags[nodeId] = flags;
+    if (resolvedBucketCount > 1) {
+      flags |= (resolvedBucketCount << 16);
+    }
+    this.flags[nodeId] = flags >>> 0;
 
     this.dirtyNodes.add(nodeId);
     return nodeId;
@@ -468,13 +527,25 @@ export class Scene {
     this.dirtyNodes.add(nodeId);
   }
 
-  setRenderable(nodeId, { meshId, materialId, bucketId }) {
+  setRenderable(nodeId, { meshId, materialId, bucketId, bucketCount }) {
     if (!this.allocator.active[nodeId]) return;
     const oldBucket = this.bucketIds[nodeId];
-    if (bucketId !== undefined && bucketId !== oldBucket) {
-      if (oldBucket !== INVALID_ID) this._removeBucketRef(oldBucket);
-      if (bucketId !== INVALID_ID) this._addBucketRef(bucketId);
+    const oldCount = this.bucketCounts[nodeId] || (oldBucket !== INVALID_ID ? 1 : 0);
+    if (bucketId !== undefined && (bucketId !== oldBucket || (bucketCount !== undefined && bucketCount !== oldCount))) {
+      const nextCount = bucketId !== INVALID_ID ? Math.max(1, Math.min(0xFFFF, (bucketCount ?? 1) | 0)) : 0;
+      if (oldBucket !== INVALID_ID) {
+        for (let s = 0; s < oldCount; s++) {
+          this._removeBucketRef(oldBucket + s);
+        }
+      }
+      if (bucketId !== INVALID_ID) {
+        for (let s = 0; s < nextCount; s++) {
+          this._addBucketRef(bucketId + s);
+        }
+      }
       this.bucketIds[nodeId] = bucketId;
+      this.bucketCounts[nodeId] = nextCount;
+      this.flags[nodeId] = ((this.flags[nodeId] & 0xFFFF) | (nextCount > 1 ? (nextCount << 16) : 0)) >>> 0;
     }
     if (meshId !== undefined) this.meshIds[nodeId] = meshId;
     if (materialId !== undefined) this.materialIds[nodeId] = materialId;
@@ -502,13 +573,17 @@ export class Scene {
     this.allocator.freeSubtree(nodeId);
     for (const id of toZero) {
       const bId = this.bucketIds[id];
+      const bCount = this.bucketCounts[id] || (bId !== INVALID_ID ? 1 : 0);
       if (bId !== INVALID_ID) {
-        this._removeBucketRef(bId);
+        for (let s = 0; s < bCount; s++) {
+          this._removeBucketRef(bId + s);
+        }
       }
       this.flags[id] = 0;
       this.meshIds[id] = INVALID_ID;
       this.materialIds[id] = INVALID_ID;
       this.bucketIds[id] = INVALID_ID;
+      this.bucketCounts[id] = 0;
       this.skinOffsets[id] = INVALID_ID;
       this.animFlags[id] = 0;
       this.nodeCustom0[id] = 0;

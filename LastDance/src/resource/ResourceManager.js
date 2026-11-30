@@ -562,22 +562,25 @@ export class ResourceManager {
   }
 
   /**
-   * 从独立属性数组构建交错顶点缓冲（固定 48B/顶点：pos3 + norm3 + uv2 + tangent4；
-   * 若提供 joints/weights 则额外构建 Stream 1 蒙皮缓冲：16B/顶点 uint16x4 + unorm16x4）
+   * 从独立属性数组（或多图元 primitives[]）构建交错顶点缓冲（固定 48B/顶点：pos3 + norm3 + uv2 + tangent4；
+   * 若提供 joints/weights 则额外构建 Stream 1 蒙皮缓冲：16B/顶点 uint16x4 + unorm16x4）。
+   * 支持原生 SubMesh（共享单份 VB / SkinVB / IB + 每 SubMesh 独立 firstIndex / indexCount / baseVertex）。
    */
   registerMesh({
     key = null,
     label = 'Mesh',
-    positions,
-    normals,
-    uvs,
-    tangents,
-    indices,
+    positions = null,
+    normals = null,
+    uvs = null,
+    tangents = null,
+    indices = null,
     joints = null,
     weights = null,
+    primitives = null,
+    subMeshes = null,
     boneCount = 0,
     skeleton = null,
-    bounds,
+    bounds = null,
     persistent = false,
   }) {
     if (key) {
@@ -588,33 +591,190 @@ export class ResourceManager {
     }
 
     const { device } = this.gpu;
-    const vertexCount = positions.length / 3;
     const strideFloats = 12; // 48 bytes
-    const interleaved = new Float32Array(vertexCount * strideFloats);
 
-    for (let i = 0; i < vertexCount; i++) {
-      const dst = i * strideFloats;
-      interleaved[dst + 0] = positions[i * 3 + 0];
-      interleaved[dst + 1] = positions[i * 3 + 1];
-      interleaved[dst + 2] = positions[i * 3 + 2];
+    // 统一归一化为 primitives 列表：单图元走 1 元素数组，多图元自动合入单份共享 VB / SkinVB / IB
+    const primList = Array.isArray(primitives) && primitives.length > 0
+      ? primitives
+      : [{
+          name: label,
+          positions,
+          normals,
+          uvs,
+          tangents,
+          indices,
+          joints,
+          weights,
+          bounds,
+          materialIndex: 0,
+        }];
 
-      interleaved[dst + 3] = normals[i * 3 + 0];
-      interleaved[dst + 4] = normals[i * 3 + 1];
-      interleaved[dst + 5] = normals[i * 3 + 2];
+    let totalVertexCount = 0;
+    let totalIndexCount = 0;
+    let isSkinned = false;
+    let useU32Index = false;
 
-      interleaved[dst + 6] = uvs ? uvs[i * 2 + 0] : 0;
-      interleaved[dst + 7] = uvs ? uvs[i * 2 + 1] : 0;
+    for (let p = 0; p < primList.length; p++) {
+      const pr = primList[p];
+      const vc = pr.positions.length / 3;
+      totalVertexCount += vc;
+      totalIndexCount += pr.indices.length;
+      if (pr.joints && pr.weights) isSkinned = true;
+      if (vc > 65535 || pr.indices instanceof Uint32Array) {
+        useU32Index = true;
+      }
+    }
 
-      if (tangents) {
-        interleaved[dst + 8]  = tangents[i * 4 + 0];
-        interleaved[dst + 9]  = tangents[i * 4 + 1];
-        interleaved[dst + 10] = tangents[i * 4 + 2];
-        interleaved[dst + 11] = tangents[i * 4 + 3];
+    const interleaved = new Float32Array(totalVertexCount * strideFloats);
+    const skinInterleaved = isSkinned ? new Uint16Array(totalVertexCount * 8) : null;
+    const indexArray = useU32Index ? new Uint32Array(totalIndexCount) : new Uint16Array(totalIndexCount);
+
+    let maxJoint = 0;
+    let vertexCursor = 0;
+    let indexCursor = 0;
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    const builtSubMeshes = [];
+
+    for (let p = 0; p < primList.length; p++) {
+      const pr = primList[p];
+      const pos = pr.positions;
+      const nrm = pr.normals;
+      const uv = pr.uvs;
+      const tan = pr.tangents;
+      const idxArr = pr.indices;
+      const vc = pos.length / 3;
+      const ic = idxArr.length;
+      const baseVertex = vertexCursor;
+      const firstIndex = indexCursor;
+
+      for (let i = 0; i < vc; i++) {
+        const dst = (vertexCursor + i) * strideFloats;
+        const px = pos[i * 3 + 0];
+        const py = pos[i * 3 + 1];
+        const pz = pos[i * 3 + 2];
+        interleaved[dst + 0] = px;
+        interleaved[dst + 1] = py;
+        interleaved[dst + 2] = pz;
+
+        if (px < minX) minX = px;
+        if (py < minY) minY = py;
+        if (pz < minZ) minZ = pz;
+        if (px > maxX) maxX = px;
+        if (py > maxY) maxY = py;
+        if (pz > maxZ) maxZ = pz;
+
+        interleaved[dst + 3] = nrm[i * 3 + 0];
+        interleaved[dst + 4] = nrm[i * 3 + 1];
+        interleaved[dst + 5] = nrm[i * 3 + 2];
+
+        interleaved[dst + 6] = uv ? uv[i * 2 + 0] : 0;
+        interleaved[dst + 7] = uv ? uv[i * 2 + 1] : 0;
+
+        if (tan) {
+          interleaved[dst + 8]  = tan[i * 4 + 0];
+          interleaved[dst + 9]  = tan[i * 4 + 1];
+          interleaved[dst + 10] = tan[i * 4 + 2];
+          interleaved[dst + 11] = tan[i * 4 + 3];
+        } else {
+          interleaved[dst + 8] = 1;
+          interleaved[dst + 9] = 0;
+          interleaved[dst + 10] = 0;
+          interleaved[dst + 11] = 1;
+        }
+      }
+
+      if (skinInterleaved) {
+        const prJoints = pr.joints;
+        const prWeights = pr.weights;
+        for (let i = 0; i < vc; i++) {
+          const dst = (vertexCursor + i) * 8;
+          if (prJoints && prWeights) {
+            const jSrc = i * 4;
+            const j0 = Math.max(0, prJoints[jSrc + 0] | 0);
+            const j1 = Math.max(0, prJoints[jSrc + 1] | 0);
+            const j2 = Math.max(0, prJoints[jSrc + 2] | 0);
+            const j3 = Math.max(0, prJoints[jSrc + 3] | 0);
+            skinInterleaved[dst + 0] = j0;
+            skinInterleaved[dst + 1] = j1;
+            skinInterleaved[dst + 2] = j2;
+            skinInterleaved[dst + 3] = j3;
+            if (j0 > maxJoint) maxJoint = j0;
+            if (j1 > maxJoint) maxJoint = j1;
+            if (j2 > maxJoint) maxJoint = j2;
+            if (j3 > maxJoint) maxJoint = j3;
+
+            const w0 = Math.max(0, prWeights[jSrc + 0]);
+            const w1 = Math.max(0, prWeights[jSrc + 1]);
+            const w2 = Math.max(0, prWeights[jSrc + 2]);
+            const w3 = Math.max(0, prWeights[jSrc + 3]);
+            const sum = w0 + w1 + w2 + w3;
+            if (sum > 1e-6) {
+              const inv = 65535 / sum;
+              const q = [
+                Math.round(w0 * inv),
+                Math.round(w1 * inv),
+                Math.round(w2 * inv),
+                Math.round(w3 * inv),
+              ];
+              // 修正舍入误差，确保定点数权重总和精确等于 65535
+              let maxIdx = 0;
+              for (let k = 1; k < 4; k++) {
+                if (q[k] > q[maxIdx]) maxIdx = k;
+              }
+              q[maxIdx] = Math.max(0, Math.min(65535, q[maxIdx] + (65535 - (q[0] + q[1] + q[2] + q[3]))));
+              skinInterleaved[dst + 4] = q[0];
+              skinInterleaved[dst + 5] = q[1];
+              skinInterleaved[dst + 6] = q[2];
+              skinInterleaved[dst + 7] = q[3];
+            } else {
+              skinInterleaved[dst + 4] = 65535;
+              skinInterleaved[dst + 5] = 0;
+              skinInterleaved[dst + 6] = 0;
+              skinInterleaved[dst + 7] = 0;
+            }
+          } else {
+            skinInterleaved[dst + 4] = 65535;
+          }
+        }
+      }
+
+      for (let i = 0; i < ic; i++) {
+        indexArray[indexCursor + i] = idxArr[i];
+      }
+
+      builtSubMeshes.push({
+        name: pr.name || pr.label || `${label}_sub${p}`,
+        firstIndex,
+        indexCount: ic,
+        baseVertex,
+        materialIndex: pr.materialIndex !== undefined ? pr.materialIndex : p,
+        bounds: pr.bounds || null,
+      });
+
+      vertexCursor += vc;
+      indexCursor += ic;
+    }
+
+    // 整体包围球（单 SceneNode 整体裁剪用）
+    let resolvedBounds = bounds;
+    if (!resolvedBounds) {
+      if (totalVertexCount > 0 && Number.isFinite(minX)) {
+        const cx = (minX + maxX) * 0.5;
+        const cy = (minY + maxY) * 0.5;
+        const cz = (minZ + maxZ) * 0.5;
+        let maxR2 = 0;
+        for (let i = 0; i < totalVertexCount; i++) {
+          const base = i * strideFloats;
+          const dx = interleaved[base + 0] - cx;
+          const dy = interleaved[base + 1] - cy;
+          const dz = interleaved[base + 2] - cz;
+          const r2 = dx * dx + dy * dy + dz * dz;
+          if (r2 > maxR2) maxR2 = r2;
+        }
+        resolvedBounds = [cx, cy, cz, Math.max(Math.sqrt(maxR2), 1e-4)];
       } else {
-        interleaved[dst + 8] = 1;
-        interleaved[dst + 9] = 0;
-        interleaved[dst + 10] = 0;
-        interleaved[dst + 11] = 1;
+        resolvedBounds = [0, 0, 0, 1];
       }
     }
 
@@ -627,61 +787,10 @@ export class ResourceManager {
 
     let skinVertexBuffer = null;
     let resolvedBoneCount = boneCount | 0;
-    const isSkinned = Boolean(joints && weights);
-    if (isSkinned) {
-      // Stream 1 (16 B/vertex): uint16x4 joints + unorm16x4 weights
-      const skinInterleaved = new Uint16Array(vertexCount * 8);
-      let maxJoint = 0;
-      for (let i = 0; i < vertexCount; i++) {
-        const jSrc = i * 4;
-        const dst = i * 8;
-        const j0 = Math.max(0, joints[jSrc + 0] | 0);
-        const j1 = Math.max(0, joints[jSrc + 1] | 0);
-        const j2 = Math.max(0, joints[jSrc + 2] | 0);
-        const j3 = Math.max(0, joints[jSrc + 3] | 0);
-        skinInterleaved[dst + 0] = j0;
-        skinInterleaved[dst + 1] = j1;
-        skinInterleaved[dst + 2] = j2;
-        skinInterleaved[dst + 3] = j3;
-        if (j0 > maxJoint) maxJoint = j0;
-        if (j1 > maxJoint) maxJoint = j1;
-        if (j2 > maxJoint) maxJoint = j2;
-        if (j3 > maxJoint) maxJoint = j3;
-
-        let w0 = Math.max(0, weights[jSrc + 0]);
-        let w1 = Math.max(0, weights[jSrc + 1]);
-        let w2 = Math.max(0, weights[jSrc + 2]);
-        let w3 = Math.max(0, weights[jSrc + 3]);
-        const sum = w0 + w1 + w2 + w3;
-        if (sum > 1e-6) {
-          const inv = 65535 / sum;
-          const q = [
-            Math.round(w0 * inv),
-            Math.round(w1 * inv),
-            Math.round(w2 * inv),
-            Math.round(w3 * inv),
-          ];
-          // 修正舍入误差，确保定点数权重总和精确等于 65535
-          let maxIdx = 0;
-          for (let k = 1; k < 4; k++) {
-            if (q[k] > q[maxIdx]) maxIdx = k;
-          }
-          q[maxIdx] = Math.max(0, Math.min(65535, q[maxIdx] + (65535 - (q[0] + q[1] + q[2] + q[3]))));
-          skinInterleaved[dst + 4] = q[0];
-          skinInterleaved[dst + 5] = q[1];
-          skinInterleaved[dst + 6] = q[2];
-          skinInterleaved[dst + 7] = q[3];
-        } else {
-          skinInterleaved[dst + 4] = 65535;
-          skinInterleaved[dst + 5] = 0;
-          skinInterleaved[dst + 6] = 0;
-          skinInterleaved[dst + 7] = 0;
-        }
-      }
+    if (skinInterleaved) {
       if (resolvedBoneCount <= 0) {
         resolvedBoneCount = skeleton ? skeleton.boneCount : (maxJoint + 1);
       }
-
       skinVertexBuffer = device.createBuffer({
         label: `${label}_SkinVB`,
         size: skinInterleaved.byteLength,
@@ -690,9 +799,6 @@ export class ResourceManager {
       device.queue.writeBuffer(skinVertexBuffer, 0, skinInterleaved);
     }
 
-    const indexArray = indices instanceof Uint16Array || indices instanceof Uint32Array
-      ? indices
-      : (vertexCount > 65535 ? new Uint32Array(indices) : new Uint16Array(indices));
     const alignedIndexBytes = Math.ceil(indexArray.byteLength / 4) * 4;
     const indexBuffer = device.createBuffer({
       label: `${label}_IB`,
@@ -700,6 +806,20 @@ export class ResourceManager {
       usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
     });
     device.queue.writeBuffer(indexBuffer, 0, indexArray);
+
+    const resolvedSubMeshes = Array.isArray(subMeshes) && subMeshes.length > 0
+      ? subMeshes.map((s, idx) => ({
+          name: s.name || `${label}_sub${idx}`,
+          firstIndex: s.firstIndex | 0,
+          indexCount: s.indexCount | 0,
+          baseVertex: s.baseVertex | 0,
+          materialIndex: s.materialIndex !== undefined ? s.materialIndex : idx,
+          bounds: s.bounds || resolvedBounds,
+        }))
+      : builtSubMeshes.map((s) => ({
+          ...s,
+          bounds: s.bounds || resolvedBounds,
+        }));
 
     const meshId = this._freeMeshIds.length > 0 ? this._freeMeshIds.pop() : this.meshes.length;
     const mesh = {
@@ -709,12 +829,14 @@ export class ResourceManager {
       vertexBuffer,
       skinVertexBuffer,
       indexBuffer,
-      indexFormat: indexArray instanceof Uint32Array ? 'uint32' : 'uint16',
+      indexFormat: useU32Index ? 'uint32' : 'uint16',
       indexCount: indexArray.length,
+      vertexCount: totalVertexCount,
+      subMeshes: resolvedSubMeshes,
       isSkinned,
       boneCount: resolvedBoneCount,
       skeletonId: skeleton ? skeleton.skeletonId : INVALID_ID,
-      bounds: bounds || [0, 0, 0, 1],
+      bounds: resolvedBounds,
       persistent,
       refCount: 0,
       disposed: false,
@@ -1229,23 +1351,26 @@ export class ResourceManager {
   }
 
   /**
-   * 通过 VFS 加载 `.glb`（glTF 2.0）资产，并自动注册 Skeleton、Embedded Texture、Material 与 Mesh
+   * 通过 VFS 加载 `.glb`（glTF 2.0）资产，并自动注册 Skeleton、Embedded Texture、Material 与原生 SubMesh
    * @param {string} logicalPath
-   * @param {{ persistent?: boolean, decodeTextures?: boolean, shader?: string }} [options]
+   * @param {{ persistent?: boolean, decodeTextures?: boolean, shader?: string, lazyAnimations?: boolean, mergeSubMeshes?: boolean }} [options]
    */
   async loadGLB(logicalPath, {
     persistent = false,
     decodeTextures = true,
     shader = DEFAULT_PBR_SHADER_PATH,
+    lazyAnimations = false,
+    mergeSubMeshes = false,
   } = {}) {
     const normPath = normalizeLogicalPath(logicalPath);
+    const glbDir = normPath.slice(0, normPath.lastIndexOf('/'));
     const rawBuf = await this.vfs.readAll(normPath);
-    const parsed = parseGLB(rawBuf);
+    const parsed = parseGLB(rawBuf, { lazyAnimations });
     const shaderObj = await this.loadShader(shader);
 
     // 1. 注册骨架（GLBParser 已完成拓扑排序）
-    const skeletons = parsed.skins.map((skin, idx) =>
-      this.registerSkeleton({
+    const skeletons = parsed.skins.map((skin, idx) => {
+      const skel = this.registerSkeleton({
         key: `${normPath}#skin:${idx}`,
         label: skin.name,
         parentIndices: skin.parentIndices,
@@ -1255,15 +1380,30 @@ export class ResourceManager {
         inverseBindMatrices: skin.inverseBindMatrices,
         jointNames: skin.jointNames,
         persistent,
-      })
-    );
+      });
+      skel.jointNodes = skin.jointNodes;
+      skel.nodeToJoint = new Map();
+      for (let j = 0; j < skin.jointNodes.length; j++) {
+        skel.nodeToJoint.set(skin.jointNodes[j], j);
+      }
+      return skel;
+    });
 
-    // 2. 按需解码内嵌图片纹理（区分 sRGB / linear 缓存键）
+    // 2. 按需解码内嵌或外部图片纹理（区分 sRGB / linear 缓存键）
     const textures = new Map();
     const decodeEmbeddedImage = async (imgIdx, colorSpace) => {
       if (imgIdx < 0 || !decodeTextures || typeof createImageBitmap !== 'function') return null;
       const img = parsed.images[imgIdx];
-      if (!img || !img.bytes) return null;
+      if (!img) return null;
+      if (!img.bytes) {
+        if (img.uri && !img.uri.startsWith('data:')) {
+          const extPath = normalizeLogicalPath(`${glbDir}/${img.uri}`);
+          if (this.vfs.exists(extPath)) {
+            return this.loadTexture(extPath, { colorSpace, mipmapped: true, persistent });
+          }
+        }
+        return null;
+      }
       const key = `${normPath}#img:${imgIdx}`;
       const cacheKey = this.makeTextureCacheKey(key, { colorSpace, mipmapped: true });
       if (textures.has(cacheKey)) return textures.get(cacheKey);
@@ -1335,34 +1475,62 @@ export class ResourceManager {
       materials.push(mat);
     }
 
-    // 4. 注册网格图元（支持静态与蒙皮）
-    const meshes = parsed.meshes.map((meshDef, mIdx) => ({
-      name: meshDef.name,
-      skinIndex: meshDef.skinIndex,
-      primitives: meshDef.primitives.map((prim, pIdx) => {
-        const skel = prim.skinIndex >= 0 ? skeletons[prim.skinIndex] : null;
-        const gpuMesh = this.registerMesh({
-          key: `${normPath}#mesh:${mIdx}:${pIdx}`,
-          label: prim.label,
-          positions: prim.positions,
-          normals: prim.normals,
-          uvs: prim.uvs,
-          tangents: prim.tangents,
-          indices: prim.indices,
-          joints: prim.joints,
-          weights: prim.weights,
-          skeleton: skel,
-          bounds: prim.bounds,
-          persistent,
-        });
-        return {
+    // 4. 注册网格与原生 SubMesh（同 meshDef 的多图元自动合入单份 VB/SkinVB/IB；mergeSubMeshes=true 时按同骨架跨 mesh 合并）
+    const registerPrimGroup = (groupKey, groupLabel, skinIndex, prims) => {
+      const skel = skinIndex >= 0 ? skeletons[skinIndex] : null;
+      const gpuMesh = this.registerMesh({
+        key: groupKey,
+        label: groupLabel,
+        primitives: prims,
+        skeleton: skel,
+        persistent,
+      });
+      const primMaterials = prims.map((prim) => (prim.materialIndex >= 0 ? materials[prim.materialIndex] : null));
+      return {
+        name: groupLabel,
+        skinIndex,
+        mesh: gpuMesh,
+        materials: primMaterials,
+        skeleton: skel,
+        primitives: prims.map((prim, pIdx) => ({
           mesh: gpuMesh,
+          subMeshIndex: pIdx,
+          subMesh: gpuMesh.subMeshes[pIdx],
           materialIndex: prim.materialIndex,
-          material: prim.materialIndex >= 0 ? materials[prim.materialIndex] : null,
+          material: primMaterials[pIdx],
           skeleton: skel,
-        };
-      }),
-    }));
+        })),
+      };
+    };
+
+    let meshes;
+    if (mergeSubMeshes) {
+      const groupsBySkin = new Map();
+      for (let mIdx = 0; mIdx < parsed.meshes.length; mIdx++) {
+        const meshDef = parsed.meshes[mIdx];
+        if (!meshDef.primitives || meshDef.primitives.length === 0) continue;
+        const sIdx = meshDef.skinIndex;
+        let grp = groupsBySkin.get(sIdx);
+        if (!grp) {
+          grp = [];
+          groupsBySkin.set(sIdx, grp);
+        }
+        for (const prim of meshDef.primitives) {
+          grp.push(prim);
+        }
+      }
+      meshes = [];
+      for (const [sIdx, prims] of groupsBySkin.entries()) {
+        const label = sIdx >= 0 ? `${skeletons[sIdx]?.label || `skin_${sIdx}`}_Merged` : `${normPath}_StaticMerged`;
+        meshes.push(registerPrimGroup(`${normPath}#merged:skin_${sIdx}`, label, sIdx, prims));
+      }
+    } else {
+      meshes = parsed.meshes
+        .filter((meshDef) => meshDef.primitives && meshDef.primitives.length > 0)
+        .map((meshDef, mIdx) =>
+          registerPrimGroup(`${normPath}#mesh:${mIdx}`, meshDef.name, meshDef.skinIndex, meshDef.primitives)
+        );
+    }
 
     return {
       path: normPath,
@@ -1373,6 +1541,7 @@ export class ResourceManager {
       nodes: parsed.nodes,
       scenes: parsed.scenes,
       animations: parsed.animations,
+      decodeAnimation: parsed.decodeAnimation,
       raw: parsed,
     };
   }

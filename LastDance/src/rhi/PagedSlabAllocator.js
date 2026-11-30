@@ -80,13 +80,69 @@ export class PagedSlabAllocator {
   }
 
   /**
-   * 分配一段物理连续、按 16 骨对齐的槽位
+   * 在空闲页中查找连续 `pagesNeeded` 个空闲页的起始页号，找不到返回 -1。
+   */
+  _findContiguousFreePages(pagesNeeded) {
+    let run = 0;
+    for (let p = 0; p < this.maxPages; p++) {
+      if (this.bitmaps[p] === 0 && this.pageClass[p] === -1) {
+        run++;
+        if (run === pagesNeeded) {
+          return p - pagesNeeded + 1;
+        }
+      } else {
+        run = 0;
+      }
+    }
+    return -1;
+  }
+
+  _removeFromFreePages(pageId) {
+    const idx = this.freePages.indexOf(pageId);
+    if (idx !== -1) {
+      this.freePages[idx] = this.freePages[this.freePages.length - 1];
+      this.freePages.pop();
+    }
+  }
+
+  /**
+   * 分配一段物理连续、按 16 骨对齐的槽位（支持超 256 骨的大骨架跨连续多页分配）
    * @param {number} boneCount
    * @returns {{ offset: number, alignedCount: number, pageId: number, unitStart: number, unitCount: number, expanded: boolean }}
    */
   alloc(boneCount) {
-    if (boneCount <= 0 || boneCount > BONE_PAGE_BONES) {
-      throw new Error(`[PagedSlabAllocator] boneCount must be in [1, ${BONE_PAGE_BONES}], got ${boneCount}`);
+    if (boneCount <= 0) {
+      throw new Error(`[PagedSlabAllocator] boneCount must be > 0, got ${boneCount}`);
+    }
+
+    // 超出单页上限（>256 骨，如 309 骨精细角色）：分配连续多页
+    if (boneCount > BONE_PAGE_BONES) {
+      const pagesNeeded = Math.ceil(boneCount / BONE_PAGE_BONES);
+      const alignedCount = pagesNeeded * BONE_PAGE_BONES;
+      let expanded = false;
+      let startPage = this._findContiguousFreePages(pagesNeeded);
+      while (startPage === -1) {
+        const nextMax = Math.max(this.maxPages * 2, this.maxPages + pagesNeeded);
+        this._grow(nextMax);
+        expanded = true;
+        startPage = this._findContiguousFreePages(pagesNeeded);
+      }
+      for (let i = 0; i < pagesNeeded; i++) {
+        const p = startPage + i;
+        this._removeFromFreePages(p);
+        this.bitmaps[p] = 0xFFFF;
+        this.pageClass[p] = -2; // multi-page span
+      }
+      this.allocatedBones += alignedCount;
+      return {
+        offset: startPage * BONE_PAGE_BONES,
+        alignedCount,
+        pageId: startPage,
+        unitStart: 0,
+        unitCount: pagesNeeded * BONE_PAGE_UNITS,
+        pageSpan: pagesNeeded,
+        expanded,
+      };
     }
 
     const units = Math.ceil(boneCount / BONE_SLAB_UNIT);
@@ -141,6 +197,23 @@ export class PagedSlabAllocator {
     if (offset < 0 || alignedCount <= 0) return;
     const pageId = Math.floor(offset / BONE_PAGE_BONES);
     if (pageId < 0 || pageId >= this.maxPages) return;
+
+    // 跨多页大骨架释放
+    if (alignedCount > BONE_PAGE_BONES || this.pageClass[pageId] === -2) {
+      const pagesCount = Math.ceil(alignedCount / BONE_PAGE_BONES);
+      let freedPages = 0;
+      for (let i = 0; i < pagesCount && pageId + i < this.maxPages; i++) {
+        const p = pageId + i;
+        if (this.bitmaps[p] !== 0) {
+          this.bitmaps[p] = 0;
+          this.pageClass[p] = -1;
+          this.freePages.push(p);
+          freedPages++;
+        }
+      }
+      this.allocatedBones = Math.max(0, this.allocatedBones - freedPages * BONE_PAGE_BONES);
+      return;
+    }
 
     const unitStart = Math.floor((offset % BONE_PAGE_BONES) / BONE_SLAB_UNIT);
     const units = Math.ceil(alignedCount / BONE_SLAB_UNIT);

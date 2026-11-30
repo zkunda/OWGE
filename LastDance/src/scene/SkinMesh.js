@@ -27,7 +27,8 @@ export class SkinMesh {
    */
   constructor(scene, {
     mesh,
-    material,
+    material = null,
+    materials = null,
     skeleton = null,
     parentId = INVALID_ID,
     pos = [0, 0, 0],
@@ -43,7 +44,8 @@ export class SkinMesh {
 
     this.scene = scene;
     this.mesh = mesh;
-    this.material = material;
+    this.material = material || (Array.isArray(materials) ? materials[0] : null);
+    this.materials = materials || (material ? [material] : null);
     this.skeleton = skeleton
       || (mesh.skeletonId !== INVALID_ID ? scene.resources?.skeletons?.[mesh.skeletonId] || null : null);
 
@@ -62,7 +64,8 @@ export class SkinMesh {
 
     this.nodeId = scene.createMeshNode({
       mesh,
-      material,
+      material: this.material,
+      materials: this.materials,
       parentId,
       pos,
       rot,

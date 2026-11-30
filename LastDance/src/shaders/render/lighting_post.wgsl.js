@@ -59,11 +59,12 @@ fn vs_fullscreen(@builtin(vertex_index) vid : u32) -> @builtin(position) vec4f {
     return vec4f(x, y, 0.0, 1.0);
 }
 
-fn engine_sampleShadowPCF(worldPos : vec3f, normalWS : vec3f) -> f32 {
+fn engine_sampleShadowPCF(worldPos : vec3f, normalWS : vec3f, lightDir : vec3f) -> f32 {
     if (uDirLight.shadowLayer < 0) {
         return 1.0;
     }
 
+    let NdotL = clamp(dot(normalWS, lightDir), 0.0, 1.0);
     let biasedPos = worldPos + normalWS * uDirLight.normalBias;
     let lightClip = uDirLight.lightViewProj * vec4f(biasedPos, 1.0);
     let ndc = lightClip.xyz / lightClip.w;
@@ -73,7 +74,9 @@ fn engine_sampleShadowPCF(worldPos : vec3f, normalWS : vec3f) -> f32 {
         return 1.0;
     }
 
-    let refDepth = clamp(ndc.z - uDirLight.shadowBias, 0.0, 1.0);
+    // Reversed-Z（近=1.0, 远=0.0, compare='greater-equal'）：正向增加 bias 将参考深度向光源方向偏移以消除自遮挡
+    let slopeBias = uDirLight.shadowBias * (1.0 + 3.0 * (1.0 - NdotL));
+    let refDepth = clamp(ndc.z + slopeBias, 0.0, 1.0);
     let texel = uDirLight.shadowTexelSize;
 
     var sum : f32 = 0.0;
@@ -122,7 +125,7 @@ fn fs_dir_lighting(@builtin(position) fragCoord : vec4f) -> FSOut {
     let V = normalize(uCamera.position - worldPos);
     let L = normalize(-uDirLight.direction);
 
-    let shadow = engine_sampleShadowPCF(worldPos, normalWS);
+    let shadow = engine_sampleShadowPCF(worldPos, normalWS, L);
     let direct = engine_evalDirectPBR(
         albedo,
         metallic,

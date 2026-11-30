@@ -13,6 +13,7 @@ import { Camera } from './scene/Camera.js';
 import { RenderTarget } from './render/RenderTarget.js';
 import { ResourceManager, DefaultPBRShader, createBoxMesh } from './resource/ResourceManager.js';
 import { DeferredRenderer } from './render/DeferredRenderer.js';
+import { AnimationPlayer } from './scene/AnimationPlayer.js';
 import { Quat } from './math/Math.js';
 
 const PulseStripeShader = {
@@ -177,6 +178,7 @@ export class Engine {
     this.reparentTargetIdx = 0;
     this.autoReparent = false;
     this.lastAutoReparentTime = 0;
+    this.animPaused = false;
   }
 
   async init() {
@@ -220,6 +222,9 @@ export class Engine {
 
     await this._buildDemoScenes();
     await this.renderer.warmUpPipelines();
+    for (const s of this.scenes) {
+      await this.renderer.warmUpScene(s);
+    }
 
     this._bindEvents();
   }
@@ -497,7 +502,133 @@ export class Engine {
         { name: 'ArmB_Socket (L1->L2..L4)', id: armBSocket, localPos: [0, 1.2, 0] },
         { name: 'WorldRoot (Root->L0..L2)', id: INVALID_ID, localPos: [0, 2.2, 3.0] },
       ],
+      stressScene: null,
+      glbAsset: null,
+      animPlayers: [],
+      animBatchOffset: 0,
+      glbLoadMs: 0,
+      animCpuMs: 0,
+      floorMat,
     };
+
+    // === Scene 3：GLB 千级动画蒙皮压测场景（若存在 Player_Child.glb 则自动装配并设为默认场景） ===
+    const stressGlbPath = '/Player_Child/Player_Child.glb';
+    if (this.resources.vfs.exists(stressGlbPath)) {
+      if (this.hudEl) {
+        this.hudEl.textContent = `LastDance Engine — Loading ${stressGlbPath} (52 PNGs + 1659 animations)...`;
+      }
+      const tLoadStart = performance.now();
+      const glbAsset = await this.resources.loadGLB(stressGlbPath, {
+        persistent: true,
+        lazyAnimations: true,
+        mergeSubMeshes: true,
+      });
+      const glbLoadMs = performance.now() - tLoadStart;
+
+      const stressScene = await this.createScene({ name: 'GLB_Animation_StressTest', maxPages: 256 });
+      stressScene.dirLight.direction = [-0.45, -0.82, -0.35];
+      stressScene.dirLight.color = [1.0, 0.97, 0.92];
+      stressScene.dirLight.intensity = 3.0;
+      stressScene.dirLight.shadowExtent = 16;
+      stressScene.ambient = { color: [0.28, 0.32, 0.42], intensity: 0.85 };
+
+      stressScene.createMeshNode({
+        mesh: boxMesh,
+        material: floorMat,
+        pos: [0, -0.25, 0],
+        scale: [36, 0.5, 36],
+        castShadow: false,
+      });
+
+      stressScene.addPointLight({
+        nodeId: INVALID_ID,
+        localOffset: [-5, 4.5, 5],
+        color: [0.35, 0.75, 1.0],
+        intensity: 14.0,
+        radius: 16.0,
+      });
+      stressScene.addPointLight({
+        nodeId: INVALID_ID,
+        localOffset: [5, 4.5, -5],
+        color: [1.0, 0.55, 0.3],
+        intensity: 14.0,
+        radius: 16.0,
+      });
+
+      this.demo.stressScene = stressScene;
+      this.demo.glbAsset = glbAsset;
+      this.demo.glbLoadMs = glbLoadMs;
+
+      this._setStressCharacterCount(16);
+      this.setActiveScene(stressScene);
+      this.distance = 13.5;
+      this.pitch = 0.36;
+      this.yaw = 0.55;
+    }
+  }
+
+  _layoutStressCharacters() {
+    const players = this.demo.animPlayers;
+    const count = players.length;
+    if (count === 0) return;
+    const cols = Math.ceil(Math.sqrt(count));
+    const rows = Math.ceil(count / cols);
+    const spacing = 2.2;
+    for (let i = 0; i < count; i++) {
+      const col = i % cols;
+      const row = Math.floor(i / cols);
+      const x = (col - (cols - 1) * 0.5) * spacing;
+      const z = (row - (rows - 1) * 0.5) * spacing;
+      this.demo.stressScene.setLocalTransform(players[i].rootNodeId, {
+        pos: [x, 0, z],
+        scale: [1.45, 1.45, 1.45],
+      });
+    }
+  }
+
+  _setStressCharacterCount(targetCount) {
+    const d = this.demo;
+    if (!d.stressScene || !d.glbAsset) return;
+    const clamped = Math.max(1, Math.min(64, targetCount | 0));
+    const totalAnims = Math.max(1, d.glbAsset.animations.length);
+    const stride = Math.max(1, Math.floor(totalAnims / Math.max(1, clamped)));
+
+    while (d.animPlayers.length < clamped) {
+      const idx = d.animPlayers.length;
+      const animIdx = (d.animBatchOffset + idx * stride + 1) % totalAnims;
+      const player = AnimationPlayer.instantiateGLB(d.stressScene, d.glbAsset, {
+        pos: [0, 0, 0],
+        scale: [1.45, 1.45, 1.45],
+        animIndex: animIdx,
+        time: (idx * 0.37) % 2.0,
+        speed: 0.9 + (idx % 5) * 0.08,
+        loop: true,
+        castShadow: true,
+        fallbackMaterial: d.floorMat,
+      });
+      d.animPlayers.push(player);
+    }
+
+    while (d.animPlayers.length > clamped) {
+      const removed = d.animPlayers.pop();
+      removed?.dispose();
+    }
+
+    this._layoutStressCharacters();
+    this._updateHud();
+  }
+
+  cycleStressAnimations(step = 16) {
+    const d = this.demo;
+    if (!d.glbAsset || d.animPlayers.length === 0) return;
+    const totalAnims = Math.max(1, d.glbAsset.animations.length);
+    d.animBatchOffset = (d.animBatchOffset + step) % totalAnims;
+    for (let i = 0; i < d.animPlayers.length; i++) {
+      const animIdx = (d.animBatchOffset + i) % totalAnims;
+      d.animPlayers[i].setClip(animIdx, { time: (i * 0.17) % 1.0 });
+      d.animPlayers[i].update(0);
+    }
+    this._updateHud();
   }
 
   cycleReparent() {
@@ -550,6 +681,15 @@ export class Engine {
       } else if (e.key === 'p' || e.key === 'P') {
         this.enablePipCamera = !this.enablePipCamera;
         this._updateHud();
+      } else if (e.key === 'n' || e.key === 'N') {
+        this.cycleStressAnimations();
+      } else if (e.key === '=' || e.key === '+') {
+        this._setStressCharacterCount(this.demo.animPlayers.length + 4);
+      } else if (e.key === '-' || e.key === '_') {
+        this._setStressCharacterCount(this.demo.animPlayers.length - 4);
+      } else if (e.key === ' ') {
+        this.animPaused = !this.animPaused;
+        this._updateHud();
       } else if (e.key >= '0' && e.key <= '4') {
         this.renderer.debugMode = Number(e.key);
         this._updateHud();
@@ -561,7 +701,7 @@ export class Engine {
     });
   }
 
-  _animateActiveScene(timeSec) {
+  _animateActiveScene(timeSec, deltaSec) {
     const d = this.demo;
 
     if (this.activeScene === d.scene1) {
@@ -612,6 +752,18 @@ export class Engine {
           rot: Quat.fromEulerXYZ(this._qTmp, timeSec * 2.2, timeSec * 1.5, 0),
         });
       }
+    } else if (this.activeScene === d.stressScene) {
+      const players = d.animPlayers;
+      const dt = this.animPaused ? 0 : deltaSec;
+      const t0 = performance.now();
+      for (let i = 0; i < players.length; i++) {
+        if (dt !== 0) {
+          players[i].update(dt);
+        }
+      }
+      if (dt !== 0) {
+        d.animCpuMs = performance.now() - t0;
+      }
     }
   }
 
@@ -646,7 +798,7 @@ export class Engine {
     const deltaSec = Math.min(0.1, (now - this.lastFrameTime) * 0.001);
     this.lastFrameTime = now;
 
-    this._animateActiveScene(timeSec);
+    this._animateActiveScene(timeSec, deltaSec);
     this._updateCameras(timeSec);
 
     const cameras = this.enablePipCamera
@@ -685,6 +837,13 @@ export class Engine {
       extraLine =
         `CargoSubtree (nodeId不变): Root#${d.cargoRoot}(L${alloc.levelOf[d.cargoRoot]}) -> Mid#${d.cargoMid}(L${alloc.levelOf[d.cargoMid]}) -> Leaf#${d.cargoLeaf}(L${alloc.levelOf[d.cargoLeaf]})\n` +
         `ParentTarget: ${target?.name ?? '-'} | AutoReparent[A]: ${this.autoReparent ? 'ON' : 'OFF'}\n`;
+    } else if (this.activeScene === d.stressScene) {
+      const charCount = d.animPlayers.length;
+      const boneCount = charCount > 0 ? d.animPlayers[0].boneCount * charCount : 0;
+      const totalAnims = d.glbAsset?.animations?.length ?? 0;
+      const texMB = (this.resources.gpuTextureBytes / (1024 * 1024)).toFixed(1);
+      extraLine =
+        `GLB Stress: ${charCount} chars (${boneCount} bones) | Clips: ${totalAnims} (offset=${d.animBatchOffset}) | AnimCPU: ${d.animCpuMs.toFixed(2)}ms | Load: ${Math.round(d.glbLoadMs)}ms | TexVRAM: ${texMB}MB\n`;
     } else {
       extraLine = `OrbitArena: ${d.ringNodes?.length ?? 0} orbiting satellites with local moons\n`;
     }
@@ -700,13 +859,17 @@ export class Engine {
       vfsInfo = `PakVFS(${m.pakCount} paks, ${m.totalFiles} files, idbHits=${m.cacheHits})`;
     }
 
+    const controlsLine = this.activeScene === d.stressScene
+      ? `Controls: Drag=Orbit | Wheel=Zoom | [S]=SwitchScene | [N]=NextAnims | [+]/[-]=Chars(${d.animPlayers.length}) | [Space]=Pause | [P]=PIP | [0-4]=Debug`
+      : `Controls: Drag=Orbit | Wheel=Zoom | [S]=SwitchScene | [P]=TogglePIP | [R]=Reparent | [A]=AutoReparent | [0-4]=Debug`;
+
     this.hudEl.textContent =
       `LastDance Engine [Scene ${this.activeSceneIdx + 1}/${this.scenes.length}: ${this.activeScene.name}]\n` +
       `Res: ${this.gpu.width}x${this.gpu.height} | FPS: ${this.currentFps} | Cams: ${s.cameraCount} (PIP[P]: ${this.enablePipCamera ? 'ON' : 'OFF'}) | View: ${debugNames[this.renderer.debugMode]}\n` +
       `Nodes: ${s.activeNodes} | ActivePages: ${s.activePages} | MaxDepth: ${s.maxDepth} | Buckets: ${s.buckets} | PtLights: ${s.pointLights} | Emitters: ${s.emitterCount ?? 0}\n` +
       extraLine +
       `VFS: ${vfsInfo} | indirect-first-instance: ${this.gpu.supportsIndirectFirstInstance} | Validation: ${valErr}\n` +
-      `Controls: Drag=Orbit | Wheel=Zoom | [S]=SwitchScene | [P]=TogglePIP | [R]=Reparent | [A]=AutoReparent | [0-4]=Debug`;
+      controlsLine;
   }
 
   start() {
@@ -719,6 +882,10 @@ export class Engine {
   dispose() {
     this.running = false;
     if (this.rafId) cancelAnimationFrame(this.rafId);
+    for (const p of this.demo.animPlayers || []) {
+      p.dispose();
+    }
+    this.demo.animPlayers = [];
     for (const scene of this.scenes) {
       scene.dispose();
     }

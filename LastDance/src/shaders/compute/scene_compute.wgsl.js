@@ -260,17 +260,22 @@ fn cs_cull(
 
     nodeVisibility[nodeId] = visMask;
 
+    // 高 16 位编码该 SceneNode 对应的连续 SubMesh DrawBucket 数量（0 或 1 均为单 SubMesh）
+    let subCount = max(1u, node.flags >> 16u);
     var mask = visMask;
     while (mask != 0u) {
         let viewId = countTrailingZeros(mask);
         mask &= (mask - 1u);
 
-        let argIdx = viewId * uScene.bucketCount + node.bucketId;
-        let localSlot = atomicAdd(&indirectArgs[argIdx].instanceCount, 1u);
-        let globalSlot = viewId * uCull.totalInstancesPerView
-                       + bucketBaseOffsets[node.bucketId]
-                       + localSlot;
-        visibleInstanceIds[globalSlot] = nodeId;
+        for (var s : u32 = 0u; s < subCount; s++) {
+            let bId = node.bucketId + s;
+            let argIdx = viewId * uScene.bucketCount + bId;
+            let localSlot = atomicAdd(&indirectArgs[argIdx].instanceCount, 1u);
+            let globalSlot = viewId * uCull.totalInstancesPerView
+                           + bucketBaseOffsets[bId]
+                           + localSlot;
+            visibleInstanceIds[globalSlot] = nodeId;
+        }
     }
 }
 `;

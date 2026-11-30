@@ -319,8 +319,9 @@ function buildTopologicalSkin(json, binBytes, skinDef, skinIndex, nodeParentMap)
 /**
  * 解析二进制 `.glb`（glTF 2.0）缓冲
  * @param {ArrayBuffer | ArrayBufferView} buffer
+ * @param {{ lazyAnimations?: boolean }} [options]
  */
-export function parseGLB(buffer) {
+export function parseGLB(buffer, { lazyAnimations = false } = {}) {
   const bytes = buffer instanceof ArrayBuffer
     ? new Uint8Array(buffer)
     : new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
@@ -577,8 +578,11 @@ export function parseGLB(buffer) {
     nodes: s.nodes ? [...s.nodes] : [],
   }));
 
-  // 7. 动画轨道
-  const animations = (json.animations || []).map((anim, aIdx) => {
+  // 7. 动画轨道（支持按需延迟解码以应对千级动作资产）
+  const rawAnimations = json.animations || [];
+  const decodeAnimationAt = (aIdx) => {
+    const anim = rawAnimations[aIdx];
+    if (!anim) return null;
     let duration = 0;
     const channels = [];
     for (const ch of anim.channels || []) {
@@ -598,11 +602,38 @@ export function parseGLB(buffer) {
       });
     }
     return {
+      index: aIdx,
       name: anim.name || `anim_${aIdx}`,
       duration,
       channels,
     };
-  });
+  };
+
+  const decodedAnimCache = new Map();
+  const decodeAnimation = (aIdx) => {
+    if (decodedAnimCache.has(aIdx)) return decodedAnimCache.get(aIdx);
+    const decoded = decodeAnimationAt(aIdx);
+    if (decoded) {
+      decodedAnimCache.set(aIdx, decoded);
+    }
+    return decoded;
+  };
+
+  const animations = lazyAnimations
+    ? rawAnimations.map((anim, aIdx) => ({
+        index: aIdx,
+        name: anim.name || `anim_${aIdx}`,
+        channelCount: anim.channels ? anim.channels.length : 0,
+        duration: 0,
+        channels: null,
+        lazy: true,
+        decode: () => decodeAnimation(aIdx),
+      }))
+    : rawAnimations.map((_, aIdx) => {
+        const decoded = decodeAnimationAt(aIdx);
+        decodedAnimCache.set(aIdx, decoded);
+        return decoded;
+      });
 
   return {
     asset: json.asset || { version: '2.0' },
@@ -613,5 +644,6 @@ export function parseGLB(buffer) {
     nodes,
     scenes,
     animations,
+    decodeAnimation,
   };
 }
