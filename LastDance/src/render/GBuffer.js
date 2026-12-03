@@ -22,11 +22,10 @@ export class GBuffer {
     this.depth = null;
 
     this.views = {};
-    // 由 DeferredRenderer 挂接与当前尺寸匹配的屏幕 BindGroup 缓存
-    this.dirLightGroup3 = null;
-    this.pointLightGroup3 = null;
+    // 由 DeferredRenderer 挂接与当前尺寸匹配的屏幕 BindGroup 缓存（@group(2) GBuffer / @group(1) Post）
+    this.dirLightGroup2 = null;
+    this.pointLightGroup2 = null;
     this.postGroup1 = null;
-    this.particleViewGroup2 = null;
   }
 
   resize(width, height) {
@@ -59,10 +58,9 @@ export class GBuffer {
     };
 
     // 尺寸变更后失效屏幕 BindGroup 缓存
-    this.dirLightGroup3 = null;
-    this.pointLightGroup3 = null;
+    this.dirLightGroup2 = null;
+    this.pointLightGroup2 = null;
     this.postGroup1 = null;
-    this.particleViewGroup2 = null;
     return true;
   }
 

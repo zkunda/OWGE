@@ -88,8 +88,7 @@ test('Lines3D builder API, auto-upload, depth/xray pipelines, nodeId and visibil
 
   const ctx = {
     engineGroup0: { id: 'g0' },
-    sceneReadGroup1: { id: 'g1' },
-    viewGroup2: { id: 'g2' },
+    forwardViewGroup1: { id: 'g1' },
     viewDynOffset: 256,
   };
 
@@ -98,6 +97,9 @@ test('Lines3D builder API, auto-upload, depth/xray pipelines, nodeId and visibil
   assert.equal(lines.numLines, 21);
   assert.equal(lines._capacityLines, 32);
   assert.deepEqual(pass1.calls[0], ['setPipeline', 'Lines3D_DepthPipeline']);
+  assert.deepEqual(pass1.calls[1], ['setBindGroup', 0, undefined]);
+  assert.deepEqual(pass1.calls[2], ['setBindGroup', 1, [256]]);
+  assert.deepEqual(pass1.calls[3], ['setBindGroup', 2, undefined]);
   assert.deepEqual(pass1.calls[pass1.calls.length - 1], ['draw', 42, 1]);
 
   // Switch to X-Ray mode + attach to nodeId
@@ -142,8 +144,7 @@ test('Lines3D.setLines directly consumes crashcat.debug output and registers on 
   const pass = createMockPass();
   lines.encodeRender(pass, {
     engineGroup0: {},
-    sceneReadGroup1: {},
-    viewGroup2: {},
+    forwardViewGroup1: {},
     viewDynOffset: 0,
   });
   assert.deepEqual(pass.calls[pass.calls.length - 1], ['draw', dbg.numLines * 2, 1]);

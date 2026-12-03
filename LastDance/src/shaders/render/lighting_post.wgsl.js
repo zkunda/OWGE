@@ -32,21 +32,19 @@ ${COMMON_BRDF_WGSL}
 // Tier 0: Engine
 @group(0) @binding(0) var<uniform> uEngine : EngineUniforms;
 
-// Tier 1: Scene
+// Tier 1: Scene + View + DirLight（合并槽位，空出 @group(3) 供 IBL/SSAO 使用）
 @group(1) @binding(0) var<uniform> uScene : SceneUniforms;
 @group(1) @binding(1) var<storage, read> nodes : array<SceneNode>;
+@group(1) @binding(2) var<uniform> uCamera : ViewUniforms;
+@group(1) @binding(3) var<uniform> uDirLight : DirectionalLight;
 
-// Tier 2: View & Scene DirLight
-@group(2) @binding(0) var<uniform> uCamera : ViewUniforms;
-@group(2) @binding(1) var<uniform> uDirLight : DirectionalLight;
-
-// Tier 3: Camera GBuffer & ShadowMap
-@group(3) @binding(0) var rt0Tex : texture_2d<f32>;
-@group(3) @binding(1) var rt1Tex : texture_2d<f32>;
-@group(3) @binding(2) var rt2Tex : texture_2d<f32>;
-@group(3) @binding(3) var depthTex : texture_depth_2d;
-@group(3) @binding(4) var shadowArray : texture_depth_2d_array;
-@group(3) @binding(5) var shadowCmpSampler : sampler_comparison;
+// Tier 2: Camera GBuffer & ShadowMap
+@group(2) @binding(0) var rt0Tex : texture_2d<f32>;
+@group(2) @binding(1) var rt1Tex : texture_2d<f32>;
+@group(2) @binding(2) var rt2Tex : texture_2d<f32>;
+@group(2) @binding(3) var depthTex : texture_depth_2d;
+@group(2) @binding(4) var shadowArray : texture_depth_2d_array;
+@group(2) @binding(5) var shadowCmpSampler : sampler_comparison;
 
 struct FSOut {
     @location(0) hdr : vec4f,
@@ -163,19 +161,17 @@ ${COMMON_BRDF_WGSL}
 // Tier 0: Engine
 @group(0) @binding(0) var<uniform> uEngine : EngineUniforms;
 
-// Tier 1: Scene
+// Tier 1: Scene + View + PointLights（合并槽位，空出 @group(3) 供 IBL/SSAO 使用）
 @group(1) @binding(0) var<uniform> uScene : SceneUniforms;
 @group(1) @binding(1) var<storage, read> nodes : array<SceneNode>;
+@group(1) @binding(2) var<uniform> uCamera : ViewUniforms;
+@group(1) @binding(3) var<storage, read> pointLights : array<PointLight>;
 
-// Tier 2: View & Scene PointLights
-@group(2) @binding(0) var<uniform> uCamera : ViewUniforms;
-@group(2) @binding(1) var<storage, read> pointLights : array<PointLight>;
-
-// Tier 3: Camera GBuffer
-@group(3) @binding(0) var rt0Tex : texture_2d<f32>;
-@group(3) @binding(1) var rt1Tex : texture_2d<f32>;
-@group(3) @binding(2) var rt2Tex : texture_2d<f32>;
-@group(3) @binding(3) var depthTex : texture_depth_2d;
+// Tier 2: Camera GBuffer
+@group(2) @binding(0) var rt0Tex : texture_2d<f32>;
+@group(2) @binding(1) var rt1Tex : texture_2d<f32>;
+@group(2) @binding(2) var rt2Tex : texture_2d<f32>;
+@group(2) @binding(3) var depthTex : texture_depth_2d;
 
 struct VSOut {
     @builtin(position) clipPos : vec4f,

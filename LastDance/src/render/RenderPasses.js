@@ -131,15 +131,14 @@ export function encodeLightingPass(renderer, encoder, scene, cache, gbuf, camIdx
 
     lightPass.setPipeline(renderer.dirLightPipeline);
     lightPass.setBindGroup(0, renderer.engineGroup0);
-    lightPass.setBindGroup(1, scene.sharedReadGroup1);
-    lightPass.setBindGroup(2, cache.dirLightGroup2, [camDynOffset]);
-    lightPass.setBindGroup(3, gbuf.dirLightGroup3);
+    lightPass.setBindGroup(1, cache.dirLightGroup1, [camDynOffset]);
+    lightPass.setBindGroup(2, gbuf.dirLightGroup2);
     lightPass.draw(3, 1, 0, 0);
 
     if (ptCount > 0) {
       lightPass.setPipeline(renderer.pointLightPipeline);
-      lightPass.setBindGroup(2, cache.pointLightGroup2, [camDynOffset]);
-      lightPass.setBindGroup(3, gbuf.pointLightGroup3);
+      lightPass.setBindGroup(1, cache.pointLightGroup1, [camDynOffset]);
+      lightPass.setBindGroup(2, gbuf.pointLightGroup2);
       lightPass.setVertexBuffer(0, renderer.sphereMesh.vertexBuffer);
       lightPass.setIndexBuffer(renderer.sphereMesh.indexBuffer, renderer.sphereMesh.indexFormat);
       lightPass.drawIndexed(renderer.sphereMesh.indexCount, ptCount, 0, 0, 0);
@@ -149,12 +148,13 @@ export function encodeLightingPass(renderer, encoder, scene, cache, gbuf, camIdx
   });
 }
 
-export function encodeForwardTransparentPass(renderer, encoder, scene, gbuf, cam, camIdx, camDynOffset, track) {
+export function encodeForwardTransparentPass(renderer, encoder, scene, cache, gbuf, cam, camIdx, camDynOffset, track) {
   const hasParticles = !!(scene.particles && scene.particles.emitters.length > 0);
   const hasForwardRenderables = !!(scene.forwardRenderables && scene.forwardRenderables.length > 0);
   if (!hasParticles && !hasForwardRenderables) return;
 
   const v = gbuf.views;
+  const forwardViewGroup1 = renderer._getForwardViewGroup1(scene, cache, gbuf);
   track(`ForwardTransparentPass_Cam${camIdx}`, () => {
     const forwardPass = encoder.beginRenderPass({
       label: `ForwardTransparentPass_Cam${camIdx}`,
@@ -169,15 +169,14 @@ export function encodeForwardTransparentPass(renderer, encoder, scene, gbuf, cam
       },
     });
     if (hasParticles) {
-      scene.particles.encodeRender(forwardPass, renderer.engineGroup0, gbuf.particleViewGroup2, camDynOffset);
+      scene.particles.encodeRender(forwardPass, renderer.engineGroup0, forwardViewGroup1, camDynOffset);
     }
     if (hasForwardRenderables) {
       const forwardCtx = {
         gpu: renderer.gpu,
         scene,
         engineGroup0: renderer.engineGroup0,
-        sceneReadGroup1: scene.sharedReadGroup1,
-        viewGroup2: gbuf.particleViewGroup2,
+        forwardViewGroup1,
         viewDynOffset: camDynOffset,
         camera: cam,
         camIdx,

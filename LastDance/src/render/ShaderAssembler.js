@@ -2,10 +2,10 @@
  * ShaderAssembler：结构化 WGSL 拼接器与 Hook 框架。
  *
  * 四层 BindGroup 契约（禁止用户在 Hook 内自行声明 @group/@binding）：
- * - @group(0): Engine Tier   (uEngine)
- * - @group(1): Scene Tier    (uScene, nodes[])
- * - @group(2): ViewDraw Tier (uView, visibleInstanceIds[], uDrawOffset)
- * - @group(3): Material Tier (uMaterial, 6 textures, matSampler)
+ * - @group(0): Engine Tier         (uEngine)
+ * - @group(1): Scene + View Tier   (uScene, nodes[], boneMatrices[], uView, visibleInstanceIds[], uDrawOffset)
+ * - @group(2): Material Tier       (uMaterial, 6 textures, matSampler)
+ * - @group(3): Reserved Tier       (预留给 IBL / SSAO / 全局特效)
  */
 
 import {
@@ -96,25 +96,23 @@ const SURFACE_FIXED_BINDINGS_WGSL = /* wgsl */ `
 // Tier 0: 全引擎全局共享
 @group(0) @binding(0) var<uniform> uEngine : EngineUniforms;
 
-// Tier 1: 当前 Scene 独享（全场景节点/材质/骨骼矩阵共享）
+// Tier 1: Scene + ViewDraw 合并槽位（节点/骨骼矩阵 + 当前视角与 Indirect 实例寻址）
 @group(1) @binding(0) var<uniform> uScene : SceneUniforms;
 @group(1) @binding(1) var<storage, read> nodes : array<SceneNode>;
 @group(1) @binding(2) var<storage, read> boneMatrices : array<mat4x4f>;
+@group(1) @binding(3) var<uniform> uView : ViewUniforms;
+@group(1) @binding(4) var<storage, read> visibleInstanceIds : array<u32>;
+@group(1) @binding(5) var<uniform> uDrawOffset : DrawOffsetUniform;
 
-// Tier 2: 当前渲染视角与 Indirect 实例寻址
-@group(2) @binding(0) var<uniform> uView : ViewUniforms;
-@group(2) @binding(1) var<storage, read> visibleInstanceIds : array<u32>;
-@group(2) @binding(2) var<uniform> uDrawOffset : DrawOffsetUniform;
-
-// Tier 3: 当前材质参数与贴图槽位
-@group(3) @binding(0) var<uniform> uMaterial : MaterialData;
-@group(3) @binding(1) var albedoTex    : texture_2d<f32>;
-@group(3) @binding(2) var normalTex    : texture_2d<f32>;
-@group(3) @binding(3) var mrTex        : texture_2d<f32>;
-@group(3) @binding(4) var emissiveTex  : texture_2d<f32>;
-@group(3) @binding(5) var customTex0   : texture_2d<f32>;
-@group(3) @binding(6) var customTex1   : texture_2d<f32>;
-@group(3) @binding(7) var matSampler   : sampler;
+// Tier 2: 当前材质参数与贴图槽位（槽位 3 预留给 IBL/SSAO 等全局扩展）
+@group(2) @binding(0) var<uniform> uMaterial : MaterialData;
+@group(2) @binding(1) var albedoTex    : texture_2d<f32>;
+@group(2) @binding(2) var normalTex    : texture_2d<f32>;
+@group(2) @binding(3) var mrTex        : texture_2d<f32>;
+@group(2) @binding(4) var emissiveTex  : texture_2d<f32>;
+@group(2) @binding(5) var customTex0   : texture_2d<f32>;
+@group(2) @binding(6) var customTex1   : texture_2d<f32>;
+@group(2) @binding(7) var matSampler   : sampler;
 `;
 
 const SURFACE_HELPERS_AND_DEFAULTS_WGSL = /* wgsl */ `
@@ -572,15 +570,14 @@ struct ParticleVSOut {
 @group(0) @binding(0) var<uniform> uEngine : EngineUniforms;
 @group(1) @binding(0) var<uniform> uScene : SceneUniforms;
 @group(1) @binding(1) var<storage, read> nodes : array<SceneNode>;
+@group(1) @binding(2) var<uniform> uCamera : ViewUniforms;
+@group(1) @binding(3) var depthTex : texture_depth_2d;
 
-@group(2) @binding(0) var<uniform> uCamera : ViewUniforms;
-@group(2) @binding(1) var depthTex : texture_depth_2d;
-
-@group(3) @binding(0) var<uniform> uEmitter : EmitterData;
-@group(3) @binding(1) var<storage, read> particles : array<Particle>;
-@group(3) @binding(2) var<storage, read> aliveList : array<u32>;
-@group(3) @binding(3) var particleTex : texture_2d<f32>;
-@group(3) @binding(4) var particleSampler : sampler;
+@group(2) @binding(0) var<uniform> uEmitter : EmitterData;
+@group(2) @binding(1) var<storage, read> particles : array<Particle>;
+@group(2) @binding(2) var<storage, read> aliveList : array<u32>;
+@group(2) @binding(3) var particleTex : texture_2d<f32>;
+@group(2) @binding(4) var particleSampler : sampler;
 `;
 
     const helpersCode = /* wgsl */ `

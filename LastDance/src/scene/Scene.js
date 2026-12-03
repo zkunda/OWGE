@@ -118,6 +118,7 @@ export class Scene {
     this.boneSlabAllocator = new PagedSlabAllocator(2);
     this.boneMatricesBuffer = null;
     this._boneMatricesCapacity = 0;
+    this.bindGroupVersion = 0;
 
     /** @type {Set<number>} */
     this.dirtyNodes = new Set();
@@ -335,6 +336,7 @@ export class Scene {
         { binding: 2, resource: { buffer: this.pageNodeIdsBuffer } },
       ],
     });
+    this.bindGroupVersion++;
   }
 
   getOrCreateBucket(meshId, materialId, subMeshIndex = 0) {

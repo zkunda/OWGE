@@ -123,14 +123,13 @@ export class DeferredRenderer {
 
     this.sphereMesh = createSphereMesh(this.resources, 'LightVolumeSphere', 10, 16);
 
-    // 1. 构建 4 层显式 BindGroupLayouts & PipelineLayouts
+    // 1. 构建 3+1 层显式 BindGroupLayouts & PipelineLayouts（合并 @group(1) Scene + View，空出 @group(3) 供 IBL/SSAO）
     this.geometryPipelineLayout = device.createPipelineLayout({
       label: 'SharedGeometryPipelineLayout',
       bindGroupLayouts: [
         this.layouts.engineGroupLayout,
-        this.layouts.sceneReadGroup1Layout,
-        this.layouts.viewDrawGroup2Layout,
-        this.layouts.materialGroup3Layout,
+        this.layouts.sceneViewDrawGroup1Layout,
+        this.layouts.materialGroup2Layout,
       ],
     });
 
@@ -148,16 +147,18 @@ export class DeferredRenderer {
       ],
     });
 
-    this.dirLightGroup2Layout = device.createBindGroupLayout({
-      label: 'Tier2_DirLightGroupLayout',
+    this.dirLightGroup1Layout = device.createBindGroupLayout({
+      label: 'Tier1_SceneViewDirLightGroupLayout',
       entries: [
-        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: ViewUniformSchema.byteSize } },
-        { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: ViewUniformSchema.byteSize } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
       ],
     });
 
-    this.dirLightGroup3Layout = device.createBindGroupLayout({
-      label: 'Tier3_DirLightGBufferLayout',
+    this.dirLightGroup2Layout = device.createBindGroupLayout({
+      label: 'Tier2_DirLightGBufferLayout',
       entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
@@ -168,16 +169,18 @@ export class DeferredRenderer {
       ],
     });
 
-    this.pointLightGroup2Layout = device.createBindGroupLayout({
-      label: 'Tier2_PointLightGroupLayout',
+    this.pointLightGroup1Layout = device.createBindGroupLayout({
+      label: 'Tier1_SceneViewPointLightGroupLayout',
       entries: [
-        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: ViewUniformSchema.byteSize } },
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: ViewUniformSchema.byteSize } },
+        { binding: 3, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       ],
     });
 
-    this.pointLightGroup3Layout = device.createBindGroupLayout({
-      label: 'Tier3_PointLightGBufferLayout',
+    this.pointLightGroup2Layout = device.createBindGroupLayout({
+      label: 'Tier2_PointLightGBufferLayout',
       entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
@@ -283,9 +286,8 @@ export class DeferredRenderer {
           label: 'DirLightPipelineLayout',
           bindGroupLayouts: [
             this.layouts.engineGroupLayout,
-            this.layouts.sceneReadGroup1Layout,
+            this.dirLightGroup1Layout,
             this.dirLightGroup2Layout,
-            this.dirLightGroup3Layout,
           ],
         }),
         vertex: { module: dirLightMod, entryPoint: 'vs_fullscreen' },
@@ -316,9 +318,8 @@ export class DeferredRenderer {
           label: 'PointLightPipelineLayout',
           bindGroupLayouts: [
             this.layouts.engineGroupLayout,
-            this.layouts.sceneReadGroup1Layout,
+            this.pointLightGroup1Layout,
             this.pointLightGroup2Layout,
-            this.pointLightGroup3Layout,
           ],
         }),
         vertex: {
@@ -433,14 +434,14 @@ export class DeferredRenderer {
   }
 
   _ensureGBufferBindGroups(gbuf) {
-    if (gbuf.dirLightGroup3 && gbuf.pointLightGroup3 && gbuf.postGroup1 && gbuf.particleViewGroup2) {
+    if (gbuf.dirLightGroup2 && gbuf.pointLightGroup2 && gbuf.postGroup1) {
       return;
     }
     const { device } = this.gpu;
     const v = gbuf.views;
 
-    gbuf.dirLightGroup3 = device.createBindGroup({
-      layout: this.dirLightGroup3Layout,
+    gbuf.dirLightGroup2 = device.createBindGroup({
+      layout: this.dirLightGroup2Layout,
       entries: [
         { binding: 0, resource: v.rt0 },
         { binding: 1, resource: v.rt1 },
@@ -451,8 +452,8 @@ export class DeferredRenderer {
       ],
     });
 
-    gbuf.pointLightGroup3 = device.createBindGroup({
-      layout: this.pointLightGroup3Layout,
+    gbuf.pointLightGroup2 = device.createBindGroup({
+      layout: this.pointLightGroup2Layout,
       entries: [
         { binding: 0, resource: v.rt0 },
         { binding: 1, resource: v.rt1 },
@@ -471,14 +472,26 @@ export class DeferredRenderer {
         { binding: 4, resource: v.depth },
       ],
     });
+  }
 
-    gbuf.particleViewGroup2 = device.createBindGroup({
-      layout: this.layouts.particleRenderViewGroup2Layout,
+  _getForwardViewGroup1(scene, cache, gbuf) {
+    const depthView = gbuf.views.depth;
+    const cached = cache.forwardViewGroup1Cache.get(gbuf);
+    if (cached && cached.depthView === depthView) {
+      return cached.bindGroup;
+    }
+    const bindGroup = this.gpu.device.createBindGroup({
+      label: `${scene.name}_ForwardViewGroup1_${gbuf.label}`,
+      layout: this.layouts.forwardViewGroup1Layout,
       entries: [
-        { binding: 0, resource: { buffer: this.viewUniformBuffer, offset: 0, size: ViewUniformSchema.byteSize } },
-        { binding: 1, resource: v.depth },
+        { binding: 0, resource: { buffer: scene.sceneUniformBuffer } },
+        { binding: 1, resource: { buffer: scene.nodesBuffer } },
+        { binding: 2, resource: { buffer: this.viewUniformBuffer, offset: 0, size: ViewUniformSchema.byteSize } },
+        { binding: 3, resource: depthView },
       ],
     });
+    cache.forwardViewGroup1Cache.set(gbuf, { depthView, bindGroup });
+    return bindGroup;
   }
 
   _ensureSceneIndirectCapacity(scene, cache, requiredArgs, requiredVisibleIds) {
@@ -522,13 +535,16 @@ export class DeferredRenderer {
   _rebuildSceneBindGroups(scene, cache) {
     const { device } = this.gpu;
 
-    cache.viewDrawGroup2 = device.createBindGroup({
-      label: `${scene.name}_ViewDrawGroup2`,
-      layout: this.layouts.viewDrawGroup2Layout,
+    cache.sceneViewDrawGroup1 = device.createBindGroup({
+      label: `${scene.name}_SceneViewDrawGroup1`,
+      layout: this.layouts.sceneViewDrawGroup1Layout,
       entries: [
-        { binding: 0, resource: { buffer: this.viewUniformBuffer, offset: 0, size: ViewUniformSchema.byteSize } },
-        { binding: 1, resource: { buffer: cache.visibleInstanceIdsBuffer } },
-        { binding: 2, resource: { buffer: cache.drawOffsetBuffer, offset: 0, size: 16 } },
+        { binding: 0, resource: { buffer: scene.sceneUniformBuffer } },
+        { binding: 1, resource: { buffer: scene.nodesBuffer } },
+        { binding: 2, resource: { buffer: scene.boneMatricesBuffer } },
+        { binding: 3, resource: { buffer: this.viewUniformBuffer, offset: 0, size: ViewUniformSchema.byteSize } },
+        { binding: 4, resource: { buffer: cache.visibleInstanceIdsBuffer } },
+        { binding: 5, resource: { buffer: cache.drawOffsetBuffer, offset: 0, size: 16 } },
       ],
     });
 
@@ -554,22 +570,30 @@ export class DeferredRenderer {
       ],
     });
 
-    cache.dirLightGroup2 = device.createBindGroup({
-      layout: this.dirLightGroup2Layout,
+    cache.dirLightGroup1 = device.createBindGroup({
+      label: `${scene.name}_SceneViewDirLightGroup1`,
+      layout: this.dirLightGroup1Layout,
       entries: [
-        { binding: 0, resource: { buffer: this.viewUniformBuffer, offset: 0, size: ViewUniformSchema.byteSize } },
-        { binding: 1, resource: { buffer: cache.dirLightBuffer } },
+        { binding: 0, resource: { buffer: scene.sceneUniformBuffer } },
+        { binding: 1, resource: { buffer: scene.nodesBuffer } },
+        { binding: 2, resource: { buffer: this.viewUniformBuffer, offset: 0, size: ViewUniformSchema.byteSize } },
+        { binding: 3, resource: { buffer: cache.dirLightBuffer } },
       ],
     });
 
-    cache.pointLightGroup2 = device.createBindGroup({
-      layout: this.pointLightGroup2Layout,
+    cache.pointLightGroup1 = device.createBindGroup({
+      label: `${scene.name}_SceneViewPointLightGroup1`,
+      layout: this.pointLightGroup1Layout,
       entries: [
-        { binding: 0, resource: { buffer: this.viewUniformBuffer, offset: 0, size: ViewUniformSchema.byteSize } },
-        { binding: 1, resource: { buffer: cache.pointLightBuffer } },
+        { binding: 0, resource: { buffer: scene.sceneUniformBuffer } },
+        { binding: 1, resource: { buffer: scene.nodesBuffer } },
+        { binding: 2, resource: { buffer: this.viewUniformBuffer, offset: 0, size: ViewUniformSchema.byteSize } },
+        { binding: 3, resource: { buffer: cache.pointLightBuffer } },
       ],
     });
 
+    cache.forwardViewGroup1Cache = new WeakMap();
+    cache.lastSceneBindGroupVersion = scene.bindGroupVersion;
     cache.invalidateRenderBundles();
   }
 
@@ -840,6 +864,10 @@ export class DeferredRenderer {
     const cache = this._getSceneCache(scene);
     const bucketCount = scene.buckets.length;
 
+    if (cache.lastSceneBindGroupVersion !== scene.bindGroupVersion) {
+      this._rebuildSceneBindGroups(scene, cache);
+    }
+
     if (cache.lastMaterialDirtyVersion !== this.resources.materialDirtyVersion) {
       const mats = this.resources.materials;
       for (const b of scene.buckets) {
@@ -881,7 +909,7 @@ export class DeferredRenderer {
 
       encodeGBufferPass(this, encoder, scene, cache, gbuf, camIdx, track);
       encodeLightingPass(this, encoder, scene, cache, gbuf, camIdx, camDynOffset, ptCount, track);
-      encodeForwardTransparentPass(this, encoder, scene, gbuf, cam, camIdx, camDynOffset, track);
+      encodeForwardTransparentPass(this, encoder, scene, cache, gbuf, cam, camIdx, camDynOffset, track);
       encodePostProcessPass(this, encoder, gbuf, cam, camIdx, swapView, track);
     }
 

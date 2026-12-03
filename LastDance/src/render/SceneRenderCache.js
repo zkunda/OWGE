@@ -67,11 +67,14 @@ export class SceneRenderCache {
     this.bucketBaseOffsetsBuffer = null;
     this.visibleInstanceIdsBuffer = null;
 
-    this.viewDrawGroup2 = null;
+    this.sceneViewDrawGroup1 = null;
     this.resetBindGroup = null;
     this.cullingGroup2 = null;
-    this.dirLightGroup2 = null;
-    this.pointLightGroup2 = null;
+    this.dirLightGroup1 = null;
+    this.pointLightGroup1 = null;
+    /** @type {WeakMap<import('./GBuffer.js').GBuffer, { depthView: GPUTextureView, bindGroup: GPUBindGroup }>} */
+    this.forwardViewGroup1Cache = new WeakMap();
+    this.lastSceneBindGroupVersion = -1;
 
     // 脏检查与预录制缓存
     this.lastDispatchTable = null;

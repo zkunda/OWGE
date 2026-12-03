@@ -243,18 +243,17 @@ export class SurfacePipelineCache {
       const argIdx = viewId * bucketCount + b.bucketId;
       if (isBundle || drawCount === 0) {
         passEncoder.setBindGroup(0, renderer.engineGroup0);
-        passEncoder.setBindGroup(1, scene.sharedReadGroup1);
         if (supportsFirstInst) {
-          passEncoder.setBindGroup(2, cache.viewDrawGroup2, [viewDynOffset, 0]);
+          passEncoder.setBindGroup(1, cache.sceneViewDrawGroup1, [viewDynOffset, 0]);
         }
       }
 
       if (!supportsFirstInst) {
-        passEncoder.setBindGroup(2, cache.viewDrawGroup2, [viewDynOffset, argIdx * DRAW_OFFSET_STRIDE]);
+        passEncoder.setBindGroup(1, cache.sceneViewDrawGroup1, [viewDynOffset, argIdx * DRAW_OFFSET_STRIDE]);
       }
 
       if (isBundle || b.materialId !== lastMaterialId) {
-        passEncoder.setBindGroup(3, mat.bindGroup);
+        passEncoder.setBindGroup(2, mat.bindGroup);
         lastMaterialId = b.materialId;
       }
 

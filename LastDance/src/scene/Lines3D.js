@@ -40,8 +40,8 @@ ${Lines3DUniformSchema.wgsl}
 @group(0) @binding(0) var<uniform> uEngine : EngineUniforms;
 @group(1) @binding(0) var<uniform> uScene : SceneUniforms;
 @group(1) @binding(1) var<storage, read> nodes : array<SceneNode>;
-@group(2) @binding(0) var<uniform> uView : ViewUniforms;
-@group(3) @binding(0) var<uniform> uLines : Lines3DUniforms;
+@group(1) @binding(2) var<uniform> uView : ViewUniforms;
+@group(2) @binding(0) var<uniform> uLines : Lines3DUniforms;
 
 struct VSIn {
   @location(0) position : vec3f,
@@ -98,8 +98,7 @@ async function getSharedLinesPipelines(gpu) {
       label: 'Lines3D_PipelineLayout',
       bindGroupLayouts: [
         layouts.engineGroupLayout,
-        layouts.sceneReadGroup1Layout,
-        layouts.particleRenderViewGroup2Layout,
+        layouts.forwardViewGroup1Layout,
         linesGroup3Layout,
       ],
     });
@@ -486,7 +485,7 @@ export class Lines3D {
   /**
    * 由 `DeferredRenderer` 在 ForwardTransparentPass 自动调用。
    * @param {GPURenderPassEncoder} pass
-   * @param {{ engineGroup0: GPUBindGroup, sceneReadGroup1: GPUBindGroup, viewGroup2: GPUBindGroup, viewDynOffset: number }} ctx
+   * @param {{ engineGroup0: GPUBindGroup, forwardViewGroup1: GPUBindGroup, viewDynOffset: number }} ctx
    */
   encodeRender(pass, ctx) {
     if (this._disposed || !this.visible || !this._initialized) return;
@@ -497,9 +496,8 @@ export class Lines3D {
     const pipeline = this.depthTest ? this._pipelines.depthPipeline : this._pipelines.xrayPipeline;
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, ctx.engineGroup0);
-    pass.setBindGroup(1, ctx.sceneReadGroup1);
-    pass.setBindGroup(2, ctx.viewGroup2, [ctx.viewDynOffset]);
-    pass.setBindGroup(3, this._uniformBindGroup);
+    pass.setBindGroup(1, ctx.forwardViewGroup1, [ctx.viewDynOffset]);
+    pass.setBindGroup(2, this._uniformBindGroup);
     pass.setVertexBuffer(0, this._posBuffer);
     pass.setVertexBuffer(1, this._colorBuffer);
     pass.draw(this.numLines * 2, 1, 0, 0);

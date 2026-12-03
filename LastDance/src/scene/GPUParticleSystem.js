@@ -62,10 +62,10 @@ async function getSharedParticleBase(gpu) {
       ],
     });
 
-    const renderViewGroup2Layout = layouts.particleRenderViewGroup2Layout;
+    const renderViewGroup1Layout = layouts.forwardViewGroup1Layout;
 
-    const renderEmitterGroup3Layout = device.createBindGroupLayout({
-      label: 'ParticleRenderEmitterGroup3Layout',
+    const renderEmitterGroup2Layout = device.createBindGroupLayout({
+      label: 'ParticleRenderEmitterGroup2Layout',
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
@@ -102,9 +102,8 @@ async function getSharedParticleBase(gpu) {
       label: 'ParticleRenderPipelineLayout',
       bindGroupLayouts: [
         layouts.engineGroupLayout,
-        layouts.sceneReadGroup1Layout,
-        renderViewGroup2Layout,
-        renderEmitterGroup3Layout,
+        renderViewGroup1Layout,
+        renderEmitterGroup2Layout,
       ],
     });
 
@@ -125,8 +124,8 @@ async function getSharedParticleBase(gpu) {
     return {
       prepareGroup0Layout,
       simGroup2Layout,
-      renderViewGroup2Layout,
-      renderEmitterGroup3Layout,
+      renderViewGroup1Layout,
+      renderEmitterGroup3Layout: renderEmitterGroup2Layout,
       preparePipeline,
       simPipelineLayout,
       renderPipelineLayout,
@@ -473,14 +472,13 @@ export class GPUParticleSystem {
   }
 
   /**
-   * 在各 Camera 的 Forward Transparent Pass 中绘制（读取对应相机的 viewGroup2 + 深度）
+   * 在各 Camera 的 Forward Transparent Pass 中绘制（读取合并后的 forwardViewGroup1 + 深度，空出 @group(3)）
    */
-  encodeRender(renderPass, engineGroup0, particleViewGroup2, camDynOffset) {
+  encodeRender(renderPass, engineGroup0, forwardViewGroup1, camDynOffset) {
     if (!this.base || this.emitters.length === 0) return;
 
     renderPass.setBindGroup(0, engineGroup0);
-    renderPass.setBindGroup(1, this.scene.sharedReadGroup1);
-    renderPass.setBindGroup(2, particleViewGroup2, [camDynOffset]);
+    renderPass.setBindGroup(1, forwardViewGroup1, [camDynOffset]);
 
     let lastPipeline = null;
     for (const em of this.emitters) {
@@ -489,8 +487,8 @@ export class GPUParticleSystem {
         renderPass.setPipeline(em.pipelines.renderPipeline);
         lastPipeline = em.pipelines.renderPipeline;
       }
-      const renderGroup3 = em.pingPong === 0 ? em.renderGroup3A : em.renderGroup3B;
-      renderPass.setBindGroup(3, renderGroup3);
+      const renderGroup2 = em.pingPong === 0 ? em.renderGroup3A : em.renderGroup3B;
+      renderPass.setBindGroup(2, renderGroup2);
       renderPass.drawIndirect(em.drawIndirectBuffer, 0);
     }
   }

@@ -64,8 +64,9 @@ test('ShaderAssembler produces valid GBuffer and Shadow shaders with custom Hook
   assert.ok(gbuf.code.includes('fn fs_main('));
   assert.ok(gbuf.code.includes('@group(0) @binding(0) var<uniform> uEngine : EngineUniforms;'));
   assert.ok(gbuf.code.includes('@group(1) @binding(0) var<uniform> uScene : SceneUniforms;'));
-  assert.ok(gbuf.code.includes('@group(2) @binding(0) var<uniform> uView : ViewUniforms;'));
-  assert.ok(gbuf.code.includes('@group(3) @binding(0) var<uniform> uMaterial : MaterialData;'));
+  assert.ok(gbuf.code.includes('@group(1) @binding(3) var<uniform> uView : ViewUniforms;'));
+  assert.ok(gbuf.code.includes('@group(2) @binding(0) var<uniform> uMaterial : MaterialData;'));
+  assert.ok(!gbuf.code.includes('@group(3)'));
   assert.ok(gbuf.code.includes('if (surf.alpha < uMaterial.alphaCutoff) { discard; }'));
   assert.ok(gbuf.code.includes('visibleInstanceIds[instanceIdx]'));
 
