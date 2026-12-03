@@ -70,10 +70,12 @@ async function scanVfsDirectory(dirPath, relPrefix = '', results = []) {
 var mainWin = undefined;
 var reloading = true;
 const createWindow = () => {
+    const iconPath = path.join(__dirname, 'owge.png');
+    const hasIcon = fs.existsSync(iconPath);
     const win = new BrowserWindow({
         width: 1400,
         height: 800,
-        icon: path.join(__dirname, 'owge.png'),
+        ...(hasIcon ? { icon: iconPath } : {}),
         webPreferences: {
           nodeIntegration: false,
           contextIsolation: true,
@@ -82,14 +84,14 @@ const createWindow = () => {
         }
     })
 
-    if (process.platform === 'darwin') {
-        const image = nativeImage.createFromPath(path.join(__dirname, 'owge.png'));
+    if (process.platform === 'darwin' && hasIcon) {
+        const image = nativeImage.createFromPath(iconPath);
         app.dock.setIcon(image);
     }
 
-    const entryHtml = isLastDanceEditor
-      ? './LastDance/Editor/index.html'
-      : (isLastDance ? './LastDance/index.html' : './three.js/editor/index.html');
+    const entryHtml = isLastDance && !isLastDanceEditor
+      ? './LastDance/index.html'
+      : './LastDance/Editor/index.html';
     win.loadFile(entryHtml);
     //win.webContents.openDevTools();
     win.on('close', (e) => {

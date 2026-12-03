@@ -1,5 +1,4 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import { read } from 'original-fs';
 
 contextBridge.exposeInMainWorld('fsAPI', {
     saveFile: (path, content) => ipcRenderer.invoke('dialog:saveFile', path, content),
