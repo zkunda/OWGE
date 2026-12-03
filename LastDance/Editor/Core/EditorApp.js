@@ -91,9 +91,10 @@ export class EditorApp {
 
     this.cameraCtrl = new OrbitCameraController(this.dom.canvas, {
       yaw: 0.65,
-      pitch: 0.36,
+      pitch: -0.32,
       distance: 8.5,
       target: [0, 1.0, 0],
+      getOrbitTarget: () => this.getFocusTargetPos(),
     });
 
     this._bindGlobalControls();
@@ -127,6 +128,10 @@ export class EditorApp {
    */
   async openResourceEditor(editorId, context = {}) {
     if (this.pieSession) {
+      if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
+        const confirmed = window.confirm('当前正在运行游戏，进入资源编辑模式将退出游戏，是否继续？');
+        if (!confirmed) return false;
+      }
       await this.stopPlay();
     }
     const editor = this.resourceEditors.get(editorId);
@@ -167,7 +172,7 @@ export class EditorApp {
    * @param {((host: object) => Promise<object> | object) | null} [customFactory]
    */
   async startPlay(customFactory = null) {
-    if (this.pieSession) return;
+    if (this.pieSession || this.activeResourceEditor) return;
     const factory = customFactory || this._pieFactory;
     if (!factory) {
       this.setStatus('No PIE runtime configured');
@@ -224,7 +229,7 @@ export class EditorApp {
       }
     }
 
-    if (this.dom.playBtnEl) this.dom.playBtnEl.disabled = inPie;
+    if (this.dom.playBtnEl) this.dom.playBtnEl.disabled = inPie || Boolean(resEd);
     if (this.dom.stopBtnEl) this.dom.stopBtnEl.disabled = !inPie;
     if (this.dom.exitResourceBtnEl) {
       this.dom.exitResourceBtnEl.classList.toggle('ed-hidden', !resEd || inPie);
@@ -232,6 +237,12 @@ export class EditorApp {
     if (this.dom.saveResourceBtnEl) {
       this.dom.saveResourceBtnEl.classList.toggle('ed-hidden', !resEd || inPie);
     }
+  }
+
+  getFocusTargetPos() {
+    const focusTarget = this.activeResourceEditor?.anchorTransform?.pos
+      || this.sceneWorkspace?.getSelectedWorldPos();
+    return focusTarget ? [focusTarget[0], focusTarget[1] + 0.9, focusTarget[2]] : null;
   }
 
   _bindGlobalControls() {
@@ -247,11 +258,22 @@ export class EditorApp {
         } else if (this.activeResourceEditor) {
           this.closeResourceEditor();
         }
-      } else if ((e.key === 'f' || e.key === 'F') && !this.pieSession && document.activeElement?.tagName !== 'INPUT') {
-        const focusTarget = this.activeResourceEditor?.anchorTransform?.pos
-          || this.sceneWorkspace?.getSelectedWorldPos();
+      } else if (
+        (e.code === 'KeyF' || e.key === 'f' || e.key === 'F')
+        && !e.ctrlKey && !e.metaKey
+        && !this.pieSession
+      ) {
+        const active = document.activeElement;
+        const isTyping = active && (
+          active.tagName === 'INPUT'
+          || active.tagName === 'TEXTAREA'
+          || active.tagName === 'SELECT'
+          || active.isContentEditable
+        );
+        if (isTyping) return;
+        const focusTarget = this.getFocusTargetPos();
         if (focusTarget) {
-          this.cameraCtrl.focusOn([focusTarget[0], focusTarget[1] + 0.9, focusTarget[2]]);
+          this.cameraCtrl.focusOn(focusTarget);
         }
       }
     };
@@ -295,7 +317,7 @@ export class EditorApp {
     } else if (this.sceneWorkspace?.scene) {
       this.sceneWorkspace.update(deltaSec);
       this.activeResourceEditor?.update(deltaSec);
-      const cam = this.cameraCtrl.update(aspect);
+      const cam = this.cameraCtrl.update(aspect, deltaSec);
       this.renderer.beginFrame(timeSec, deltaSec, this.frameId);
       this.renderer.render(this.sceneWorkspace.scene, [cam]);
     }

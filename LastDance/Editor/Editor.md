@@ -14,10 +14,10 @@ LastDance/Editor/
 ├── Core/                             # 编辑器公共底座
 │   ├── EditorApp.js                  # WebGPU 宿主、ResourceEditor 生命周期、同进程 PIE 宿主
 │   ├── ResourceEditor.js             # 原地资源编辑器基类（隐藏原节点 -> 临时预览 -> 退出恢复）
-│   ├── OrbitCameraController.js      # 3D 视口轨道相机
+│   ├── OrbitCameraController.js      # 3D 视口相机（Unreal 风格漫游 + Alt/Option 环绕）
 │   ├── ViewportGizmos.js             # 基于 Lines3D 的地面网格与世界坐标轴
 │   ├── FileIO.js                     # Electron fsAPI/lastdanceFS 与浏览器 File/Blob 统一适配
-│   └── UIKit.js                      # 声明式 DOM 面板控件
+│   └── UIKit.js                      # 声明式 DOM 面板控件 + VirtualList 虚拟滚动列表
 ├── Scene/                            # 场景工作区与 PIE
 │   ├── SceneWorkspace.js             # 主场景管理、节点增删/导入 GLB、选中管理
 │   ├── ScenePanels.js                # Hierarchy 树与 Instance Inspector
@@ -51,3 +51,42 @@ LastDance/Editor/
 1. 在 `LastDance/Editor/<NewType>/` 下新建目录；
 2. 继承 `Core/ResourceEditor.js` 实现 `onEnter` / `onUpdate` / `onExit` / `save`；
 3. 在 `Editor/index.html` 中调用 `app.registerResourceEditor(new MyResourceEditor(app))` 并在 `ScenePanels.js` 增加对应入口即可。
+
+---
+
+## 3. 快速修改定位表（改什么去哪找）
+
+| 修改需求 | 核心文件 | 常见联动文件 |
+| --- | --- | --- |
+| 视口相机操控（漫游 / 环绕 / 缩放 / 平移） | `Core/OrbitCameraController.js` | `Core/EditorApp.js`（注入 `getOrbitTarget` 与全局快捷键） |
+| 全局快捷键（`F` 聚焦 / `Esc` 退出）与主循环 | `Core/EditorApp.js` | `Scene/SceneWorkspace.js`、`Core/ResourceEditor.js` |
+| 场景对象增删、选中、GLB 导入、世界坐标查询 | `Scene/SceneWorkspace.js` | `Scene/ScenePanels.js` |
+| 场景左侧大纲 / 右侧属性面板 | `Scene/ScenePanels.js` | `Core/UIKit.js`、`editor.css` |
+| 网格 / 世界坐标轴辅助线 | `Core/ViewportGizmos.js` | `Scene/SceneWorkspace.js` |
+| 原地动画 / Root Motion 编辑、轨迹线、无损写回 `.glb` | `Animation/AnimationResourceEditor.js`、`Animation/glb-codec.js` | `Animation/AnimationPanels.js`、`Core/FileIO.js` |
+| 同进程 PIE 试跑 | `Scene/PiePreviewSession.js` | `Core/EditorApp.js`（PIE 期间自动禁用编辑器相机） |
+| 顶栏按钮 / 布局 / 样式 | `index.html`、`editor.css` | `Core/EditorApp.js` |
+
+---
+
+## 4. 视口交互与开发约定
+
+- **相机操控（统一右键旋转）**：
+  - 默认漫游：鼠标右键拖拽原地旋转，`WASD` / `QE` 移动（`Shift` 加速），中键平移，滚轮推拉；
+  - 环绕模式：按住 `Alt / Option` + 鼠标右键拖拽围绕选中对象（或最近焦点）环绕，中键平移，滚轮推拉；
+  - 聚焦：`F` 键（`e.code === 'KeyF'`）聚焦到当前选中对象或资源编辑器锚点。
+- **坐标系约定**：右手坐标系，`+Y` 向上，默认前向 `-Z`（`yaw = 0, pitch = 0` 时朝向 `[0, 0, -1]`）。
+- **输入隔离**：所有键盘快捷键需避开 `INPUT / TEXTAREA / SELECT / contentEditable` 以及 `Ctrl/Meta` 系统组合键；PIE 期间通过 `cameraCtrl.enabled = false` 暂停视口控制。
+- **资源清理**：任何挂载在 `canvas` 或 `window` 上的事件监听必须在 `dispose()` 中成对移除；原地资源编辑退出时必须彻底销毁临时预览对象并恢复原节点可见性。
+
+---
+
+## 5. 启动与测试命令
+
+```bash
+# 启动 LastDance Editor（Electron）
+npm run editor
+
+# 运行编辑器核心单元测试（glb-codec / ResourceEditor / OrbitCameraController）
+node --test LastDance/tests/editor_core.test.mjs
+```

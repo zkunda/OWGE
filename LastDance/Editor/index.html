@@ -19,7 +19,7 @@
         <button id="btn-save-resource" class="ed-btn ed-btn-primary ed-hidden">Save Resource</button>
         <button id="btn-exit-resource" class="ed-btn ed-hidden">Exit Edit (Esc)</button>
         <span class="ed-divider"></span>
-        <button id="btn-play" class="ed-btn ed-btn-accent">▶ Play (PIE)</button>
+        <button id="btn-play" class="ed-btn ed-btn-accent">▶ Play</button>
         <button id="btn-stop" class="ed-btn ed-btn-danger" disabled>■ Stop</button>
       </div>
     </header>
@@ -27,13 +27,14 @@
     <main id="ed-main">
       <aside id="ed-left" class="ed-panel"></aside>
       <section id="ed-viewport-wrap">
-        <canvas id="ed-viewport"></canvas>
-        <div id="ed-status" class="ed-status">Initializing...</div>
+        <div id="ed-viewport-stage" class="ed-viewport-stage">
+          <canvas id="ed-viewport"></canvas>
+          <div id="ed-status" class="ed-status">Initializing...</div>
+        </div>
+        <footer id="ed-bottom" class="ed-bottom ed-hidden"></footer>
       </section>
       <aside id="ed-right" class="ed-panel"></aside>
     </main>
-
-    <footer id="ed-bottom" class="ed-bottom ed-hidden"></footer>
   </div>
 
   <script type="module">

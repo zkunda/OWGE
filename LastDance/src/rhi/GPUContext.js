@@ -66,7 +66,7 @@ export class GPUContext {
       requiredFeatures,
     });
 
-    const context = canvas.getContext('webgpu');
+    const context = /** @type {any} */ (canvas.getContext('webgpu'));
     if (!context) {
       throw new Error('Failed to get WebGPU canvas context.');
     }

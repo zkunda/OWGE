@@ -47,21 +47,21 @@
   <div id="hud">LastDance Engine — Initializing WebGPU...</div>
 
   <script type="module">
-    import { Engine } from './src/Engine.js';
+    import { DemoApp } from './src/demo/DemoApp.js';
 
     const canvas = document.getElementById('viewport');
     const hud = document.getElementById('hud');
-    const engine = new Engine(canvas, hud);
+    const app = new DemoApp(canvas, hud);
 
     if (window.electronAPI) {
       window.electronAPI.onWindowWillClose(() => {
-        engine.dispose();
+        app.dispose();
         window.electronAPI.windowCloseReady();
       });
     }
 
-    engine.init().then(() => {
-      engine.start();
+    app.init().then(() => {
+      app.start();
     }).catch((err) => {
       hud.textContent = `LastDance Init Failed:\n${err.message}`;
       console.error(err);

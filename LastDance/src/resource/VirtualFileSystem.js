@@ -58,7 +58,7 @@ export function toArrayBuffer(data) {
     if (data.byteOffset === 0 && data.byteLength === data.buffer.byteLength && data.buffer instanceof ArrayBuffer) {
       return data.buffer;
     }
-    return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+    return /** @type {ArrayBuffer} */ (data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
   }
   throw new Error('[VFS] Expected ArrayBuffer or ArrayBufferView');
 }

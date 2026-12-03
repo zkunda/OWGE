@@ -8,6 +8,8 @@ import {
   extractAnimationsGLB,
 } from '../Editor/Animation/glb-codec.js';
 import { ResourceEditor } from '../Editor/Core/ResourceEditor.js';
+import { OrbitCameraController } from '../Editor/Core/OrbitCameraController.js';
+import { VirtualList } from '../Editor/Core/UIKit.js';
 import { parseGLB } from '../src/resource/GLBParser.js';
 import { LevelPageAllocator, INVALID_ID } from '../src/scene/LevelPageAllocator.js';
 
@@ -118,4 +120,233 @@ test('ResourceEditor hides target scene node on enter and restores visibility on
   assert.equal(localPos[nodeId * 3 + 0], 3);
   assert.equal(localPos[nodeId * 3 + 1], 1);
   assert.equal(localPos[nodeId * 3 + 2], -2);
+});
+
+function createMockEventTarget() {
+  const listeners = new Map();
+  return {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of listeners.get(type) || []) {
+        fn({ preventDefault() {}, ...event });
+      }
+    },
+    listenerCount(type) {
+      return listeners.get(type)?.size || 0;
+    },
+  };
+}
+
+test('OrbitCameraController supports free-fly look by default and Alt/Option orbit around selection', () => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const mockWindow = createMockEventTarget();
+  const mockCanvas = createMockEventTarget();
+  globalThis.window = mockWindow;
+  globalThis.document = { activeElement: null };
+
+  try {
+    let selectedTarget = [2, 1, -3];
+    const ctrl = new OrbitCameraController(mockCanvas, {
+      yaw: 0,
+      pitch: 0,
+      distance: 5,
+      target: [0, 1, 0],
+      getOrbitTarget: () => selectedTarget,
+    });
+
+    // 1. 默认右键拖拽：漫游原地旋转（position 不变，yaw/pitch 变化）
+    const initPos = Array.from(ctrl.position);
+    mockCanvas.dispatch('pointerdown', { button: 2, altKey: false, clientX: 100, clientY: 100 });
+    mockWindow.dispatch('pointermove', { clientX: 140, clientY: 120 });
+    mockWindow.dispatch('pointerup', {});
+    assert.deepEqual(Array.from(ctrl.position), initPos);
+    assert.ok(Math.abs(ctrl.yaw - (-0.2)) < 1e-6);
+    assert.ok(Math.abs(ctrl.pitch - (-0.1)) < 1e-6);
+
+    // 2. 尚未按 F 聚焦时直接 Alt/Option + 右键拖拽：围绕选中对象公转且保持到目标的距离不变（无跳变）
+    const distBeforeUnfocusedOrbit = Math.hypot(
+      ctrl.position[0] - selectedTarget[0],
+      ctrl.position[1] - selectedTarget[1],
+      ctrl.position[2] - selectedTarget[2]
+    );
+    mockCanvas.dispatch('pointerdown', { button: 2, altKey: true, clientX: 200, clientY: 200 });
+    mockWindow.dispatch('pointermove', { clientX: 260, clientY: 180 });
+    mockWindow.dispatch('pointerup', {});
+    const distAfterUnfocusedOrbit = Math.hypot(
+      ctrl.position[0] - selectedTarget[0],
+      ctrl.position[1] - selectedTarget[1],
+      ctrl.position[2] - selectedTarget[2]
+    );
+    assert.ok(Math.abs(distAfterUnfocusedOrbit - distBeforeUnfocusedOrbit) < 1e-4);
+
+    // 3. 按 F 聚焦（focusOn）后再 Alt/Option + 右键拖拽：保持精确距离并始终对准目标点
+    ctrl.focusOn(selectedTarget, 6.0);
+    mockCanvas.dispatch('pointerdown', { button: 2, altKey: true, clientX: 100, clientY: 100 });
+    mockWindow.dispatch('pointermove', { clientX: 200, clientY: 150 });
+    mockWindow.dispatch('pointerup', {});
+    const [fx, fy, fz] = ctrl._getForward();
+    const expectedPos = [
+      selectedTarget[0] - fx * 6.0,
+      selectedTarget[1] - fy * 6.0,
+      selectedTarget[2] - fz * 6.0,
+    ];
+    assert.ok(Math.abs(ctrl.position[0] - expectedPos[0]) < 1e-4);
+    assert.ok(Math.abs(ctrl.position[1] - expectedPos[1]) < 1e-4);
+    assert.ok(Math.abs(ctrl.position[2] - expectedPos[2]) < 1e-4);
+
+    // 4. Alt/Option + 左键拖拽不再接管相机（左键保留给视口点选/交互）
+    const posBeforeLeftDrag = Array.from(ctrl.position);
+    const yawBeforeLeftDrag = ctrl.yaw;
+    mockCanvas.dispatch('pointerdown', { button: 0, altKey: true, clientX: 100, clientY: 100 });
+    mockWindow.dispatch('pointermove', { clientX: 180, clientY: 120 });
+    mockWindow.dispatch('pointerup', {});
+    assert.deepEqual(Array.from(ctrl.position), posBeforeLeftDrag);
+    assert.equal(ctrl.yaw, yawBeforeLeftDrag);
+
+    // 5. 模拟 macOS 偶发漏发 pointerdown：直接收到带 buttons=2 的 pointermove 也能自动恢复响应
+    const yawBeforeRecover = ctrl.yaw;
+    const posBeforeRecover = Array.from(ctrl.position);
+    mockWindow.dispatch('pointermove', { target: mockCanvas, buttons: 2, altKey: false, clientX: 100, clientY: 100 });
+    mockWindow.dispatch('pointermove', { target: mockCanvas, buttons: 2, altKey: false, clientX: 140, clientY: 100 });
+    mockWindow.dispatch('pointermove', { target: mockCanvas, buttons: 0, altKey: false, clientX: 140, clientY: 100 });
+    assert.ok(Math.abs(ctrl.yaw - (yawBeforeRecover - 0.2)) < 1e-6);
+    assert.deepEqual(Array.from(ctrl.position), posBeforeRecover);
+
+    // 6. dispose 彻底清理事件监听
+    ctrl.dispose();
+    assert.equal(mockCanvas.listenerCount('pointerdown'), 0);
+    assert.equal(mockWindow.listenerCount('contextmenu'), 0);
+    assert.equal(mockWindow.listenerCount('pointermove'), 0);
+    assert.equal(mockWindow.listenerCount('pointercancel'), 0);
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+  }
+});
+
+function createMockElement(tagName) {
+  const classes = new Set();
+  const listeners = new Map();
+  const el = {
+    tagName: tagName.toUpperCase(),
+    style: {},
+    dataset: {},
+    children: [],
+    parentElement: null,
+    textContent: '',
+    clientHeight: 260,
+    scrollTop: 0,
+    get firstChild() {
+      return this.children[0] || null;
+    },
+    get className() {
+      return Array.from(classes).join(' ');
+    },
+    set className(val) {
+      classes.clear();
+      for (const c of String(val || '').split(/\s+/)) {
+        if (c) classes.add(c);
+      }
+    },
+    classList: {
+      add(c) { classes.add(c); },
+      remove(c) { classes.delete(c); },
+      contains(c) { return classes.has(c); },
+      toggle(c, force) {
+        if (force === undefined) {
+          if (classes.has(c)) classes.delete(c);
+          else classes.add(c);
+        } else if (force) {
+          classes.add(c);
+        } else {
+          classes.delete(c);
+        }
+      },
+    },
+    appendChild(child) {
+      child.parentElement = el;
+      this.children.push(child);
+      return child;
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    dispatch(type, event = {}) {
+      for (const fn of listeners.get(type) || []) {
+        fn({ target: el, ...event });
+      }
+    },
+  };
+  return el;
+}
+
+test('VirtualList handles 20,000 items with constant pooled DOM nodes and delegated selection', () => {
+  const prevDocument = globalThis.document;
+  const prevRAF = globalThis.requestAnimationFrame;
+  globalThis.document = {
+    createElement: (tag) => createMockElement(tag),
+  };
+  globalThis.requestAnimationFrame = undefined;
+
+  try {
+    const items = Array.from({ length: 20000 }, (_, i) => ({ id: `obj_${i}`, name: `Object_${i}` }));
+    let selected = null;
+    let activated = null;
+
+    const vlist = new VirtualList({
+      rowHeight: 26,
+      overscan: 4,
+      getKey: (o) => o.id,
+      renderRow: (rowEl, o) => {
+        rowEl.firstChild.textContent = o.name;
+      },
+      onSelect: (o) => { selected = o.id; },
+      onActivate: (o) => { activated = o.id; },
+    });
+
+    vlist.setItems(items);
+    assert.equal(vlist._spacer.style.height, `${20000 * 26}px`);
+    // clientHeight=260 => 10 可见行 + 上下 overscan，DOM 节点池恒定极小
+    assert.ok(vlist._pool.length <= 20, `expected small pool, got ${vlist._pool.length}`);
+    assert.equal(vlist._pool[0].firstChild.textContent, 'Object_0');
+
+    // 滚动到第 10,000 项，复用已有节点池而不暴增 DOM
+    vlist.el.scrollTop = 10000 * 26;
+    vlist.el.dispatch('scroll');
+    const poolSizeAtMid = vlist._pool.length;
+    assert.ok(poolSizeAtMid <= 24);
+    assert.equal(vlist._pool[0].dataset.vlistIndex, '9996');
+    assert.equal(vlist._pool[4].firstChild.textContent, 'Object_10000');
+    assert.equal(vlist._pool[4].style.transform, `translateY(${10000 * 26}px)`);
+
+    // 增量更新选中态 + 事件委托点击/双击
+    vlist.setSelectedKey('obj_10000');
+    assert.equal(vlist._pool[4].classList.contains('selected'), true);
+    assert.equal(vlist._pool[3].classList.contains('selected'), false);
+
+    vlist.el.dispatch('click', { target: vlist._pool[4].firstChild });
+    vlist.el.dispatch('dblclick', { target: vlist._pool[4].firstChild });
+    assert.equal(selected, 'obj_10000');
+    assert.equal(activated, 'obj_10000');
+
+    // scrollToKey 自动滚到目标项
+    vlist.scrollToKey('obj_50');
+    assert.equal(vlist.el.scrollTop, 50 * 26);
+
+    vlist.dispose();
+  } finally {
+    globalThis.document = prevDocument;
+    globalThis.requestAnimationFrame = prevRAF;
+  }
 });

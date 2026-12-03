@@ -205,7 +205,7 @@ function rotChanged(scene, nodeId, rot) {
 export class PhysicsSync {
   /**
    * @param {import('./Scene.js').Scene} scene
-   * @param {import('../thirdparty/crashcat.js').World} world
+   * @param {any} world
    */
   constructor(scene, world) {
     this.scene = scene;
@@ -227,11 +227,12 @@ export class PhysicsSync {
    * @param {{ sync?: 'auto' | 'physicsToScene' | 'sceneToPhysics' | 'none', initFromScene?: boolean }} [options]
    */
   bindBody(nodeId, body, { sync = 'auto', initFromScene = false } = {}) {
+    const mt = /** @type {any} */ (MotionType);
     let resolvedSync = sync;
     if (resolvedSync === 'auto') {
-      if (body.motionType === MotionType.DYNAMIC) {
+      if (body.motionType === mt.DYNAMIC) {
         resolvedSync = 'physicsToScene';
-      } else if (body.motionType === MotionType.KINEMATIC) {
+      } else if (body.motionType === mt.KINEMATIC) {
         resolvedSync = 'sceneToPhysics';
       } else {
         resolvedSync = 'none';
@@ -332,7 +333,8 @@ export class PhysicsSync {
       if (body._pooled || !this.scene.allocator.active[nodeId]) continue;
 
       computeNodeWorldTransform(this.scene, nodeId, pos, rot, _tmpScale);
-      if (body.motionType === MotionType.KINEMATIC && dt > 0) {
+      const mt = /** @type {any} */ (MotionType);
+      if (body.motionType === mt.KINEMATIC && dt > 0) {
         rigidBody.moveKinematic(body, pos, rot, dt);
       } else {
         rigidBody.setTransform(this.world, body, pos, rot, true);

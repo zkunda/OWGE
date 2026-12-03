@@ -349,6 +349,10 @@ export class GPUAnimInstance {
     return this.clipA;
   }
 
+  /**
+   * @param {object} nextClip
+   * @param {{ time?: number, speed?: number, loop?: boolean, blendDuration?: number }} [options]
+   */
   _applyClip(nextClip, { time = 0, speed, loop, blendDuration = 0 } = {}) {
     if (!nextClip || this.disposed) return null;
     this.scene.resources?.retainAnimationClip?.(nextClip);
@@ -380,6 +384,10 @@ export class GPUAnimInstance {
     return nextClip;
   }
 
+  /**
+   * @param {number | string | object} clipOrAnimIndex
+   * @param {{ time?: number, speed?: number, loop?: boolean, blendDuration?: number, rootMotionMode?: string | null, rootBone?: string | number | null }} [options]
+   */
   setClip(clipOrAnimIndex, {
     time = 0,
     speed,
@@ -408,6 +416,8 @@ export class GPUAnimInstance {
   /**
    * 异步切换动作：若目标动作尚未加载，自动查 `glbAsset.externalAnimations` 按需加载对应外部 `.glb` 后平滑切换。
    * 内置 `_clipRequestToken` 防止连续切动作时慢请求乱序覆盖新动作。
+   * @param {number | string | object} clipOrAnimIndex
+   * @param {{ time?: number, speed?: number, loop?: boolean, blendDuration?: number, rootMotionMode?: string | null, rootBone?: string | number | null }} [options]
    */
   async setClipAsync(clipOrAnimIndex, {
     time = 0,

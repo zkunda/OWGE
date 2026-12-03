@@ -56,6 +56,7 @@ export class AnimationResourceEditor extends ResourceEditor {
 
     /** @type {Map<string, Map<string, object>>} sourcePath -> (clipName -> rootMotionCfg) */
     this.modifiedBySource = new Map();
+    this._leftListView = null;
     this._timelineControls = null;
   }
 
@@ -334,13 +335,20 @@ export class AnimationResourceEditor extends ResourceEditor {
   }
 
   refreshUI() {
-    renderAnimLeftPanel(this.app.dom.leftPanelEl, this);
+    if (this._leftListView?.isMounted()) {
+      this._leftListView.refreshVisible();
+    } else {
+      this._leftListView?.dispose();
+      this._leftListView = renderAnimLeftPanel(this.app.dom.leftPanelEl, this);
+    }
     renderAnimRightPanel(this.app.dom.rightPanelEl, this);
     this.app.dom.bottomPanelEl.classList.remove('ed-hidden');
     this._timelineControls = renderAnimBottomTimeline(this.app.dom.bottomPanelEl, this);
   }
 
   async onExit() {
+    this._leftListView?.dispose();
+    this._leftListView = null;
     if (this.previewAnim) {
       this.previewAnim.dispose();
       this.previewAnim = null;

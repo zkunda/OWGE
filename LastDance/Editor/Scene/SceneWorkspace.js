@@ -26,11 +26,15 @@ export class SceneWorkspace {
     this.defaultMat = null;
     this.floorMat = null;
 
-    /** @type {Array<{ id: string, name: string, type: 'box' | 'skinned_glb' | 'empty', nodeId: number, glbAsset?: object, animInst?: object, rawBytes?: Uint8Array | null, vfsPath?: string | null, eulerDeg: number[] }>} */
+    /** @type {Array<{ id: string, name: string, nameLower: string, type: 'box' | 'skinned_glb' | 'empty', nodeId: number, glbAsset?: object, animInst?: object, rawBytes?: Uint8Array | null, vfsPath?: string | null, eulerDeg: number[] }>} */
     this.objects = [];
+    /** @type {Map<string, object>} */
+    this.objectMap = new Map();
     this.selectedId = null;
+    this.searchQuery = '';
     this._idCounter = 1;
     this._qTmp = new Float32Array(4);
+    this._hierarchyView = null;
   }
 
   async init() {
@@ -117,15 +121,19 @@ export class SceneWorkspace {
       scale,
       castShadow: true,
     });
+    const entryName = name || `Box_${this._idCounter - 1}`;
     const entry = {
       id,
-      name: name || `Box_${this._idCounter - 1}`,
+      name: entryName,
+      nameLower: entryName.toLowerCase(),
       type: 'box',
       nodeId,
       eulerDeg: [0, 0, 0],
     };
     this.objects.push(entry);
-    this.selectObject(id);
+    this.objectMap.set(id, entry);
+    this.selectedId = id;
+    this.refreshPanels({ itemsChanged: true, scrollIntoView: true });
     return entry;
   }
 
@@ -218,9 +226,11 @@ export class SceneWorkspace {
       nodeId = this.scene.createNode({ pos, scale });
     }
 
+    const entryName = name || `Asset_${this._idCounter - 1}`;
     const entry = {
       id,
-      name: name || `Asset_${this._idCounter - 1}`,
+      name: entryName,
+      nameLower: entryName.toLowerCase(),
       type,
       nodeId,
       glbAsset,
@@ -230,12 +240,14 @@ export class SceneWorkspace {
       eulerDeg: [0, 0, 0],
     };
     this.objects.push(entry);
-    this.selectObject(id);
+    this.objectMap.set(id, entry);
+    this.selectedId = id;
+    this.refreshPanels({ itemsChanged: true, scrollIntoView: true });
     return entry;
   }
 
   getSelectedObject() {
-    return this.objects.find((o) => o.id === this.selectedId) || null;
+    return this.selectedId ? (this.objectMap.get(this.selectedId) || null) : null;
   }
 
   getSelectedWorldPos() {
@@ -244,9 +256,13 @@ export class SceneWorkspace {
     return Array.from(computeNodeWorldTransform(this.scene, obj.nodeId).pos);
   }
 
-  selectObject(id) {
+  selectObject(id, { scrollIntoView = false } = {}) {
     this.selectedId = id;
-    if (!this.app.activeResourceEditor) {
+    if (this.app.activeResourceEditor) return;
+    if (this._hierarchyView?.isMounted()) {
+      this._hierarchyView.setSelectedId(id, { scrollIntoView });
+      renderSceneInspector(this.app.dom.rightPanelEl, this);
+    } else {
       this.refreshPanels();
     }
   }
@@ -261,10 +277,11 @@ export class SceneWorkspace {
       this.scene.destroyNode(obj.nodeId);
     }
     this.objects.splice(idx, 1);
+    this.objectMap.delete(id);
     if (this.selectedId === id) {
-      this.selectedId = this.objects[0]?.id || null;
+      this.selectedId = this.objects[Math.min(idx, this.objects.length - 1)]?.id || null;
     }
-    this.refreshPanels();
+    this.refreshPanels({ itemsChanged: true });
   }
 
   setObjectTransform(obj, { pos, eulerDeg, scale }) {
@@ -278,9 +295,17 @@ export class SceneWorkspace {
     this.scene.setLocalTransform(obj.nodeId, { pos, rot, scale });
   }
 
-  refreshPanels() {
+  refreshPanels({ itemsChanged = false, scrollIntoView = false } = {}) {
     if (this.app.activeResourceEditor) return;
-    renderSceneHierarchy(this.app.dom.leftPanelEl, this);
+    if (this._hierarchyView?.isMounted()) {
+      if (itemsChanged) {
+        this._hierarchyView.syncItems();
+      }
+      this._hierarchyView.setSelectedId(this.selectedId, { scrollIntoView });
+    } else {
+      this._hierarchyView?.dispose();
+      this._hierarchyView = renderSceneHierarchy(this.app.dom.leftPanelEl, this);
+    }
     renderSceneInspector(this.app.dom.rightPanelEl, this);
   }
 
@@ -289,10 +314,13 @@ export class SceneWorkspace {
   }
 
   dispose() {
+    this._hierarchyView?.dispose();
+    this._hierarchyView = null;
     for (const obj of this.objects) {
       if (obj.animInst) obj.animInst.dispose();
     }
     this.objects.length = 0;
+    this.objectMap.clear();
     this.gizmos?.dispose();
     this.scene?.dispose();
   }

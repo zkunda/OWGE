@@ -1,8 +1,8 @@
 /**
- * ScenePanels：场景工作区的左侧 Hierarchy 树与右侧 Instance Inspector（含原地 Resource Edit 入口）。
+ * ScenePanels：场景工作区的左侧 Hierarchy 树（VirtualList 虚拟滚动）与右侧 Instance Inspector（含原地 Resource Edit 入口）。
  */
 
-import { el, createSection, createVec3Row, createButton } from '../Core/UIKit.js';
+import { el, createSection, createVec3Row, createButton, VirtualList } from '../Core/UIKit.js';
 
 export function renderSceneHierarchy(container, workspace) {
   container.innerHTML = '';
@@ -40,44 +40,84 @@ export function renderSceneHierarchy(container, workspace) {
     value: workspace.searchQuery || '',
   });
 
-  const list = el('div', { className: 'ed-list ed-list-tall' });
-  const renderItems = () => {
-    list.innerHTML = '';
-    const q = (workspace.searchQuery || '').trim().toLowerCase();
-    for (const obj of workspace.objects) {
-      if (q && !obj.name.toLowerCase().includes(q)) continue;
-      const isSel = obj.id === workspace.selectedId;
-      const item = el('div', {
-        className: `ed-list-item${isSel ? ' selected' : ''}`,
-        onClick: () => workspace.selectObject(obj.id),
-        onDblclick: () => {
-          if (obj.type === 'skinned_glb') {
-            workspace.app.openResourceEditor('animation', { targetObject: obj });
-          }
-        },
-      },
-        el('span', { className: 'ed-list-name', text: obj.name })
-      );
-      list.appendChild(item);
-    }
-  };
-
-  searchInput.addEventListener('input', () => {
-    workspace.searchQuery = searchInput.value;
-    renderItems();
+  const vlist = new VirtualList({
+    rowHeight: 26,
+    overscan: 8,
+    emptyText: 'No objects',
+    getKey: (obj) => obj.id,
+    renderRow: (rowEl, obj) => {
+      const nameEl = rowEl.firstChild;
+      if (nameEl) nameEl.textContent = obj.name;
+    },
+    onSelect: (obj) => workspace.selectObject(obj.id),
+    onActivate: (obj) => {
+      if (obj.type === 'skinned_glb') {
+        workspace.app.openResourceEditor('animation', { targetObject: obj });
+      }
+    },
   });
 
-  renderItems();
+  const syncItems = () => {
+    const q = (workspace.searchQuery || '').trim().toLowerCase();
+    let filtered;
+    if (!q) {
+      filtered = workspace.objects;
+    } else {
+      filtered = [];
+      for (let i = 0; i < workspace.objects.length; i++) {
+        const obj = workspace.objects[i];
+        const lower = obj.nameLower ?? (obj.nameLower = obj.name.toLowerCase());
+        if (lower.includes(q)) filtered.push(obj);
+      }
+    }
+    searchInput.placeholder = q
+      ? `Search... (${filtered.length}/${workspace.objects.length})`
+      : `Search ${workspace.objects.length} objects...`;
+    vlist.selectedKey = workspace.selectedId == null ? null : String(workspace.selectedId);
+    vlist.setItems(filtered);
+  };
+
+  let searchTimer = 0;
+  searchInput.addEventListener('input', () => {
+    workspace.searchQuery = searchInput.value;
+    if (searchTimer) clearTimeout(searchTimer);
+    if (workspace.objects.length <= 500) {
+      syncItems();
+    } else {
+      searchTimer = setTimeout(() => {
+        searchTimer = 0;
+        syncItems();
+      }, 60);
+    }
+  });
 
   const headerBar = el('div', { className: 'ed-search-bar' },
     searchInput,
     el('div', { className: 'ed-dropdown' }, addBtn, menu)
   );
 
-  container.appendChild(el('div', { className: 'ed-section' },
+  const rootSection = el('div', { className: 'ed-section' },
     headerBar,
-    el('div', { className: 'ed-section-body' }, list)
-  ));
+    el('div', { className: 'ed-section-body' }, vlist.el)
+  );
+  container.appendChild(rootSection);
+  syncItems();
+
+  return {
+    syncItems,
+    setSelectedId(id, { scrollIntoView = false } = {}) {
+      vlist.setSelectedKey(id);
+      if (scrollIntoView) vlist.scrollToKey(id);
+    },
+    isMounted() {
+      return rootSection.parentElement === container;
+    },
+    dispose() {
+      if (searchTimer) clearTimeout(searchTimer);
+      window.removeEventListener('click', closeMenu);
+      vlist.dispose();
+    },
+  };
 }
 
 export function renderSceneInspector(container, workspace) {

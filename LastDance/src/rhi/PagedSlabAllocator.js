@@ -108,7 +108,7 @@ export class PagedSlabAllocator {
   /**
    * 分配一段物理连续、按 16 骨对齐的槽位（支持超 256 骨的大骨架跨连续多页分配）
    * @param {number} boneCount
-   * @returns {{ offset: number, alignedCount: number, pageId: number, unitStart: number, unitCount: number, expanded: boolean }}
+   * @returns {{ offset: number, alignedCount: number, pageId: number, unitStart: number, unitCount: number, pageSpan?: number, expanded: boolean }}
    */
   alloc(boneCount) {
     if (boneCount <= 0) {

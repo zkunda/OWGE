@@ -549,6 +549,10 @@ export class Scene {
     });
   }
 
+  /**
+   * @param {number} nodeId
+   * @param {{ pos?: number[] | Float32Array, rot?: number[] | Float32Array, scale?: number[] | Float32Array }} transform
+   */
   setLocalTransform(nodeId, { pos, rot, scale }) {
     if (!this.allocator.active[nodeId]) return;
     if (pos) this.localPos.set(pos, nodeId * 3);
@@ -574,13 +578,14 @@ export class Scene {
       this.dirtyNodes.add(id);
     };
     applyOne(nodeId);
-    if (recursive && this.allocator.childrenOf) {
-      const stack = [...(this.allocator.childrenOf[nodeId] || [])];
+    const alloc = /** @type {any} */ (this.allocator);
+    if (recursive && alloc.childrenOf) {
+      const stack = [...(alloc.childrenOf[nodeId] || [])];
       while (stack.length > 0) {
         const child = stack.pop();
-        if (!this.allocator.active[child]) continue;
+        if (!alloc.active[child]) continue;
         applyOne(child);
-        const kids = this.allocator.childrenOf[child];
+        const kids = alloc.childrenOf[child];
         if (kids && kids.length > 0) {
           for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
         }

@@ -77,7 +77,7 @@ export async function createEditorPieSession(host) {
     const names = charObj.glbAsset.allAnimationNames || [];
     idleClip = names.find((n) => n === 'Wait_Normal' || n === 'Wait') || names[0] || null;
     runClip = activeResourceEditor?.selectedClipName
-      || names.find((n) => n === 'Move_Dash')
+      || names.find((n) => n === 'Move_Run')
       || names.find((n) => n.startsWith('Move_'))
       || idleClip;
 
@@ -121,6 +121,44 @@ export async function createEditorPieSession(host) {
   pieScene.addForwardRenderable(kccLines);
 
   const camera = new Camera({ name: 'PIE_FollowCamera', fovY: Math.PI / 3, near: 0.1, far: 200 });
+  const canvas = host.canvas;
+  let camYaw = 0.0;
+  let camPitch = 0.36;
+  let camDistance = 7.5;
+  let dragging = false;
+  let lastMouseX = 0;
+  let lastMouseY = 0;
+
+  const onPointerDown = (e) => {
+    if (e.button !== 0 && e.button !== 2) return;
+    dragging = true;
+    lastMouseX = e.clientX;
+    lastMouseY = e.clientY;
+  };
+  const onPointerMove = (e) => {
+    if (!dragging) return;
+    const dx = e.clientX - lastMouseX;
+    const dy = e.clientY - lastMouseY;
+    lastMouseX = e.clientX;
+    lastMouseY = e.clientY;
+    camYaw -= dx * 0.006;
+    camPitch = Math.max(-1.4, Math.min(1.4, camPitch + dy * 0.006));
+  };
+  const onPointerUp = () => {
+    dragging = false;
+  };
+  const onWheel = (e) => {
+    e.preventDefault();
+    camDistance = Math.max(2.0, Math.min(35.0, camDistance * (1 + e.deltaY * 0.001)));
+  };
+  const onContextMenu = (e) => e.preventDefault();
+
+  canvas?.addEventListener('pointerdown', onPointerDown);
+  window.addEventListener('pointermove', onPointerMove);
+  window.addEventListener('pointerup', onPointerUp);
+  canvas?.addEventListener('wheel', onWheel, { passive: false });
+  canvas?.addEventListener('contextmenu', onContextMenu);
+
   const keys = new Set();
   let jumpRequested = false;
   let velY = 0;
@@ -165,8 +203,16 @@ export async function createEditorPieSession(host) {
         }
       }
 
+      // 相机相对方向（与 Engine.js 一致）
+      const fwdX = -Math.sin(camYaw);
+      const fwdZ = -Math.cos(camYaw);
+      const rightX = Math.cos(camYaw);
+      const rightZ = -Math.sin(camYaw);
+      const dirX = fwdX * fwd + rightX * right;
+      const dirZ = fwdZ * fwd + rightZ * right;
+
       if (len > 0.01) {
-        const targetYaw = Math.atan2(right, -fwd);
+        const targetYaw = Math.atan2(dirX, dirZ);
         let diff = targetYaw - facingYaw;
         while (diff > Math.PI) diff -= Math.PI * 2;
         while (diff < -Math.PI) diff += Math.PI * 2;
@@ -191,8 +237,9 @@ export async function createEditorPieSession(host) {
         }
       }
 
-      const moveX = useRm ? tmpRmVel[0] : right * 5.2;
-      const moveZ = useRm ? tmpRmVel[2] : -fwd * 5.2;
+      const speed = (keys.has('ShiftLeft') || keys.has('ShiftRight')) ? 8.5 : 5.2;
+      const moveX = useRm ? tmpRmVel[0] : dirX * speed;
+      const moveZ = useRm ? tmpRmVel[2] : dirZ * speed;
 
       const onGround = character.ground.state === crashcat.kcc.GroundState.ON_GROUND;
       if (useRm && rmMode === 'FULL_3D' && !rmGravity) {
@@ -214,13 +261,27 @@ export async function createEditorPieSession(host) {
       kccLines.setLines(dbg.vertices, dbg.colors, dbg.numLines);
 
       const p = character.position;
-      camera.setLookAt([p[0], p[1] + 4.2, p[2] + 7.5], [p[0], p[1] + 1.0, p[2]]);
+      const cosP = Math.cos(camPitch);
+      const ty = p[1] + 1.15;
+      camera.setLookAt(
+        [
+          p[0] + camDistance * cosP * Math.sin(camYaw),
+          ty + camDistance * Math.sin(camPitch),
+          p[2] + camDistance * cosP * Math.cos(camYaw),
+        ],
+        [p[0], ty, p[2]]
+      );
       camera.updateMatrices(aspect);
     },
     getFrameView() {
       return { scene: pieScene, cameras: [camera] };
     },
     dispose() {
+      canvas?.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      canvas?.removeEventListener('wheel', onWheel);
+      canvas?.removeEventListener('contextmenu', onContextMenu);
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       playerAnim?.dispose();

@@ -9,23 +9,23 @@ import {
   createCheckbox,
   createSelect,
   createButton,
+  VirtualList,
 } from '../Core/UIKit.js';
 
 export function renderAnimLeftPanel(container, editor) {
   container.innerHTML = '';
 
+  const clipEntries = editor.allClipNames.map((name) => ({
+    name,
+    lower: name.toLowerCase(),
+  }));
+
   const searchInput = el('input', {
     type: 'text',
     className: 'ed-input',
-    placeholder: `Search ${editor.allClipNames.length} clips...`,
+    placeholder: `Search ${clipEntries.length} clips...`,
     value: editor.searchQuery,
   });
-  searchInput.addEventListener('input', () => {
-    editor.searchQuery = searchInput.value.trim().toLowerCase();
-    renderClipList();
-  });
-
-  const listEl = el('div', { className: 'ed-list ed-list-tall' });
 
   const isModified = (name) => {
     for (const m of editor.modifiedBySource.values()) {
@@ -34,36 +34,61 @@ export function renderAnimLeftPanel(container, editor) {
     return false;
   };
 
-  const renderClipList = () => {
-    listEl.innerHTML = '';
-    const q = editor.searchQuery;
-    let shown = 0;
-    const MAX_RENDER = 300;
-
-    for (let i = 0; i < editor.allClipNames.length; i++) {
-      const name = editor.allClipNames[i];
-      if (q && !name.toLowerCase().includes(q)) continue;
-      if (shown >= MAX_RENDER) {
-        listEl.appendChild(el('div', {
-          className: 'ed-muted',
-          text: `... narrow search to view more (${editor.allClipNames.length} total)`,
-        }));
-        break;
+  const vlist = new VirtualList({
+    rowHeight: 26,
+    overscan: 8,
+    emptyText: 'No clips',
+    getKey: (entry) => entry.name,
+    renderRow: (rowEl, entry) => {
+      const nameEl = rowEl.firstChild;
+      if (nameEl) {
+        nameEl.textContent = isModified(entry.name) ? `${entry.name} *` : entry.name;
       }
-      shown++;
-      const selected = name === editor.selectedClipName;
-      const mod = isModified(name);
-      listEl.appendChild(el('div', {
-        className: `ed-list-item${selected ? ' selected' : ''}`,
-        onClick: () => editor.selectClip(name),
-      },
-        el('span', { className: 'ed-list-name', text: mod ? `${name} *` : name })
-      ));
-    }
+    },
+    onSelect: (entry) => editor.selectClip(entry.name),
+  });
+
+  const syncItems = () => {
+    const q = (editor.searchQuery || '').trim().toLowerCase();
+    const filtered = q
+      ? clipEntries.filter((c) => c.lower.includes(q))
+      : clipEntries;
+    vlist.selectedKey = editor.selectedClipName == null ? null : String(editor.selectedClipName);
+    vlist.setItems(filtered);
   };
 
-  renderClipList();
-  container.appendChild(createSection('Animation Clips', searchInput, listEl));
+  let searchTimer = 0;
+  searchInput.addEventListener('input', () => {
+    editor.searchQuery = searchInput.value.trim().toLowerCase();
+    if (searchTimer) clearTimeout(searchTimer);
+    if (clipEntries.length <= 500) {
+      syncItems();
+    } else {
+      searchTimer = setTimeout(() => {
+        searchTimer = 0;
+        syncItems();
+      }, 60);
+    }
+  });
+
+  const section = createSection('Animation Clips', searchInput, vlist.el);
+  container.appendChild(section);
+  syncItems();
+
+  return {
+    syncItems,
+    refreshVisible() {
+      vlist.setSelectedKey(editor.selectedClipName);
+      vlist.render();
+    },
+    isMounted() {
+      return section.parentElement === container;
+    },
+    dispose() {
+      if (searchTimer) clearTimeout(searchTimer);
+      vlist.dispose();
+    },
+  };
 }
 
 export function renderAnimRightPanel(container, editor) {

@@ -331,6 +331,10 @@ export class AnimationPlayer {
     return compiled;
   }
 
+  /**
+   * @param {number | string} animIndexOrName
+   * @param {{ time?: number, speed?: number, loop?: boolean }} [options]
+   */
   setClip(animIndexOrName, { time = 0, speed, loop } = {}) {
     if (this.disposed || this.animations.length === 0) return null;
     let idx = typeof animIndexOrName === 'number'

@@ -15,7 +15,8 @@ export class SkinMesh {
    * @param {import('./Scene.js').Scene} scene
    * @param {object} options
    * @param {object} options.mesh 由 ResourceManager.registerMesh 创建的 Skinned Mesh（isSkinned === true）
-   * @param {object} options.material 材质（effect.skinned === true，例如 DefaultSkinnedPBRShader）
+   * @param {object} [options.material] 材质（effect.skinned === true，例如 DefaultSkinnedPBRShader）
+   * @param {object[] | null} [options.materials=null] 多图元材质数组
    * @param {object | null} [options.skeleton=null] 共享 Skeleton 资产（缺省自动取 mesh.skeletonId）
    * @param {number} [options.parentId=INVALID_ID]
    * @param {number[]} [options.pos=[0, 0, 0]]

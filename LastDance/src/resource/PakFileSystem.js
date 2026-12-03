@@ -67,7 +67,8 @@ export function packFilesToPak(files) {
     } else if (f.data instanceof ArrayBuffer) {
       payload = new Uint8Array(f.data);
     } else if (ArrayBuffer.isView(f.data)) {
-      payload = new Uint8Array(f.data.buffer, f.data.byteOffset, f.data.byteLength);
+      const view = /** @type {ArrayBufferView} */ (f.data);
+      payload = new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
     } else {
       throw new Error(`[Pak] Unsupported file payload for ${normPath}`);
     }
@@ -149,7 +150,7 @@ export class PakFileSystem {
    * @param {string} [label]
    */
   static async fromBlob(source, label = 'PakFileSystem') {
-    const blob = source instanceof Blob ? source : new Blob([source]);
+    const blob = source instanceof Blob ? source : new Blob([/** @type {BlobPart} */ (source)]);
     if (blob.size < PAK_HEADER_SIZE) {
       throw new Error(`[PakFileSystem] Invalid pak "${label}": too small (${blob.size} B)`);
     }

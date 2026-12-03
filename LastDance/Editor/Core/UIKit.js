@@ -95,3 +95,230 @@ export function createButton(text, onClick, { variant = 'default', disabled = fa
   btn.disabled = disabled;
   return btn;
 }
+
+/**
+ * VirtualList：零依赖固定行高虚拟滚动列表（恒定 ~30-50 个 DOM 节点，支持 10,000+ 条目 60fps 滚动）。
+ */
+export class VirtualList {
+  /**
+   * @param {{
+   *   rowHeight?: number,
+   *   overscan?: number,
+   *   fallbackHeight?: number,
+   *   className?: string,
+   *   emptyText?: string,
+   *   getKey?: (item: any, index: number) => string,
+   *   createRow?: () => HTMLElement,
+   *   renderRow?: (rowEl: HTMLElement, item: any, index: number, isSelected: boolean) => void,
+   *   onSelect?: (item: any, index: number) => void,
+   *   onActivate?: (item: any, index: number) => void,
+   * }} [options]
+   */
+  constructor({
+    rowHeight = 26,
+    overscan = 6,
+    fallbackHeight = 520,
+    className = 'ed-list ed-list-tall ed-vlist',
+    emptyText = 'No items',
+    getKey = (_item, index) => String(index),
+    createRow = null,
+    renderRow = (rowEl, item) => { rowEl.textContent = String(item ?? ''); },
+    onSelect = null,
+    onActivate = null,
+  } = {}) {
+    this.rowHeight = Math.max(16, rowHeight);
+    this.overscan = Math.max(1, overscan);
+    this.fallbackHeight = fallbackHeight;
+    this.emptyText = emptyText;
+    this.getKey = getKey;
+    this._createRow = createRow || (() => {
+      const span = document.createElement('span');
+      span.className = 'ed-list-name';
+      const row = document.createElement('div');
+      row.className = 'ed-list-item ed-vlist-row';
+      row.appendChild(span);
+      return row;
+    });
+    this._renderRow = renderRow;
+    this.onSelect = onSelect;
+    this.onActivate = onActivate;
+
+    this.items = [];
+    this.selectedKey = null;
+    this._pool = [];
+    this._startIndex = 0;
+    this._endIndex = 0;
+    this._rafPending = false;
+
+    this.el = document.createElement('div');
+    this.el.className = className;
+
+    this._spacer = document.createElement('div');
+    this._spacer.className = 'ed-vlist-spacer';
+
+    this._viewport = document.createElement('div');
+    this._viewport.className = 'ed-vlist-viewport';
+
+    this._emptyEl = document.createElement('div');
+    this._emptyEl.className = 'ed-muted ed-hidden';
+    this._emptyEl.textContent = this.emptyText;
+
+    this._spacer.appendChild(this._viewport);
+    this.el.appendChild(this._spacer);
+    this.el.appendChild(this._emptyEl);
+
+    this._onScroll = () => {
+      if (this._rafPending) return;
+      if (typeof requestAnimationFrame === 'function') {
+        this._rafPending = true;
+        requestAnimationFrame(() => {
+          this._rafPending = false;
+          this.render();
+        });
+      } else {
+        this.render();
+      }
+    };
+
+    this._findRowFromEvent = (e) => {
+      let cur = e.target;
+      while (cur && cur !== this.el) {
+        if (cur.dataset && cur.dataset.vlistIndex !== undefined) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    };
+
+    this._onClick = (e) => {
+      if (!this.onSelect) return;
+      const row = this._findRowFromEvent(e);
+      if (!row) return;
+      const idx = Number.parseInt(row.dataset.vlistIndex, 10);
+      if (Number.isInteger(idx) && idx >= 0 && idx < this.items.length) {
+        this.onSelect(this.items[idx], idx);
+      }
+    };
+
+    this._onDblClick = (e) => {
+      if (!this.onActivate) return;
+      const row = this._findRowFromEvent(e);
+      if (!row) return;
+      const idx = Number.parseInt(row.dataset.vlistIndex, 10);
+      if (Number.isInteger(idx) && idx >= 0 && idx < this.items.length) {
+        this.onActivate(this.items[idx], idx);
+      }
+    };
+
+    this.el.addEventListener('scroll', this._onScroll, { passive: true });
+    this.el.addEventListener('click', this._onClick);
+    this.el.addEventListener('dblclick', this._onDblClick);
+
+    this._resizeObserver = null;
+    if (typeof ResizeObserver === 'function') {
+      this._resizeObserver = new ResizeObserver(() => this.render());
+      this._resizeObserver.observe(this.el);
+    }
+  }
+
+  setItems(items) {
+    this.items = Array.isArray(items) ? items : [];
+    const totalHeight = this.items.length * this.rowHeight;
+    this._spacer.style.height = `${totalHeight}px`;
+    const isEmpty = this.items.length === 0;
+    this._emptyEl.classList.toggle('ed-hidden', !isEmpty);
+    this._spacer.classList.toggle('ed-hidden', isEmpty);
+
+    const viewH = this.el.clientHeight || this.fallbackHeight;
+    const maxScroll = Math.max(0, totalHeight - viewH);
+    if (this.el.scrollTop > maxScroll) {
+      this.el.scrollTop = maxScroll;
+    }
+    this.render();
+  }
+
+  setSelectedKey(key) {
+    const nextKey = key == null ? null : String(key);
+    if (this.selectedKey === nextKey) return;
+    this.selectedKey = nextKey;
+    for (let i = 0; i < this._pool.length; i++) {
+      const rowEl = this._pool[i];
+      if (rowEl.style.display === 'none') continue;
+      const isSel = rowEl.dataset.vlistKey === this.selectedKey;
+      rowEl.classList.toggle('selected', isSel);
+    }
+  }
+
+  scrollToKey(key) {
+    if (key == null) return;
+    const targetKey = String(key);
+    const idx = this.items.findIndex((item, i) => String(this.getKey(item, i)) === targetKey);
+    if (idx === -1) return;
+    const rowTop = idx * this.rowHeight;
+    const rowBottom = rowTop + this.rowHeight;
+    const viewH = this.el.clientHeight || this.fallbackHeight;
+    if (rowTop < this.el.scrollTop) {
+      this.el.scrollTop = rowTop;
+      this.render();
+    } else if (rowBottom > this.el.scrollTop + viewH) {
+      this.el.scrollTop = Math.max(0, rowBottom - viewH);
+      this.render();
+    }
+  }
+
+  render() {
+    const total = this.items.length;
+    if (total === 0) {
+      this._startIndex = 0;
+      this._endIndex = 0;
+      for (let i = 0; i < this._pool.length; i++) {
+        this._pool[i].style.display = 'none';
+      }
+      return;
+    }
+
+    const viewH = this.el.clientHeight || this.fallbackHeight;
+    const scrollTop = Math.max(0, this.el.scrollTop || 0);
+    const firstVisible = Math.floor(scrollTop / this.rowHeight);
+    const visibleCount = Math.ceil(viewH / this.rowHeight);
+
+    const start = Math.max(0, firstVisible - this.overscan);
+    const end = Math.min(total, firstVisible + visibleCount + this.overscan);
+    const needed = end - start;
+
+    this._startIndex = start;
+    this._endIndex = end;
+
+    while (this._pool.length < needed) {
+      const rowEl = this._createRow();
+      rowEl.style.height = `${this.rowHeight}px`;
+      this._pool.push(rowEl);
+      this._viewport.appendChild(rowEl);
+    }
+
+    for (let i = 0; i < needed; i++) {
+      const idx = start + i;
+      const item = this.items[idx];
+      const key = String(this.getKey(item, idx));
+      const isSel = key === this.selectedKey;
+      const rowEl = this._pool[i];
+      rowEl.style.display = '';
+      rowEl.style.transform = `translateY(${idx * this.rowHeight}px)`;
+      rowEl.dataset.vlistIndex = String(idx);
+      rowEl.dataset.vlistKey = key;
+      rowEl.classList.toggle('selected', isSel);
+      this._renderRow(rowEl, item, idx, isSel);
+    }
+
+    for (let i = needed; i < this._pool.length; i++) {
+      this._pool[i].style.display = 'none';
+    }
+  }
+
+  dispose() {
+    this._resizeObserver?.disconnect();
+    this._resizeObserver = null;
+    this.el.removeEventListener('scroll', this._onScroll);
+    this.el.removeEventListener('click', this._onClick);
+    this.el.removeEventListener('dblclick', this._onDblClick);
+  }
+}
