@@ -15,6 +15,8 @@ import { EngineUniformSchema } from '../../src/rhi/StructSchema.js';
 import { ResourceManager } from '../../src/resource/ResourceManager.js';
 import { DeferredRenderer } from '../../src/render/DeferredRenderer.js';
 import { OrbitCameraController } from './OrbitCameraController.js';
+import { KeybindingManager } from './Keybindings.js';
+import { SettingsModal } from './SettingsModal.js';
 
 export class EditorApp {
   /**
@@ -59,6 +61,12 @@ export class EditorApp {
     this.lastFpsTime = this.startTime;
     this.currentFps = 0;
     this._statusMessage = 'Ready';
+    this.keybindings = new KeybindingManager();
+    this.settingsModal = new SettingsModal(this);
+  }
+
+  openSettings() {
+    this.settingsModal.open();
   }
 
   async init() {
@@ -94,6 +102,7 @@ export class EditorApp {
       distance: 8.5,
       target: [0, 1.0, 0],
       getOrbitTarget: () => this.getFocusTargetPos(),
+      keybindings: this.keybindings,
     });
 
     this._bindGlobalControls();
@@ -260,28 +269,74 @@ export class EditorApp {
     this.dom.saveResourceBtnEl?.addEventListener('click', () => this.saveActiveResource());
 
     this._onKeyDown = (e) => {
-      if (e.key === 'Escape') {
+      if (this.settingsModal?.isOpen) return;
+
+      const active = document.activeElement;
+      const isTyping = active && (
+        active.tagName === 'INPUT'
+        || active.tagName === 'TEXTAREA'
+        || active.tagName === 'SELECT'
+        || active.isContentEditable
+      );
+
+      if (this.keybindings.matchesEvent('editor.exitMode', e)) {
         if (this.pieSession) {
           this.stopPlay();
         } else if (this.activeResourceEditor) {
           this.closeResourceEditor();
         }
-      } else if (
-        (e.code === 'KeyF' || e.key === 'f' || e.key === 'F')
-        && !e.ctrlKey && !e.metaKey
-        && !this.pieSession
-      ) {
-        const active = document.activeElement;
-        const isTyping = active && (
-          active.tagName === 'INPUT'
-          || active.tagName === 'TEXTAREA'
-          || active.tagName === 'SELECT'
-          || active.isContentEditable
-        );
-        if (isTyping) return;
+        return;
+      }
+
+      if (this.keybindings.matchesEvent('editor.settings', e)) {
+        e.preventDefault();
+        this.openSettings();
+        return;
+      }
+
+      if (this.keybindings.matchesEvent('editor.playToggle', e)) {
+        e.preventDefault();
+        if (this.pieSession) this.stopPlay();
+        else this.startPlay();
+        return;
+      }
+
+      if (this.keybindings.matchesEvent('editor.openScene', e)) {
+        e.preventDefault();
+        (async () => {
+          if (this.activeResourceEditor) await this.closeResourceEditor();
+          await this.sceneWorkspace?.openSceneFile();
+        })();
+        return;
+      }
+
+      if (this.keybindings.matchesEvent('editor.saveScene', e)) {
+        e.preventDefault();
+        if (this.activeResourceEditor) {
+          this.saveActiveResource();
+        } else {
+          this.sceneWorkspace?.saveSceneFile({ saveAs: false });
+        }
+        return;
+      }
+
+      if (this.keybindings.matchesEvent('editor.saveSceneAs', e)) {
+        e.preventDefault();
+        this.sceneWorkspace?.saveSceneFile({ saveAs: true });
+        return;
+      }
+
+      if (isTyping || this.pieSession) return;
+
+      if (this.keybindings.matchesEvent('viewport.focus', e)) {
         const focusTarget = this.getFocusTargetPos();
         if (focusTarget) {
           this.cameraCtrl.focusOn(focusTarget);
+        }
+      } else if (this.keybindings.matchesEvent('viewport.delete', e) && !this.activeResourceEditor) {
+        const sel = this.sceneWorkspace?.getSelectedObject?.();
+        if (sel) {
+          this.sceneWorkspace.deleteObject(sel.id);
         }
       }
     };

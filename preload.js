@@ -16,7 +16,12 @@ contextBridge.exposeInMainWorld("electronAPI", {
   },
   windowCloseReady: () => {
     ipcRenderer.send('close-window-ready');
-  }
+  },
+  onMenuAction: (callback) => {
+    const handler = (_event, action) => callback(action);
+    ipcRenderer.on('menu:action', handler);
+    return () => ipcRenderer.removeListener('menu:action', handler);
+  },
 });
 
 contextBridge.exposeInMainWorld('lastdanceFS', {

@@ -47,9 +47,10 @@ LastDance/Editor/
 - 点击 **▶ Play (PIE)** 时冻结编辑场景，创建独立的 `pieScene` 与物理世界，100% 复用显存中的 Mesh / Texture / Skeleton / Pipeline，秒级启动并立即吃到刚编辑的 Root Motion 内存配置；
 - 点击 **■ Stop** 或按 `Esc` 销毁 `pieScene` 与物理世界，瞬间回到编辑态。
 
-### 2.3 扩展新的编辑类型（如 Particle / Material）
-1. 在 `LastDance/Editor/<NewType>/` 下新建目录；
+### 2.3 扩展新的编辑类型（如 Prefab / Particle / Material）
+1. 在 `LastDance/Editor/<NewType>/` 下新建目录（例如 `Editor/Prefab/PrefabResourceEditor.js`）；
 2. 继承 `Core/ResourceEditor.js` 实现 `onEnter` / `onUpdate` / `onExit` / `save`；
+   - 其中 `PrefabResourceEditor` 在原地位置创建临时 `previewRootNodeId` 并锁定 Hierarchy 作用域：**编辑期内新增的所有对象强制挂接在 `prefabRoot` 子树下**，保存时写回 `*.prefab.json` 并热刷新场景内同源实例，退出时彻底销毁临时预览子树，零场景污染（详见 [ScenePrefabFormat.md](../ScenePrefabFormat.md) 第 8 节）。
 3. 在 `Editor/index.html` 中调用 `app.registerResourceEditor(new MyResourceEditor(app))` 并在 `ScenePanels.js` 增加对应入口即可。
 
 ---

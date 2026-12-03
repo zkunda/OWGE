@@ -23,6 +23,7 @@ export function renderSceneHierarchy(container, workspace) {
   };
   addMenuItem('Box', () => workspace.addBox());
   addMenuItem('Import GLB...', () => workspace.importLocalGLB());
+  addMenuItem('Import Prefab...', () => workspace.importLocalPrefab());
 
   const addBtn = createButton('+ Add ▾', (e) => {
     e.stopPropagation();
@@ -53,6 +54,8 @@ export function renderSceneHierarchy(container, workspace) {
     onActivate: (obj) => {
       if (obj.type === 'skinned_glb') {
         workspace.app.openResourceEditor('animation', { targetObject: obj });
+      } else if (obj.type === 'prefab') {
+        workspace.app.openResourceEditor('prefab', { targetObject: obj });
       }
     },
   });
@@ -157,12 +160,24 @@ export function renderSceneInspector(container, workspace) {
     container.appendChild(resSec);
   }
 
+  if (obj.type === 'prefab') {
+    const resSec = createSection('Prefab Asset (In-Place Edit)',
+      el('div', { className: 'ed-kv', text: `Prefab: ${obj.prefabPath || obj.name}` }),
+      el('div', { className: 'ed-hint', text: '进入原地编辑将隐藏原实例，新增对象强制挂接在 Prefab Root 下，不污染外部场景。' }),
+      createButton('Edit Prefab (In-Place)', () => {
+        workspace.app.openResourceEditor('prefab', { targetObject: obj });
+      }, { variant: 'accent' })
+    );
+    container.appendChild(resSec);
+  }
+
   container.appendChild(createSection('Actions',
     el('div', { className: 'ed-toolbar-row' },
       createButton('Focus (F)', () => {
         const p = workspace.getSelectedWorldPos();
         if (p) workspace.app.cameraCtrl.focusOn([p[0], p[1] + 0.9, p[2]]);
       }),
+      ...(obj.type !== 'prefab' ? [createButton('Save as Prefab...', () => workspace.saveSelectedAsPrefab())] : []),
       createButton('Delete', () => workspace.deleteObject(obj.id), { variant: 'danger' })
     )
   ));

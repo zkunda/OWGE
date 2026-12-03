@@ -38,12 +38,14 @@ export class OrbitCameraController {
     target = [0, 1.0, 0],
     moveSpeed = 6.0,
     getOrbitTarget = null,
+    keybindings = null,
   } = {}) {
     this.canvas = canvas;
     this.yaw = yaw;
     this.pitch = pitch;
     this.moveSpeed = moveSpeed;
     this.getOrbitTarget = getOrbitTarget;
+    this.keybindings = keybindings;
     this.position = new Float32Array(3);
     this.target = new Float32Array([target[0], target[1], target[2]]);
     this._orbitPivot = new Float32Array([target[0], target[1], target[2]]);
@@ -308,12 +310,19 @@ export class OrbitCameraController {
       let fwd = 0;
       let right = 0;
       let up = 0;
-      if (this._keys.has('KeyW')) fwd += 1;
-      if (this._keys.has('KeyS')) fwd -= 1;
-      if (this._keys.has('KeyD')) right += 1;
-      if (this._keys.has('KeyA')) right -= 1;
-      if (this._keys.has('KeyE')) up += 1;
-      if (this._keys.has('KeyQ')) up -= 1;
+      const kb = this.keybindings;
+      const fwdKey = kb?.getKeyCode('camera.moveForward') || 'KeyW';
+      const bwdKey = kb?.getKeyCode('camera.moveBackward') || 'KeyS';
+      const leftKey = kb?.getKeyCode('camera.moveLeft') || 'KeyA';
+      const rightKey = kb?.getKeyCode('camera.moveRight') || 'KeyD';
+      const upKey = kb?.getKeyCode('camera.moveUp') || 'KeyE';
+      const downKey = kb?.getKeyCode('camera.moveDown') || 'KeyQ';
+      if (fwdKey && this._keys.has(fwdKey)) fwd += 1;
+      if (bwdKey && this._keys.has(bwdKey)) fwd -= 1;
+      if (rightKey && this._keys.has(rightKey)) right += 1;
+      if (leftKey && this._keys.has(leftKey)) right -= 1;
+      if (upKey && this._keys.has(upKey)) up += 1;
+      if (downKey && this._keys.has(downKey)) up -= 1;
 
       if (fwd !== 0 || right !== 0 || up !== 0) {
         const rightX = Math.cos(this.yaw);

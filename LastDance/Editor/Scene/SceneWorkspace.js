@@ -8,7 +8,14 @@
 import { Scene } from '../../src/scene/Scene.js';
 import { INVALID_ID } from '../../src/scene/LevelPageAllocator.js';
 import { DefaultPBRShader, createBoxMesh } from '../../src/resource/ResourceManager.js';
+import { MemoryFileSystem, normalizeLogicalPath } from '../../src/resource/VirtualFileSystem.js';
 import { computeNodeWorldTransform } from '../../src/scene/PhysicsSync.js';
+import {
+  serializeSceneData,
+  serializePrefabData,
+  expandNodesWithPrefabs,
+  topoSortNodes,
+} from '../../src/scene/SceneSerializer.js';
 import { Quat } from '../../src/math/Math.js';
 import { ViewportGizmos } from '../Core/ViewportGizmos.js';
 import { FileIO } from '../Core/FileIO.js';
@@ -35,6 +42,12 @@ export class SceneWorkspace {
     this._idCounter = 1;
     this._qTmp = new Float32Array(4);
     this._hierarchyView = null;
+    /** @type {MemoryFileSystem | null} */
+    this._prefabMemFS = null;
+    /** @type {Map<string, object>} vfsPath -> prefab JSON doc */
+    this._prefabDocs = new Map();
+    /** @type {string | null} */
+    this.sceneVfsPath = null;
   }
 
   async init() {
@@ -271,15 +284,372 @@ export class SceneWorkspace {
     const idx = this.objects.findIndex((o) => o.id === id);
     if (idx === -1) return;
     const obj = this.objects[idx];
-    if (obj.animInst) {
-      obj.animInst.dispose();
-    } else if (obj.nodeId !== INVALID_ID) {
-      this.scene.destroyNode(obj.nodeId);
-    }
+    this._disposeObjectRuntime(obj);
     this.objects.splice(idx, 1);
     this.objectMap.delete(id);
     if (this.selectedId === id) {
       this.selectedId = this.objects[Math.min(idx, this.objects.length - 1)]?.id || null;
+    }
+    this.refreshPanels({ itemsChanged: true });
+  }
+
+  _disposeObjectRuntime(obj) {
+    if (!obj) return;
+    if (obj.animInst) {
+      obj.animInst.dispose();
+      obj.animInst = null;
+    }
+    if (Array.isArray(obj.prefabChildAnims)) {
+      for (const a of obj.prefabChildAnims) a?.dispose?.();
+      obj.prefabChildAnims.length = 0;
+    }
+    if (Array.isArray(obj.prefabChildNodeIds)) {
+      for (let i = obj.prefabChildNodeIds.length - 1; i >= 0; i--) {
+        const cid = obj.prefabChildNodeIds[i];
+        if (cid !== INVALID_ID && cid !== obj.nodeId) {
+          this.scene.destroyNode(cid);
+        }
+      }
+      obj.prefabChildNodeIds.length = 0;
+    }
+    if (obj.nodeId !== INVALID_ID) {
+      this.scene.destroyNode(obj.nodeId);
+      obj.nodeId = INVALID_ID;
+    }
+  }
+
+  _ensurePrefabMemFS() {
+    if (!this._prefabMemFS) {
+      this._prefabMemFS = new MemoryFileSystem('EditorPrefabOverlay');
+      this.app.resources.vfs.mountOverlay(this._prefabMemFS, 1200);
+    }
+    return this._prefabMemFS;
+  }
+
+  registerPrefabDoc(logicalPath, prefabDoc) {
+    const norm = normalizeLogicalPath(logicalPath);
+    const compact = serializePrefabData(prefabDoc);
+    this._prefabDocs.set(norm, compact);
+    this._ensurePrefabMemFS().setFile(norm, JSON.stringify(compact, null, 2));
+    return compact;
+  }
+
+  async _readPrefabDoc(logicalPath) {
+    const norm = normalizeLogicalPath(logicalPath);
+    if (this._prefabDocs.has(norm)) return this._prefabDocs.get(norm);
+    const doc = await this.app.resources.vfs.readJSON(norm);
+    this._prefabDocs.set(norm, doc);
+    return doc;
+  }
+
+  async _buildPrefabInstanceNodes(rootNodeId, prefabPath, overrides = {}) {
+    const prefabDoc = await this._readPrefabDoc(prefabPath);
+    const expanded = await expandNodesWithPrefabs(
+      [{ id: '__root__', components: { prefab: { src: prefabPath, overrides } } }],
+      undefined,
+      { readPrefab: (p) => this._readPrefabDoc(p) }
+    );
+    const sorted = topoSortNodes(expanded);
+    const idToNode = new Map();
+    const childNodeIds = [];
+    const childAnims = [];
+
+    for (const n of sorted) {
+      const isRoot = n.id === '__root__';
+      const parentId = isRoot ? INVALID_ID : (idToNode.get(n.parent) ?? rootNodeId);
+      let nid;
+      const m = n.components.mesh;
+
+      if (isRoot) {
+        nid = rootNodeId;
+        if (m?.src) {
+          const glb = await this.app.resources.loadGLB(m.src, { persistent: true, lazyAnimations: true, mergeSubMeshes: true });
+          if (glb.skeletons?.length > 0) {
+            const anim = this.scene.animations.instantiateGLB(glb, {
+              pos: [0, 0, 0],
+              scale: [1, 1, 1],
+              animIndex: 0,
+              loop: n.components.animation?.loop !== false,
+              castShadow: m.castShadow !== false,
+              fallbackMaterial: this.defaultMat,
+            });
+            this.scene.reparent(anim.rootNodeId, rootNodeId);
+            if (typeof n.components.animation?.clip === 'string') {
+              anim.setClipAsync(n.components.animation.clip, { loop: n.components.animation.loop !== false });
+            }
+            childNodeIds.push(anim.rootNodeId);
+            childAnims.push(anim);
+          } else if (glb.meshes?.[0]?.mesh) {
+            const mg = glb.meshes[0];
+            const meshNid = this.scene.createMeshNode({
+              parentId: rootNodeId,
+              mesh: mg.mesh,
+              materials: mg.materials?.length ? mg.materials : [this.defaultMat],
+              castShadow: m.castShadow !== false,
+            });
+            childNodeIds.push(meshNid);
+          }
+        } else if (m?.primitive) {
+          const meshNid = this.scene.createMeshNode({
+            parentId: rootNodeId,
+            mesh: this.boxMesh,
+            material: this.defaultMat,
+            castShadow: m.castShadow !== false,
+          });
+          childNodeIds.push(meshNid);
+        }
+      } else {
+        if (m?.primitive) {
+          nid = this.scene.createMeshNode({
+            parentId,
+            mesh: this.boxMesh,
+            material: this.defaultMat,
+            pos: n.pos,
+            rot: n.rot,
+            scale: n.scale,
+            visible: n.visible,
+            castShadow: m.castShadow !== false,
+          });
+        } else {
+          nid = this.scene.createNode({
+            parentId,
+            pos: n.pos,
+            rot: n.rot,
+            scale: n.scale,
+            visible: n.visible,
+          });
+        }
+        childNodeIds.push(nid);
+      }
+
+      idToNode.set(n.id, nid);
+    }
+
+    return { prefabDoc, childNodeIds, childAnims };
+  }
+
+  async spawnPrefab(logicalPath, { name = null, pos = [0, 0, 0], rot = [0, 0, 0, 1], scale = [1, 1, 1], overrides = {} } = {}) {
+    const normPath = normalizeLogicalPath(logicalPath);
+    const id = `obj_${this._idCounter++}`;
+    const rootNodeId = this.scene.createNode({ pos, rot, scale });
+    const { prefabDoc, childNodeIds, childAnims } = await this._buildPrefabInstanceNodes(rootNodeId, normPath, overrides);
+
+    const entryName = name || prefabDoc.name || normPath.split('/').pop().replace(/\.prefab\.json$/i, '');
+    const entry = {
+      id,
+      name: entryName,
+      nameLower: entryName.toLowerCase(),
+      type: 'prefab',
+      nodeId: rootNodeId,
+      prefabPath: normPath,
+      prefabDoc,
+      prefabOverrides: overrides || {},
+      prefabChildNodeIds: childNodeIds,
+      prefabChildAnims: childAnims,
+      eulerDeg: [0, 0, 0],
+    };
+    this.objects.push(entry);
+    this.objectMap.set(id, entry);
+    this.selectedId = id;
+    await this.app.renderer.warmUpScene(this.scene);
+    this.refreshPanels({ itemsChanged: true, scrollIntoView: true });
+    return entry;
+  }
+
+  async importLocalPrefab() {
+    const picked = await FileIO.pickLocalTextFile({ accept: '.prefab.json,.json' });
+    if (!picked) return null;
+    const doc = JSON.parse(picked.text);
+    const baseName = picked.name.endsWith('.prefab.json') ? picked.name : `${picked.name.replace(/\.json$/i, '')}.prefab.json`;
+    const vfsPath = `/prefabs/${baseName}`;
+    this.registerPrefabDoc(vfsPath, doc);
+    const entry = await this.spawnPrefab(vfsPath);
+    this.app.setStatus(`Imported Prefab: ${vfsPath}`);
+    return entry;
+  }
+
+  async saveSelectedAsPrefab() {
+    const obj = this.getSelectedObject();
+    if (!obj || obj.type === 'prefab') return null;
+
+    const p0 = obj.nodeId * 3;
+    const q0 = obj.nodeId * 4;
+    const pos = [this.scene.localPos[p0], this.scene.localPos[p0 + 1], this.scene.localPos[p0 + 2]];
+    const rot = [this.scene.localRot[q0], this.scene.localRot[q0 + 1], this.scene.localRot[q0 + 2], this.scene.localRot[q0 + 3]];
+    const scale = [this.scene.localScale[p0], this.scene.localScale[p0 + 1], this.scene.localScale[p0 + 2]];
+
+    const components = {};
+    if (obj.type === 'box') {
+      components.mesh = { primitive: 'box' };
+    } else if (obj.type === 'skinned_glb' && obj.vfsPath) {
+      components.mesh = { model: obj.vfsPath };
+      components.animation = { clip: obj.animInst?.currentClip?.label || null };
+    }
+
+    const safeName = (obj.name || obj.id).replace(/[^a-zA-Z0-9_-]+/g, '_');
+    const prefabPath = `/prefabs/${safeName}.prefab.json`;
+    const prefabDoc = this.registerPrefabDoc(prefabPath, {
+      name: obj.name || safeName,
+      rootId: 'root',
+      nodes: [{ id: 'root', name: obj.name || 'Root', components }],
+    });
+
+    await FileIO.saveTextFile(JSON.stringify(prefabDoc, null, 2), {
+      defaultName: `${safeName}.prefab.json`,
+      vfsLogicalPath: prefabPath,
+      overwriteVfs: true,
+    });
+
+    this.deleteObject(obj.id);
+    const instance = await this.spawnPrefab(prefabPath, { name: obj.name, pos, rot, scale });
+    this.app.setStatus(`Saved Prefab: ${prefabPath}`);
+    return instance;
+  }
+
+  async reloadPrefabInstances(prefabPath, updatedDoc) {
+    const normPath = normalizeLogicalPath(prefabPath);
+    const compact = this.registerPrefabDoc(normPath, updatedDoc);
+    let refreshed = 0;
+
+    for (const obj of this.objects) {
+      if (obj.type !== 'prefab' || obj.prefabPath !== normPath) continue;
+      if (Array.isArray(obj.prefabChildAnims)) {
+        for (const a of obj.prefabChildAnims) a?.dispose?.();
+        obj.prefabChildAnims.length = 0;
+      }
+      if (Array.isArray(obj.prefabChildNodeIds)) {
+        for (let i = obj.prefabChildNodeIds.length - 1; i >= 0; i--) {
+          const cid = obj.prefabChildNodeIds[i];
+          if (cid !== INVALID_ID && cid !== obj.nodeId) {
+            this.scene.destroyNode(cid);
+          }
+        }
+        obj.prefabChildNodeIds.length = 0;
+      }
+      const built = await this._buildPrefabInstanceNodes(obj.nodeId, normPath, obj.prefabOverrides || {});
+      obj.prefabDoc = compact;
+      obj.prefabChildNodeIds = built.childNodeIds;
+      obj.prefabChildAnims = built.childAnims;
+      refreshed++;
+    }
+
+    if (refreshed > 0) {
+      await this.app.renderer.warmUpScene(this.scene);
+      this.app.setStatus(`Reloaded ${refreshed} prefab instance(s) of ${normPath}`);
+    }
+    return refreshed;
+  }
+
+  exportSceneDoc() {
+    const nodes = [];
+    for (const obj of this.objects) {
+      const p0 = obj.nodeId * 3;
+      const q0 = obj.nodeId * 4;
+      const pos = [this.scene.localPos[p0], this.scene.localPos[p0 + 1], this.scene.localPos[p0 + 2]];
+      const rot = [this.scene.localRot[q0], this.scene.localRot[q0 + 1], this.scene.localRot[q0 + 2], this.scene.localRot[q0 + 3]];
+      const scale = [this.scene.localScale[p0], this.scene.localScale[p0 + 1], this.scene.localScale[p0 + 2]];
+
+      const components = {};
+      if (obj.type === 'prefab' && obj.prefabPath) {
+        components.prefab = {
+          ref: obj.prefabPath,
+          ...(obj.prefabOverrides && Object.keys(obj.prefabOverrides).length > 0 ? { overrides: obj.prefabOverrides } : {}),
+        };
+      } else if (obj.type === 'box') {
+        components.mesh = { primitive: 'box' };
+      } else if (obj.type === 'skinned_glb' && obj.vfsPath) {
+        components.mesh = { model: obj.vfsPath };
+        components.animation = { clip: obj.animInst?.currentClip?.label || null };
+      }
+
+      nodes.push({
+        id: obj.id,
+        name: obj.name,
+        pos,
+        rot,
+        scale,
+        components,
+      });
+    }
+
+    return serializeSceneData({
+      name: this.scene.name,
+      environment: {
+        dirLight: {
+          direction: [...this.scene.dirLight.direction],
+          color: [...this.scene.dirLight.color],
+          intensity: this.scene.dirLight.intensity,
+          shadowExtent: this.scene.dirLight.shadowExtent,
+        },
+        ambient: {
+          color: [...this.scene.ambient.color],
+          intensity: this.scene.ambient.intensity,
+        },
+      },
+      nodes,
+    });
+  }
+
+  async saveSceneFile({ saveAs = false } = {}) {
+    const doc = this.exportSceneDoc();
+    const res = await FileIO.saveTextFile(JSON.stringify(doc, null, 2), {
+      defaultName: `${this.scene.name || 'scene'}.scene.json`,
+      vfsLogicalPath: this.sceneVfsPath,
+      overwriteVfs: !saveAs && Boolean(this.sceneVfsPath),
+    });
+    if (res.saved) {
+      this.app.setStatus(`Saved Scene: ${res.path}`);
+    }
+    return res;
+  }
+
+  async openSceneFile() {
+    const picked = await FileIO.pickLocalTextFile({ accept: '.scene.json,.json' });
+    if (!picked) return null;
+    const doc = JSON.parse(picked.text);
+    await this.loadSceneDoc(doc);
+    this.app.setStatus(`Opened Scene: ${picked.name}`);
+    return doc;
+  }
+
+  async loadSceneDoc(sceneDoc) {
+    for (const obj of [...this.objects]) {
+      this._disposeObjectRuntime(obj);
+    }
+    this.objects.length = 0;
+    this.objectMap.clear();
+    this.selectedId = null;
+
+    if (sceneDoc.name) this.scene.name = sceneDoc.name;
+    if (sceneDoc.environment?.dirLight) Object.assign(this.scene.dirLight, sceneDoc.environment.dirLight);
+    if (sceneDoc.environment?.ambient) Object.assign(this.scene.ambient, sceneDoc.environment.ambient);
+
+    const assets = sceneDoc.assets || {};
+    for (const raw of sceneDoc.nodes || []) {
+      const pos = raw.pos || [0, 0, 0];
+      const rot = raw.rot || [0, 0, 0, 1];
+      const scale = typeof raw.scale === 'number' ? [raw.scale, raw.scale, raw.scale] : (raw.scale || [1, 1, 1]);
+      const comps = raw.components || {};
+
+      if (comps.prefab) {
+        const ref = comps.prefab.ref ?? comps.prefab.src;
+        const pPath = typeof ref === 'number' ? assets.prefabs?.[ref] : ref;
+        if (pPath) {
+          await this.spawnPrefab(pPath, { name: raw.name || raw.id, pos, rot, scale, overrides: comps.prefab.overrides || {} });
+          continue;
+        }
+      }
+      if (comps.mesh?.model !== undefined || comps.mesh?.src) {
+        const mRef = comps.mesh.model ?? comps.mesh.src;
+        const mPath = typeof mRef === 'number' ? assets.models?.[mRef] : mRef;
+        if (mPath && this.app.resources.vfs.exists(mPath)) {
+          await this.spawnGLBFromVFS(mPath, { pos, scale });
+          continue;
+        }
+      }
+      if (comps.mesh?.primitive === 'box') {
+        this.addBox({ name: raw.name || raw.id, pos, scale });
+      }
     }
     this.refreshPanels({ itemsChanged: true });
   }

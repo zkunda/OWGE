@@ -41,6 +41,7 @@
     import { SceneWorkspace } from './Scene/SceneWorkspace.js';
     import { createEditorPieSession } from './Scene/PiePreviewSession.js';
     import { AnimationResourceEditor } from './Animation/AnimationResourceEditor.js';
+    import { PrefabResourceEditor } from './Prefab/PrefabResourceEditor.js';
 
     const app = new EditorApp({
       canvas: document.getElementById('ed-viewport'),
@@ -67,9 +68,35 @@
       const sceneWorkspace = new SceneWorkspace(app);
       app.setSceneWorkspace(sceneWorkspace);
       app.registerResourceEditor(new AnimationResourceEditor(app));
+      app.registerResourceEditor(new PrefabResourceEditor(app));
       app.setPieFactory(createEditorPieSession);
 
       await sceneWorkspace.init();
+
+      if (window.electronAPI?.onMenuAction) {
+        window.electronAPI.onMenuAction(async (action) => {
+          try {
+            if (action === 'open-scene') {
+              if (app.activeResourceEditor) await app.exitResourceEditor();
+              await sceneWorkspace.openSceneFile();
+            } else if (action === 'save-scene') {
+              if (app.activeResourceEditor) {
+                await app.activeResourceEditor.save();
+              } else {
+                await sceneWorkspace.saveSceneFile({ saveAs: false });
+              }
+            } else if (action === 'save-scene-as') {
+              await sceneWorkspace.saveSceneFile({ saveAs: true });
+            } else if (action === 'open-settings') {
+              app.openSettings();
+            }
+          } catch (err) {
+            app.setStatus(`Menu action "${action}" failed: ${err.message}`);
+            console.error(err);
+          }
+        });
+      }
+
       app.start();
     })().catch((err) => {
       const status = document.getElementById('ed-status');

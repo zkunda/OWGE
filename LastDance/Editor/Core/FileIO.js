@@ -34,6 +34,58 @@ export const FileIO = {
   },
 
   /**
+   * 通过文件选择器打开本地文本/JSON 文件（返回 `{ name, text, diskPath }`）
+   * @param {{ accept?: string }} [options]
+   */
+  async pickLocalTextFile({ accept = '.json' } = {}) {
+    return new Promise((resolve) => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = accept;
+      input.onchange = async () => {
+        const file = input.files?.[0];
+        if (!file) {
+          resolve(null);
+          return;
+        }
+        const text = await file.text();
+        resolve({
+          name: file.name,
+          text,
+          diskPath: file.path || null,
+        });
+      };
+      input.click();
+    });
+  },
+
+  /**
+   * 保存文本/JSON 文件（Electron 原地/另存为，浏览器自动下载）
+   * @param {string} text
+   * @param {{ defaultName?: string, vfsLogicalPath?: string | null, overwriteVfs?: boolean }} [options]
+   */
+  async saveTextFile(text, {
+    defaultName = 'scene.scene.json',
+    vfsLogicalPath = null,
+    overwriteVfs = false,
+  } = {}) {
+    const bytes = new TextEncoder().encode(text);
+    if (typeof window !== 'undefined' && window.fsAPI) {
+      return this.saveBinaryFile(bytes, { defaultName, vfsLogicalPath, overwriteVfs });
+    }
+    const blob = new Blob([bytes], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = defaultName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return { saved: true, path: defaultName };
+  },
+
+  /**
    * 将二进制数据（如重打包后的 `.glb`）保存到磁盘或触发浏览器下载。
    * - 若传入 `vfsLogicalPath` 且在 Electron 环境有 `lastdanceFS.getRoot()`，支持直接原地覆写资产文件；
    * - 否则弹出另存为对话框（Electron）或下载 Blob（浏览器）。

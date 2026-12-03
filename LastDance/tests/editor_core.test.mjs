@@ -350,3 +350,138 @@ test('VirtualList handles 20,000 items with constant pooled DOM nodes and delega
     globalThis.requestAnimationFrame = prevRAF;
   }
 });
+
+test('PrefabResourceEditor edits in-place, forces new nodes under prefab root, and restores scene on exit', async () => {
+  const { PrefabResourceEditor } = await import('../Editor/Prefab/PrefabResourceEditor.js');
+
+  const visibilityLog = [];
+  const createdNodes = [];
+  const destroyedNodes = [];
+  let nextNodeId = 100;
+
+  const mockScene = {
+    localPos: new Float32Array(256 * 3),
+    localRot: new Float32Array(256 * 4),
+    localScale: new Float32Array(256 * 3).fill(1),
+    allocator: {
+      active: new Uint8Array(256).fill(1),
+      parentOf: new Uint32Array(256).fill(0xFFFFFFFF),
+    },
+    setNodeVisible(nodeId, visible, recursive) {
+      visibilityLog.push({ nodeId, visible, recursive });
+    },
+    createNode(opts = {}) {
+      const id = nextNodeId++;
+      createdNodes.push({ id, ...opts });
+      return id;
+    },
+    createMeshNode(opts = {}) {
+      const id = nextNodeId++;
+      createdNodes.push({ id, isMesh: true, ...opts });
+      return id;
+    },
+    setLocalTransform() {},
+    destroyNode(id) {
+      destroyedNodes.push(id);
+    },
+  };
+  mockScene.localPos[5 * 3 + 0] = 4;
+  mockScene.localPos[5 * 3 + 1] = 1;
+  mockScene.localPos[5 * 3 + 2] = -3;
+  mockScene.localRot[5 * 4 + 3] = 1;
+
+  const mockApp = {
+    dom: {},
+    sceneWorkspace: { scene: mockScene, boxMesh: { meshId: 1 }, defaultMat: { materialId: 1 } },
+    setStatus() {},
+  };
+
+  const editor = new PrefabResourceEditor(mockApp);
+  await editor.enter({
+    scene: mockScene,
+    targetNodeId: 5,
+    prefabPath: '/prefabs/turret.prefab.json',
+    prefabDoc: {
+      version: 1,
+      type: 'prefab',
+      name: 'Turret',
+      rootId: 'root',
+      nodes: [{ id: 'root', name: 'TurretRoot', components: { mesh: { primitive: 'box' } } }],
+    },
+  });
+
+  // 1. 原场景节点已隐藏，且在相同世界坐标处创建了隔离的 previewRootNodeId
+  assert.deepEqual(visibilityLog[0], { nodeId: 5, visible: false, recursive: true });
+  assert.ok(editor.previewRootNodeId >= 100);
+  const previewRoot = createdNodes.find((n) => n.id === editor.previewRootNodeId);
+  assert.deepEqual(previewRoot.pos, [4, 1, -3]);
+
+  // 2. 新增对象即使传入非法外部父 ID，也强制挂在 prefabRoot 下，绝不污染外部场景
+  const added = await editor.addChildNode('box', { name: 'Barrel', parentLocalId: 'external_scene_node' });
+  assert.equal(added.parent, 'root');
+  const addedPreviewNode = createdNodes.find((n) => n.id === editor.localIdToNodeId.get(added.id));
+  assert.equal(addedPreviewNode.parentId, editor.previewRootNodeId);
+
+  // 3. 导出的 Prefab 文档采用方案 A 稀疏格式（无多余默认值）
+  const exported = editor.exportPrefabDoc();
+  assert.equal(exported.version, 1);
+  assert.equal(exported.type, 'prefab');
+  assert.equal(exported.nodes.length, 2);
+  assert.equal(exported.nodes[1].parent, 'root');
+  assert.equal(exported.nodes[1].rot, undefined);
+
+  // 4. 退出原地编辑：销毁临时预览子树，并恢复原场景节点可见性
+  const previewRootIdBeforeExit = editor.previewRootNodeId;
+  await editor.exit();
+  assert.ok(destroyedNodes.includes(previewRootIdBeforeExit));
+  assert.deepEqual(visibilityLog[visibilityLog.length - 1], { nodeId: 5, visible: true, recursive: true });
+});
+
+test('KeybindingManager detects duplicate key conflicts, supports clear/swap resolution, and persists overrides', async () => {
+  const { KeybindingManager, formatChordFromEvent, formatChordDisplay } = await import('../Editor/Core/Keybindings.js');
+
+  const store = new Map();
+  const mockStorage = {
+    getItem: (k) => store.get(k) ?? null,
+    setItem: (k, v) => store.set(k, v),
+    removeItem: (k) => store.delete(k),
+  };
+
+  const kb = new KeybindingManager({ storage: mockStorage });
+  assert.equal(kb.getChord('viewport.focus'), 'KeyF');
+  assert.equal(formatChordDisplay('CmdOrCtrl+Shift+KeyS', true), 'Cmd+Shift+S');
+  assert.equal(formatChordFromEvent({ code: 'KeyS', metaKey: true, ctrlKey: false, altKey: false, shiftKey: true }), 'CmdOrCtrl+Shift+KeyS');
+  assert.equal(formatChordFromEvent({ code: 'ShiftLeft', shiftKey: true }), null);
+
+  // 1. 重复键检测：将 viewport.focus 设为已被 camera.moveForward 占用的 KeyW -> 应拒绝并报冲突
+  const rejectRes = kb.setBinding('viewport.focus', 'KeyW');
+  assert.equal(rejectRes.ok, false);
+  assert.equal(rejectRes.conflicts.length, 1);
+  assert.equal(rejectRes.conflicts[0].id, 'camera.moveForward');
+  assert.equal(kb.getChord('viewport.focus'), 'KeyF');
+
+  // 2. 相机移动仅支持单键（禁止带修饰键）
+  const modRes = kb.setBinding('camera.moveForward', 'CmdOrCtrl+KeyW');
+  assert.equal(modRes.ok, false);
+  assert.ok(modRes.error);
+
+  // 3. Swap 互换冲突键
+  const swapRes = kb.setBinding('viewport.focus', 'KeyW', { resolveConflict: 'swap' });
+  assert.equal(swapRes.ok, true);
+  assert.equal(kb.getChord('viewport.focus'), 'KeyW');
+  assert.equal(kb.getChord('camera.moveForward'), 'KeyF');
+
+  // 4. 持久化校验（重新加载后保持自定义）
+  const kb2 = new KeybindingManager({ storage: mockStorage });
+  assert.equal(kb2.getChord('viewport.focus'), 'KeyW');
+  assert.equal(kb2.getChord('camera.moveForward'), 'KeyF');
+
+  // 5. Clear 解决冲突 + ResetAll 恢复默认
+  const clearRes = kb2.setBinding('editor.saveScene', 'KeyW', { resolveConflict: 'clear' });
+  assert.equal(clearRes.ok, true);
+  assert.equal(kb2.getChord('viewport.focus'), '');
+
+  kb2.resetAll();
+  assert.equal(kb2.getChord('viewport.focus'), 'KeyF');
+  assert.equal(kb2.getChord('camera.moveForward'), 'KeyW');
+});

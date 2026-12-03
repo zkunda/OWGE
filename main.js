@@ -110,9 +110,71 @@ const createWindow = () => {
     reloading = false;
 }
 
+function buildEditorApplicationMenu() {
+  const sendAction = (action) => {
+    const targetWin = BrowserWindow.getFocusedWindow() || mainWin;
+    if (targetWin && !targetWin.isDestroyed()) {
+      targetWin.webContents.send('menu:action', action);
+    }
+  };
+
+  const isMac = process.platform === 'darwin';
+  const template = [
+    ...(isMac ? [{
+      label: app.name,
+      submenu: [
+        { role: 'about' },
+        { type: 'separator' },
+        { role: 'services' },
+        { type: 'separator' },
+        { role: 'hide' },
+        { role: 'hideOthers' },
+        { role: 'unhide' },
+        { type: 'separator' },
+        { role: 'quit' },
+      ],
+    }] : []),
+    {
+      label: 'File',
+      submenu: [
+        { label: 'Open Scene...', accelerator: 'CmdOrCtrl+O', click: () => sendAction('open-scene') },
+        { label: 'Save Scene', accelerator: 'CmdOrCtrl+S', click: () => sendAction('save-scene') },
+        { label: 'Save Scene As...', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendAction('save-scene-as') },
+        ...(isMac ? [] : [{ type: 'separator' }, { role: 'quit' }]),
+      ],
+    },
+    {
+      label: 'Edit',
+      submenu: [
+        { role: 'undo' },
+        { role: 'redo' },
+        { type: 'separator' },
+        { role: 'cut' },
+        { role: 'copy' },
+        { role: 'paste' },
+        { role: 'selectAll' },
+        { type: 'separator' },
+        { label: 'Settings...', accelerator: 'CmdOrCtrl+,', click: () => sendAction('open-settings') },
+      ],
+    },
+    {
+      label: 'View',
+      submenu: [
+        { role: 'reload' },
+        { role: 'forceReload' },
+        { role: 'toggleDevTools' },
+      ],
+    },
+  ];
+  return Menu.buildFromTemplate(template);
+}
+
 app.whenReady().then(() => {
-    //console.log(process.versions.electron);
-    Menu.setApplicationMenu(null);
+    if (isLastDance && !isLastDanceEditor) {
+      Menu.setApplicationMenu(null);
+    } else {
+      Menu.setApplicationMenu(buildEditorApplicationMenu());
+    }
     // var menu = Menu.getApplicationMenu();
     // var fileMenu = menu.items[0];
     // fileMenu.submenu.insert(0, 
