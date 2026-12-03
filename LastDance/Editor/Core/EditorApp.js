@@ -26,7 +26,6 @@ export class EditorApp {
    *   breadcrumbEl: HTMLElement,
    *   statusEl: HTMLElement,
    *   playBtnEl: HTMLButtonElement,
-   *   stopBtnEl: HTMLButtonElement,
    *   exitResourceBtnEl: HTMLButtonElement,
    *   saveResourceBtnEl: HTMLButtonElement,
    * }} dom
@@ -229,8 +228,12 @@ export class EditorApp {
       }
     }
 
-    if (this.dom.playBtnEl) this.dom.playBtnEl.disabled = inPie || Boolean(resEd);
-    if (this.dom.stopBtnEl) this.dom.stopBtnEl.disabled = !inPie;
+    if (this.dom.playBtnEl) {
+      this.dom.playBtnEl.textContent = inPie ? '■ Stop' : '▶ Play';
+      this.dom.playBtnEl.classList.toggle('ed-btn-danger', inPie);
+      this.dom.playBtnEl.classList.toggle('ed-btn-accent', !inPie);
+      this.dom.playBtnEl.disabled = !inPie && Boolean(resEd);
+    }
     if (this.dom.exitResourceBtnEl) {
       this.dom.exitResourceBtnEl.classList.toggle('ed-hidden', !resEd || inPie);
     }
@@ -246,8 +249,13 @@ export class EditorApp {
   }
 
   _bindGlobalControls() {
-    this.dom.playBtnEl?.addEventListener('click', () => this.startPlay());
-    this.dom.stopBtnEl?.addEventListener('click', () => this.stopPlay());
+    this.dom.playBtnEl?.addEventListener('click', () => {
+      if (this.pieSession) {
+        this.stopPlay();
+      } else {
+        this.startPlay();
+      }
+    });
     this.dom.exitResourceBtnEl?.addEventListener('click', () => this.closeResourceEditor());
     this.dom.saveResourceBtnEl?.addEventListener('click', () => this.saveActiveResource());
 
