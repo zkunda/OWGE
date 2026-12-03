@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isLastDance = process.argv.includes('--lastdance');
+const isLastDanceEditor = process.argv.includes('--lastdance-editor');
 
 function resolveAssetsRootArg() {
   for (let i = 0; i < process.argv.length; i++) {
@@ -86,7 +87,10 @@ const createWindow = () => {
         app.dock.setIcon(image);
     }
 
-    win.loadFile(isLastDance ? './LastDance/index.html' : './three.js/editor/index.html');
+    const entryHtml = isLastDanceEditor
+      ? './LastDance/Editor/index.html'
+      : (isLastDance ? './LastDance/index.html' : './three.js/editor/index.html');
+    win.loadFile(entryHtml);
     //win.webContents.openDevTools();
     win.on('close', (e) => {
       e.preventDefault();

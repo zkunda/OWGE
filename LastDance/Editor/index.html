@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https: http: blob: data:;"
+  />
+  <title>LastDance Editor</title>
+  <link rel="stylesheet" href="./editor.css" />
+</head>
+<body>
+  <div id="ed-shell">
+    <header id="ed-topbar">
+      <div class="ed-brand">LastDance Editor</div>
+      <div id="ed-breadcrumb" class="ed-breadcrumb">Scene Workspace</div>
+      <div class="ed-top-actions">
+        <button id="btn-save-resource" class="ed-btn ed-btn-primary ed-hidden">Save Resource</button>
+        <button id="btn-exit-resource" class="ed-btn ed-hidden">Exit Edit (Esc)</button>
+        <span class="ed-divider"></span>
+        <button id="btn-play" class="ed-btn ed-btn-accent">▶ Play (PIE)</button>
+        <button id="btn-stop" class="ed-btn ed-btn-danger" disabled>■ Stop</button>
+      </div>
+    </header>
+
+    <main id="ed-main">
+      <aside id="ed-left" class="ed-panel"></aside>
+      <section id="ed-viewport-wrap">
+        <canvas id="ed-viewport"></canvas>
+        <div id="ed-status" class="ed-status">Initializing...</div>
+      </section>
+      <aside id="ed-right" class="ed-panel"></aside>
+    </main>
+
+    <footer id="ed-bottom" class="ed-bottom ed-hidden"></footer>
+  </div>
+
+  <script type="module">
+    import { EditorApp } from './Core/EditorApp.js';
+    import { SceneWorkspace } from './Scene/SceneWorkspace.js';
+    import { createEditorPieSession } from './Scene/PiePreviewSession.js';
+    import { AnimationResourceEditor } from './Animation/AnimationResourceEditor.js';
+
+    const app = new EditorApp({
+      canvas: document.getElementById('ed-viewport'),
+      leftPanelEl: document.getElementById('ed-left'),
+      rightPanelEl: document.getElementById('ed-right'),
+      bottomPanelEl: document.getElementById('ed-bottom'),
+      breadcrumbEl: document.getElementById('ed-breadcrumb'),
+      statusEl: document.getElementById('ed-status'),
+      playBtnEl: document.getElementById('btn-play'),
+      stopBtnEl: document.getElementById('btn-stop'),
+      exitResourceBtnEl: document.getElementById('btn-exit-resource'),
+      saveResourceBtnEl: document.getElementById('btn-save-resource'),
+    });
+
+    if (window.electronAPI) {
+      window.electronAPI.onWindowWillClose(async () => {
+        await app.dispose();
+        window.electronAPI.windowCloseReady();
+      });
+    }
+
+    (async () => {
+      await app.init();
+
+      const sceneWorkspace = new SceneWorkspace(app);
+      app.setSceneWorkspace(sceneWorkspace);
+      app.registerResourceEditor(new AnimationResourceEditor(app));
+      app.setPieFactory(createEditorPieSession);
+
+      await sceneWorkspace.init();
+      app.start();
+    })().catch((err) => {
+      const status = document.getElementById('ed-status');
+      if (status) status.textContent = `Editor Init Failed: ${err.message}`;
+      console.error(err);
+    });
+  </script>
+</body>
+</html>

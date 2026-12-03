@@ -1,0 +1,79 @@
+/**
+ * FileIO：编辑器统一文件读写层（自动适配 Electron `fsAPI`/`lastdanceFS` 与标准浏览器 File/Blob）。
+ */
+
+export const FileIO = {
+  isElectron() {
+    return typeof window !== 'undefined' && Boolean(window.fsAPI);
+  },
+
+  /**
+   * 通过文件选择器打开本地 `.glb`（返回 `{ name, bytes, diskPath }`）
+   * @param {{ accept?: string }} [options]
+   */
+  async pickLocalBinaryFile({ accept = '.glb' } = {}) {
+    return new Promise((resolve) => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = accept;
+      input.onchange = async () => {
+        const file = input.files?.[0];
+        if (!file) {
+          resolve(null);
+          return;
+        }
+        const buf = await file.arrayBuffer();
+        resolve({
+          name: file.name,
+          bytes: new Uint8Array(buf),
+          diskPath: file.path || null,
+        });
+      };
+      input.click();
+    });
+  },
+
+  /**
+   * 将二进制数据（如重打包后的 `.glb`）保存到磁盘或触发浏览器下载。
+   * - 若传入 `vfsLogicalPath` 且在 Electron 环境有 `lastdanceFS.getRoot()`，支持直接原地覆写资产文件；
+   * - 否则弹出另存为对话框（Electron）或下载 Blob（浏览器）。
+   *
+   * @param {Uint8Array} bytes
+   * @param {{ defaultName?: string, vfsLogicalPath?: string | null, overwriteVfs?: boolean }} [options]
+   */
+  async saveBinaryFile(bytes, {
+    defaultName = 'asset.glb',
+    vfsLogicalPath = null,
+    overwriteVfs = false,
+  } = {}) {
+    if (typeof window !== 'undefined' && window.fsAPI) {
+      let targetPath = null;
+      if (overwriteVfs && vfsLogicalPath && window.lastdanceFS?.getRoot) {
+        const root = await window.lastdanceFS.getRoot();
+        if (root) {
+          const cleanRoot = String(root).replace(/[\\/]+$/, '');
+          const cleanRel = String(vfsLogicalPath).replace(/^\/+/, '');
+          targetPath = `${cleanRoot}/${cleanRel}`;
+        }
+      }
+      if (!targetPath) {
+        targetPath = await window.fsAPI.getSaveFilePath(defaultName);
+      }
+      if (!targetPath) return { saved: false, path: null };
+      await window.fsAPI.saveFile(targetPath, bytes);
+      return { saved: true, path: targetPath };
+    }
+
+    // 标准浏览器下载回退
+    const blob = new Blob([bytes], { type: 'model/gltf-binary' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = defaultName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return { saved: true, path: defaultName };
+  },
+};

@@ -1,0 +1,330 @@
+/**
+ * EditorApp：LastDance 统一编辑器宿主（单 GPUContext / 单 ResourceManager / 单 DeferredRenderer）。
+ *
+ * 架构职责：
+ * 1. 管理唯一 WebGPU 画布与主渲染循环；
+ * 2. 托管主场景工作区（`SceneWorkspace`）；
+ * 3. 管理原地资源编辑器（`ResourceEditor`）：进入时隐藏原场景节点、在同位置生成临时预览对象并弹出对应面板；
+ *    退出时销毁临时预览并恢复原节点，绝不污染场景数据；
+ * 4. 托管同进程 Play-In-Editor（`PIE`）：共享同一份 `ResourceManager`（Mesh/Texture/Skeleton/Pipeline 零重加载），
+ *    启动独立 `pieSession`（冻结编辑场景），Stop 时销毁 `pieSession` 并瞬时切回编辑场景。
+ */
+
+import { GPUContext } from '../../src/rhi/GPUContext.js';
+import { EngineUniformSchema } from '../../src/rhi/StructSchema.js';
+import { ResourceManager } from '../../src/resource/ResourceManager.js';
+import { DeferredRenderer } from '../../src/render/DeferredRenderer.js';
+import { OrbitCameraController } from './OrbitCameraController.js';
+
+export class EditorApp {
+  /**
+   * @param {{
+   *   canvas: HTMLCanvasElement,
+   *   leftPanelEl: HTMLElement,
+   *   rightPanelEl: HTMLElement,
+   *   bottomPanelEl: HTMLElement,
+   *   breadcrumbEl: HTMLElement,
+   *   statusEl: HTMLElement,
+   *   playBtnEl: HTMLButtonElement,
+   *   stopBtnEl: HTMLButtonElement,
+   *   exitResourceBtnEl: HTMLButtonElement,
+   *   saveResourceBtnEl: HTMLButtonElement,
+   * }} dom
+   */
+  constructor(dom) {
+    this.dom = dom;
+    this.gpu = null;
+    this.resources = null;
+    this.renderer = null;
+    this.engineUniformBuffer = null;
+    this.cameraCtrl = null;
+
+    /** @type {import('../Scene/SceneWorkspace.js').SceneWorkspace | null} */
+    this.sceneWorkspace = null;
+    /** @type {Map<string, import('./ResourceEditor.js').ResourceEditor>} */
+    this.resourceEditors = new Map();
+    /** @type {import('./ResourceEditor.js').ResourceEditor | null} */
+    this.activeResourceEditor = null;
+
+    /** @type {object | null} 同进程 PIE 会话实例 */
+    this.pieSession = null;
+    /** @type {((host: object) => Promise<object> | object) | null} */
+    this._pieFactory = null;
+
+    this.running = false;
+    this.rafId = 0;
+    this.frameId = 1;
+    this.startTime = performance.now();
+    this.lastFrameTime = this.startTime;
+    this.fpsFrames = 0;
+    this.lastFpsTime = this.startTime;
+    this.currentFps = 0;
+    this._statusMessage = 'Ready';
+  }
+
+  async init() {
+    this.setStatus('Initializing WebGPU...');
+    this.gpu = await GPUContext.create(this.dom.canvas);
+    const { device } = this.gpu;
+
+    this.engineUniformBuffer = device.createBuffer({
+      label: 'Editor_Tier0_EngineUniformBuffer',
+      size: EngineUniformSchema.byteSize,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.resources = new ResourceManager(this.gpu);
+    this.resources.init();
+
+    const localFS = await this.resources.mountElectronLocalFS();
+    if (!localFS && typeof window !== 'undefined' && /^https?:$/i.test(window.location?.protocol || '')) {
+      try {
+        await this.resources.mountWebAssets();
+      } catch (err) {
+        console.warn('[EditorApp] Web manifest not loaded:', err.message);
+      }
+    }
+
+    this.renderer = new DeferredRenderer(this.gpu, this.resources);
+    await this.renderer.init(this.engineUniformBuffer);
+    await this.renderer.warmUpPipelines();
+
+    this.cameraCtrl = new OrbitCameraController(this.dom.canvas, {
+      yaw: 0.65,
+      pitch: 0.36,
+      distance: 8.5,
+      target: [0, 1.0, 0],
+    });
+
+    this._bindGlobalControls();
+    this._updateHeaderUI();
+    this.setStatus('Ready');
+  }
+
+  setSceneWorkspace(workspace) {
+    this.sceneWorkspace = workspace;
+  }
+
+  registerResourceEditor(editor) {
+    this.resourceEditors.set(editor.id, editor);
+  }
+
+  setPieFactory(factory) {
+    this._pieFactory = factory;
+  }
+
+  setStatus(msg) {
+    this._statusMessage = msg;
+    if (this.dom.statusEl) {
+      this.dom.statusEl.textContent = `${msg} | FPS: ${this.currentFps}`;
+    }
+  }
+
+  /**
+   * 进入指定类型的原地资源编辑模式（如 'animation'）。
+   * @param {string} editorId
+   * @param {object} [context]
+   */
+  async openResourceEditor(editorId, context = {}) {
+    if (this.pieSession) {
+      await this.stopPlay();
+    }
+    const editor = this.resourceEditors.get(editorId);
+    if (!editor) {
+      throw new Error(`[EditorApp] ResourceEditor "${editorId}" not registered.`);
+    }
+    if (this.activeResourceEditor && this.activeResourceEditor !== editor) {
+      await this.activeResourceEditor.exit();
+    }
+
+    this.activeResourceEditor = editor;
+    await editor.enter({
+      scene: this.sceneWorkspace?.scene,
+      ...context,
+    });
+    this._updateHeaderUI();
+  }
+
+  async closeResourceEditor() {
+    if (!this.activeResourceEditor) return;
+    const ed = this.activeResourceEditor;
+    this.activeResourceEditor = null;
+    await ed.exit();
+    this.dom.bottomPanelEl.innerHTML = '';
+    this.dom.bottomPanelEl.classList.add('ed-hidden');
+    this.sceneWorkspace?.refreshPanels();
+    this._updateHeaderUI();
+  }
+
+  async saveActiveResource() {
+    if (!this.activeResourceEditor) return;
+    await this.activeResourceEditor.save();
+    this._updateHeaderUI();
+  }
+
+  /**
+   * 同进程 Play-In-Editor（共享 GPUContext / ResourceManager / DeferredRenderer，秒启零重载）。
+   * @param {((host: object) => Promise<object> | object) | null} [customFactory]
+   */
+  async startPlay(customFactory = null) {
+    if (this.pieSession) return;
+    const factory = customFactory || this._pieFactory;
+    if (!factory) {
+      this.setStatus('No PIE runtime configured');
+      return;
+    }
+
+    this.cameraCtrl.enabled = false;
+    this.setStatus('Starting Play-In-Editor...');
+    const session = await factory({
+      app: this,
+      gpu: this.gpu,
+      resources: this.resources,
+      renderer: this.renderer,
+      canvas: this.dom.canvas,
+      sceneWorkspace: this.sceneWorkspace,
+      activeResourceEditor: this.activeResourceEditor,
+    });
+    if (!session) {
+      this.cameraCtrl.enabled = true;
+      this.setStatus('PIE cancelled');
+      return;
+    }
+    this.pieSession = session;
+    this._updateHeaderUI();
+    this.setStatus('Playing in Editor (Press Esc or Stop to exit)');
+  }
+
+  async stopPlay() {
+    if (!this.pieSession) return;
+    const session = this.pieSession;
+    this.pieSession = null;
+    try {
+      await session.dispose?.();
+    } finally {
+      this.cameraCtrl.enabled = true;
+      this._updateHeaderUI();
+      this.setStatus('Returned to Editor');
+    }
+  }
+
+  _updateHeaderUI() {
+    const inPie = Boolean(this.pieSession);
+    const resEd = this.activeResourceEditor;
+
+    if (this.dom.breadcrumbEl) {
+      if (inPie) {
+        this.dom.breadcrumbEl.textContent = 'Scene  ▸  ▶ Play In Editor (Shared VRAM)';
+      } else if (resEd) {
+        const tgtName = resEd.targetObject?.name || 'Standalone Asset';
+        const dirtyMark = resEd.dirty ? ' *' : '';
+        this.dom.breadcrumbEl.textContent = `Scene  ▸  Resource Edit [${resEd.title}]: ${tgtName}${dirtyMark}`;
+      } else {
+        this.dom.breadcrumbEl.textContent = 'Scene Workspace';
+      }
+    }
+
+    if (this.dom.playBtnEl) this.dom.playBtnEl.disabled = inPie;
+    if (this.dom.stopBtnEl) this.dom.stopBtnEl.disabled = !inPie;
+    if (this.dom.exitResourceBtnEl) {
+      this.dom.exitResourceBtnEl.classList.toggle('ed-hidden', !resEd || inPie);
+    }
+    if (this.dom.saveResourceBtnEl) {
+      this.dom.saveResourceBtnEl.classList.toggle('ed-hidden', !resEd || inPie);
+    }
+  }
+
+  _bindGlobalControls() {
+    this.dom.playBtnEl?.addEventListener('click', () => this.startPlay());
+    this.dom.stopBtnEl?.addEventListener('click', () => this.stopPlay());
+    this.dom.exitResourceBtnEl?.addEventListener('click', () => this.closeResourceEditor());
+    this.dom.saveResourceBtnEl?.addEventListener('click', () => this.saveActiveResource());
+
+    this._onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        if (this.pieSession) {
+          this.stopPlay();
+        } else if (this.activeResourceEditor) {
+          this.closeResourceEditor();
+        }
+      } else if ((e.key === 'f' || e.key === 'F') && !this.pieSession && document.activeElement?.tagName !== 'INPUT') {
+        const focusTarget = this.activeResourceEditor?.anchorTransform?.pos
+          || this.sceneWorkspace?.getSelectedWorldPos();
+        if (focusTarget) {
+          this.cameraCtrl.focusOn([focusTarget[0], focusTarget[1] + 0.9, focusTarget[2]]);
+        }
+      }
+    };
+    window.addEventListener('keydown', this._onKeyDown);
+
+    this._onResize = () => this._resizeCanvas();
+    window.addEventListener('resize', this._onResize);
+  }
+
+  _resizeCanvas() {
+    const rect = this.dom.canvas.parentElement?.getBoundingClientRect();
+    const w = Math.max(1, Math.floor(rect ? rect.width : window.innerWidth));
+    const h = Math.max(1, Math.floor(rect ? rect.height : window.innerHeight));
+    this.gpu.resize(w, h);
+  }
+
+  start() {
+    if (this.running) return;
+    this.running = true;
+    this._resizeCanvas();
+    this.rafId = requestAnimationFrame(this._tick);
+  }
+
+  _tick = (now) => {
+    if (!this.running) return;
+    this._resizeCanvas();
+
+    const timeSec = (now - this.startTime) * 0.001;
+    const deltaSec = Math.min(0.1, (now - this.lastFrameTime) * 0.001);
+    this.lastFrameTime = now;
+
+    const aspect = this.gpu.width / Math.max(1, this.gpu.height);
+
+    if (this.pieSession) {
+      this.pieSession.update(timeSec, deltaSec, aspect);
+      const view = this.pieSession.getFrameView();
+      if (view?.scene && view?.cameras?.length > 0) {
+        this.renderer.beginFrame(timeSec, deltaSec, this.frameId);
+        this.renderer.render(view.scene, view.cameras, view.options || {});
+      }
+    } else if (this.sceneWorkspace?.scene) {
+      this.sceneWorkspace.update(deltaSec);
+      this.activeResourceEditor?.update(deltaSec);
+      const cam = this.cameraCtrl.update(aspect);
+      this.renderer.beginFrame(timeSec, deltaSec, this.frameId);
+      this.renderer.render(this.sceneWorkspace.scene, [cam]);
+    }
+
+    this.frameId++;
+    this.fpsFrames++;
+    if (now - this.lastFpsTime >= 500) {
+      this.currentFps = Math.round((this.fpsFrames * 1000) / (now - this.lastFpsTime));
+      this.fpsFrames = 0;
+      this.lastFpsTime = now;
+      if (this.dom.statusEl) {
+        this.dom.statusEl.textContent = `${this._statusMessage} | FPS: ${this.currentFps}`;
+      }
+    }
+
+    this.rafId = requestAnimationFrame(this._tick);
+  };
+
+  async dispose() {
+    this.running = false;
+    if (this.rafId) cancelAnimationFrame(this.rafId);
+    window.removeEventListener('keydown', this._onKeyDown);
+    window.removeEventListener('resize', this._onResize);
+    if (this.pieSession) await this.stopPlay();
+    if (this.activeResourceEditor) await this.closeResourceEditor();
+    this.sceneWorkspace?.dispose();
+    this.cameraCtrl?.dispose();
+    this.renderer?.dispose();
+    this.resources?.dispose();
+    this.engineUniformBuffer?.destroy();
+  }
+}

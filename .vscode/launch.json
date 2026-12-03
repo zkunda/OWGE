@@ -2,13 +2,13 @@
   "version": "0.2.0",
   "compounds": [
     {
-      "name": "Main + renderer",
-      "configurations": ["Main", "Renderer"],
+      "name": "LastDance (Main + renderer)",
+      "configurations": ["Main (LastDance)", "Renderer"],
       "stopAll": true
     },
     {
-      "name": "LastDance (Main + renderer)",
-      "configurations": ["Main (LastDance)", "Renderer"],
+      "name": "LastDance Editor (Main + renderer)",
+      "configurations": ["Main (LastDance Editor)", "Renderer"],
       "stopAll": true
     }
   ],
@@ -21,19 +21,6 @@
       "webRoot": "${workspaceFolder}"
     },
     {
-      "name": "Main",
-      "type": "node",
-      "request": "launch",
-      "cwd": "${workspaceFolder}",
-      "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron",
-      "windows": {
-        "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron.cmd"
-      },
-      "args": [".", "--remote-debugging-port=9222"],
-      "outputCapture": "std",
-      "console": "integratedTerminal"
-    },
-    {
       "name": "Main (LastDance)",
       "type": "node",
       "request": "launch",
@@ -43,6 +30,19 @@
         "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron.cmd"
       },
       "args": [".", "--lastdance", "--remote-debugging-port=9222"],
+      "outputCapture": "std",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Main (LastDance Editor)",
+      "type": "node",
+      "request": "launch",
+      "cwd": "${workspaceFolder}",
+      "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron",
+      "windows": {
+        "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron.cmd"
+      },
+      "args": [".", "--lastdance-editor", "--remote-debugging-port=9222"],
       "outputCapture": "std",
       "console": "integratedTerminal"
     }

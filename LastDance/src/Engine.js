@@ -13,7 +13,6 @@ import { Camera } from './scene/Camera.js';
 import { RenderTarget } from './render/RenderTarget.js';
 import { ResourceManager, DefaultPBRShader, createBoxMesh } from './resource/ResourceManager.js';
 import { DeferredRenderer } from './render/DeferredRenderer.js';
-import { AnimationPlayer } from './scene/AnimationPlayer.js';
 import { Quat } from './math/Math.js';
 
 const PulseStripeShader = {
@@ -179,6 +178,7 @@ export class Engine {
     this.autoReparent = false;
     this.lastAutoReparentTime = 0;
     this.animPaused = false;
+    this._keys = new Set();
   }
 
   async init() {
@@ -565,6 +565,241 @@ export class Engine {
       this.pitch = 0.36;
       this.yaw = 0.55;
     }
+
+    // === Scene 4：Crashcat 碰撞与 KCC 角色控制器测试场景（按需懒加载可选模块） ===
+    await this._buildKccDemoScene({ boxMesh, floorMat, armAMat, armBMat, goldMat, pillarMat, cargoMat });
+  }
+
+  async _buildKccDemoScene({ boxMesh, floorMat, armAMat, armBMat, goldMat, pillarMat, cargoMat }) {
+    const [crashcat, { PhysicsSync }, { Lines3D }] = await Promise.all([
+      import('./thirdparty/crashcat.js'),
+      import('./scene/PhysicsSync.js'),
+      import('./scene/Lines3D.js'),
+    ]);
+
+    crashcat.registerAll();
+
+    const kccScene = await this.createScene({ name: 'Crashcat_KCC_Sandbox', maxPages: 128 });
+    kccScene.dirLight.direction = [-0.45, -0.82, -0.38];
+    kccScene.dirLight.color = [1.0, 0.96, 0.90];
+    kccScene.dirLight.intensity = 3.1;
+    kccScene.dirLight.shadowExtent = 18;
+    kccScene.ambient = { color: [0.24, 0.28, 0.36], intensity: 0.78 };
+
+    kccScene.addPointLight({
+      nodeId: INVALID_ID,
+      localOffset: [-6, 5.0, 4],
+      color: [0.35, 0.8, 1.0],
+      intensity: 14.0,
+      radius: 18.0,
+    });
+    kccScene.addPointLight({
+      nodeId: INVALID_ID,
+      localOffset: [6, 5.0, -5],
+      color: [1.0, 0.62, 0.32],
+      intensity: 14.0,
+      radius: 18.0,
+    });
+
+    // Crashcat World 配置（两级层：Static 与 Moving）
+    const worldSettings = crashcat.createWorldSettings();
+    const bpMoving = crashcat.addBroadphaseLayer(worldSettings);
+    const bpStatic = crashcat.addBroadphaseLayer(worldSettings);
+    const objMoving = crashcat.addObjectLayer(worldSettings, bpMoving);
+    const objStatic = crashcat.addObjectLayer(worldSettings, bpStatic);
+    crashcat.enableCollision(worldSettings, objMoving, objStatic);
+    crashcat.enableCollision(worldSettings, objMoving, objMoving);
+    worldSettings.gravity = [0, -9.81, 0];
+
+    const world = crashcat.createWorld(worldSettings);
+    const sync = new PhysicsSync(kccScene, world);
+    const staticBodies = [];
+
+    const addStaticBox = ({ pos, size, rot = [0, 0, 0, 1], material = pillarMat, castShadow = true }) => {
+      const nodeId = kccScene.createMeshNode({
+        mesh: boxMesh,
+        material,
+        pos,
+        rot,
+        scale: size,
+        castShadow,
+      });
+      const body = crashcat.rigidBody.create(world, {
+        motionType: crashcat.MotionType.STATIC,
+        shape: crashcat.box.create({ halfExtents: [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5] }),
+        objectLayer: objStatic,
+        position: pos,
+        quaternion: rot,
+      });
+      sync.bindBody(nodeId, body);
+      staticBodies.push(body);
+      return { nodeId, body };
+    };
+
+    // 1. 地面
+    addStaticBox({ pos: [0, -0.25, 0], size: [34, 0.5, 34], material: floorMat, castShadow: false });
+
+    // 2. 四级台阶（每级高 0.30m，测试 KCC 自动跨台阶 walkStairs）
+    for (let i = 0; i < 4; i++) {
+      const h = (i + 1) * 0.3;
+      addStaticBox({
+        pos: [4.0 + i * 0.85, h * 0.5, 0],
+        size: [0.85, h, 3.6],
+        material: pillarMat,
+      });
+    }
+
+    // 3. 高台（高 1.2m，衔接台阶与斜坡）
+    addStaticBox({ pos: [9.4, 0.6, 0], size: [5.2, 1.2, 5.2], material: armBMat });
+
+    // 4. 可行走缓坡（约 22°，测试爬坡与 stickToFloor 下坡贴地）
+    const gentleSlopeRot = Quat.fromEulerXYZ(new Float32Array(4), 0.38, 0, 0);
+    addStaticBox({ pos: [9.4, 0.45, 4.35], size: [3.4, 0.35, 3.8], rot: Array.from(gentleSlopeRot), material: goldMat });
+
+    // 5. 过陡斜坡（约 62°，超过 maxSlopeAngle 测试滑落阻挡）
+    const steepSlopeRot = Quat.fromEulerXYZ(new Float32Array(4), -1.08, 0, 0);
+    addStaticBox({ pos: [9.4, 0.9, -3.55], size: [3.2, 0.35, 2.8], rot: Array.from(steepSlopeRot), material: armAMat });
+
+    // 6. 围墙、柱子与可跳上的低箱子
+    addStaticBox({ pos: [-5.0, 1.2, -3.0], size: [1.0, 2.4, 6.0], material: pillarMat });
+    addStaticBox({ pos: [-2.0, 1.2, -6.0], size: [6.0, 2.4, 1.0], material: pillarMat });
+    addStaticBox({ pos: [-3.2, 0.4, 3.2], size: [1.8, 0.8, 1.8], material: armAMat });
+    addStaticBox({ pos: [-5.6, 0.75, 3.2], size: [1.8, 1.5, 1.8], material: goldMat });
+    addStaticBox({ pos: [0.0, 1.0, 6.2], size: [1.4, 2.0, 1.4], material: armBMat });
+
+    // 7. 门廊横梁（底面 y = 1.95，高 1.6m 胶囊体刚好可穿过）
+    addStaticBox({ pos: [-2.5, 2.2, 0.0], size: [3.2, 0.5, 1.2], material: cargoMat });
+
+    // 8. 水平往复移动的 Kinematic 平台（测试站立跟随移动平台）
+    const kinInitPos = [0, 0.35, -3.5];
+    const kinPlatformNode = kccScene.createMeshNode({
+      mesh: boxMesh,
+      material: cargoMat,
+      pos: kinInitPos,
+      scale: [3.0, 0.35, 2.6],
+    });
+    const kinPlatformBody = crashcat.rigidBody.create(world, {
+      motionType: crashcat.MotionType.KINEMATIC,
+      shape: crashcat.box.create({ halfExtents: [1.5, 0.175, 1.3] }),
+      objectLayer: objMoving,
+      position: kinInitPos,
+    });
+    sync.bindBody(kinPlatformNode, kinPlatformBody);
+
+    // 9. 角色节点（复用已加载的 Player_Child.glb，无资产时回退为 Box 替身）
+    const spawnPos = [0, 0.05, 0];
+    let playerNodeId;
+    let playerAnim = null;
+    let idleClipName = null;
+    let runClipName = null;
+    if (this.demo.glbAsset) {
+      const animNames = this.demo.glbAsset.allAnimationNames || [];
+      idleClipName = animNames.find((n) => n === 'Wait_Normal' || n === 'Wait') || animNames.find((n) => n.startsWith('Wait_')) || animNames[0] || null;
+      runClipName = animNames.find((n) => n === 'Move_Dash') || animNames.find((n) => n.startsWith('Move_')) || idleClipName;
+
+      playerAnim = kccScene.animations.instantiateGLB(this.demo.glbAsset, {
+        pos: spawnPos,
+        scale: [1.35, 1.35, 1.35],
+        animIndex: 0,
+        loop: true,
+        castShadow: true,
+        fallbackMaterial: floorMat,
+      });
+      if (idleClipName) {
+        playerAnim.setClipAsync(idleClipName, { loop: true });
+      }
+      playerNodeId = playerAnim.rootNodeId;
+    } else {
+      playerNodeId = kccScene.createNode({ pos: spawnPos });
+      kccScene.createMeshNode({
+        parentId: playerNodeId,
+        mesh: boxMesh,
+        material: armBMat,
+        pos: [0, 0.775, 0],
+        scale: [0.6, 1.55, 0.6],
+      });
+    }
+
+    // 10. Crashcat KCC 角色控制器（shapeOffset 抬高半个身高，使 character.position 精确对齐脚底）
+    const kccRadius = 0.35;
+    const kccHalfCylinder = 0.45; // 总高 = 2*0.45 + 2*0.35 = 1.60m
+    const kccShapeOffset = [0, kccHalfCylinder + kccRadius, 0];
+    const kccShape = crashcat.capsule.create({
+      halfHeightOfCylinder: kccHalfCylinder,
+      radius: kccRadius,
+    });
+    const character = crashcat.kcc.create(
+      {
+        shape: kccShape,
+        shapeOffset: kccShapeOffset,
+        maxSlopeAngle: (45 * Math.PI) / 180,
+        enhancedInternalEdgeRemoval: true,
+        innerRigidBody: { shape: kccShape, objectLayer: objMoving },
+      },
+      spawnPos,
+      [0, 0, 0, 1]
+    );
+    crashcat.kcc.add(world, character);
+    sync.bindKCC(playerNodeId, character, { syncRotation: false });
+
+    const kccUpdateSettings = crashcat.kcc.createDefaultUpdateSettings();
+    const kccFilter = crashcat.filter.create(world.settings.layers);
+
+    // 11. 通用 Lines3D 线框调试（动静分离：静态盒只上传 1 次，动态体/KCC 按需每帧更新）
+    const staticDebugLines = await new Lines3D(this.gpu, {
+      label: 'KCC_StaticCollisionLines',
+      depthTest: true,
+    }).init();
+    kccScene.addForwardRenderable(staticDebugLines);
+
+    // 合并所有静态碰撞盒线框一次性上传
+    const mergedVerts = [];
+    const mergedCols = [];
+    for (const b of staticBodies) {
+      const dbg = crashcat.debug.body(b, { color: [0.25, 0.85, 0.95] });
+      for (let i = 0; i < dbg.vertices.length; i++) mergedVerts.push(dbg.vertices[i]);
+      for (let i = 0; i < dbg.colors.length; i++) mergedCols.push(dbg.colors[i]);
+    }
+    staticDebugLines.setLines(new Float32Array(mergedVerts), new Float32Array(mergedCols));
+
+    const dynamicDebugLines = await new Lines3D(this.gpu, {
+      label: 'KCC_DynamicCollisionLines',
+      depthTest: false, // 默认透视叠加，方便观察胶囊体贴地与穿模边界
+    }).init();
+    kccScene.addForwardRenderable(dynamicDebugLines);
+
+    this.demo.kccScene = kccScene;
+    this.demo.kcc = {
+      crashcat,
+      world,
+      sync,
+      character,
+      kccUpdateSettings,
+      kccFilter,
+      playerNodeId,
+      playerAnim,
+      idleClipName,
+      runClipName,
+      currentAnimState: 'idle',
+      kinPlatformNode,
+      kinPlatformBody,
+      staticDebugLines,
+      dynamicDebugLines,
+      debugVisible: true,
+      velY: 0,
+      facingYaw: 0,
+      spawnPos,
+      jumpRequested: false,
+      tmpComPos: [0, 0, 0],
+      tmpComQuat: [0, 0, 0, 1],
+      tmpRmVel: new Float32Array(3),
+    };
+
+    // 默认切到第 4 个测试场景，方便启动后直接体验 WASD + Space
+    this.setActiveScene(kccScene);
+    this.distance = 10.5;
+    this.pitch = 0.42;
+    this.yaw = 0.45;
   }
 
   _layoutStressCharacters() {
@@ -590,13 +825,13 @@ export class Engine {
     const d = this.demo;
     if (!d.stressScene || !d.glbAsset) return;
     const clamped = Math.max(1, Math.min(64, targetCount | 0));
-    const totalAnims = Math.max(1, d.glbAsset.animations.length);
+    const totalAnims = Math.max(1, d.glbAsset.allAnimationNames?.length || d.glbAsset.animations.length);
     const stride = Math.max(1, Math.floor(totalAnims / Math.max(1, clamped)));
 
     while (d.animPlayers.length < clamped) {
       const idx = d.animPlayers.length;
       const animIdx = (d.animBatchOffset + idx * stride + 1) % totalAnims;
-      const player = AnimationPlayer.instantiateGLB(d.stressScene, d.glbAsset, {
+      const player = d.stressScene.animations.instantiateGLB(d.glbAsset, {
         pos: [0, 0, 0],
         scale: [1.45, 1.45, 1.45],
         animIndex: animIdx,
@@ -606,6 +841,10 @@ export class Engine {
         castShadow: true,
         fallbackMaterial: d.floorMat,
       });
+      player.playing = !this.animPaused;
+      if (!player.currentClip) {
+        player.setClipAsync(animIdx, { time: (idx * 0.37) % 2.0, loop: true });
+      }
       d.animPlayers.push(player);
     }
 
@@ -621,12 +860,11 @@ export class Engine {
   cycleStressAnimations(step = 16) {
     const d = this.demo;
     if (!d.glbAsset || d.animPlayers.length === 0) return;
-    const totalAnims = Math.max(1, d.glbAsset.animations.length);
+    const totalAnims = Math.max(1, d.glbAsset.allAnimationNames?.length || d.glbAsset.animations.length);
     d.animBatchOffset = (d.animBatchOffset + step) % totalAnims;
     for (let i = 0; i < d.animPlayers.length; i++) {
       const animIdx = (d.animBatchOffset + i) % totalAnims;
-      d.animPlayers[i].setClip(animIdx, { time: (i * 0.17) % 1.0 });
-      d.animPlayers[i].update(0);
+      d.animPlayers[i].setClipAsync(animIdx, { time: (i * 0.17) % 1.0, blendDuration: 0.25 });
     }
     this._updateHud();
   }
@@ -671,6 +909,48 @@ export class Engine {
     }, { passive: false });
 
     window.addEventListener('keydown', (e) => {
+      const code = e.code;
+      this._keys.add(code);
+
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        this.switchScene();
+        return;
+      }
+
+      // Scene 4（Crashcat KCC）专属按键，避免 W/A/S/D/Space/R 与其他场景快捷键冲突
+      if (this.activeScene === this.demo.kccScene && this.demo.kcc) {
+        const k = this.demo.kcc;
+        if (code === 'Space') {
+          e.preventDefault();
+          k.jumpRequested = true;
+          return;
+        }
+        if (code === 'KeyW' || code === 'KeyA' || code === 'KeyS' || code === 'KeyD' ||
+            code === 'ArrowUp' || code === 'ArrowDown' || code === 'ArrowLeft' || code === 'ArrowRight') {
+          return;
+        }
+        if (e.key === 'v' || e.key === 'V') {
+          k.debugVisible = !k.debugVisible;
+          k.staticDebugLines.visible = k.debugVisible;
+          k.dynamicDebugLines.visible = k.debugVisible;
+          this._updateHud();
+          return;
+        }
+        if (e.key === 'x' || e.key === 'X') {
+          k.dynamicDebugLines.depthTest = !k.dynamicDebugLines.depthTest;
+          this._updateHud();
+          return;
+        }
+        if (e.key === 'r' || e.key === 'R') {
+          k.crashcat.kcc.setPosition(k.world, k.character, [...k.spawnPos]);
+          k.velY = 0;
+          k.sync.syncToScene();
+          this._updateHud();
+          return;
+        }
+      }
+
       if (e.key === 'r' || e.key === 'R') {
         this.cycleReparent();
       } else if (e.key === 'a' || e.key === 'A') {
@@ -689,11 +969,21 @@ export class Engine {
         this._setStressCharacterCount(this.demo.animPlayers.length - 4);
       } else if (e.key === ' ') {
         this.animPaused = !this.animPaused;
+        for (const p of this.demo.animPlayers || []) {
+          p.playing = !this.animPaused;
+        }
         this._updateHud();
       } else if (e.key >= '0' && e.key <= '4') {
         this.renderer.debugMode = Number(e.key);
         this._updateHud();
       }
+    });
+
+    window.addEventListener('keyup', (e) => {
+      this._keys.delete(e.code);
+    });
+    window.addEventListener('blur', () => {
+      this._keys.clear();
     });
 
     window.addEventListener('resize', () => {
@@ -753,23 +1043,160 @@ export class Engine {
         });
       }
     } else if (this.activeScene === d.stressScene) {
-      const players = d.animPlayers;
-      const dt = this.animPaused ? 0 : deltaSec;
-      const t0 = performance.now();
-      for (let i = 0; i < players.length; i++) {
-        if (dt !== 0) {
-          players[i].update(dt);
+      // GPUAnimationSystem 在 Scene.encodeUpdate 中全 GPU 并行采样与 FK，主线程零骨骼矩阵拷贝
+      d.animCpuMs = 0;
+    } else if (this.activeScene === d.kccScene && d.kcc) {
+      this._updateKccScene(timeSec, deltaSec);
+    }
+  }
+
+  _updateKccScene(timeSec, deltaSec) {
+    const k = this.demo.kcc;
+    const { crashcat, world, sync, character, kccUpdateSettings, kccFilter } = k;
+    const dt = Math.min(deltaSec, 1 / 20);
+    if (dt <= 0) return;
+
+    // 1. 驱动水平往复移动平台（Scene -> Kinematic Body）
+    const platX = Math.sin(timeSec * 1.1) * 3.2;
+    this.demo.kccScene.setLocalTransform(k.kinPlatformNode, { pos: [platX, 0.35, -3.5] });
+    sync.syncToPhysics(dt);
+    crashcat.updateWorld(world, undefined, dt);
+
+    // 2. 相机相对方向 WASD / 方向键输入
+    let inputForward = 0;
+    let inputRight = 0;
+    if (this._keys.has('KeyW') || this._keys.has('ArrowUp')) inputForward += 1;
+    if (this._keys.has('KeyS') || this._keys.has('ArrowDown')) inputForward -= 1;
+    if (this._keys.has('KeyD') || this._keys.has('ArrowRight')) inputRight += 1;
+    if (this._keys.has('KeyA') || this._keys.has('ArrowLeft')) inputRight -= 1;
+
+    const len = Math.hypot(inputForward, inputRight);
+    if (len > 0) {
+      inputForward /= len;
+      inputRight /= len;
+    }
+
+    // Orbit 相机从 target 指向 eye 的水平向量为 (sin(yaw), cos(yaw))，故相机前向为 (-sin(yaw), -cos(yaw))
+    const fwdX = -Math.sin(this.yaw);
+    const fwdZ = -Math.cos(this.yaw);
+    const rightX = Math.cos(this.yaw);
+    const rightZ = -Math.sin(this.yaw);
+
+    // 2.1 先更新状态切换与朝向，再推进动画并提取同帧 Root Motion 速度（与 GPU 蒙皮严格帧同步）
+    if (k.playerAnim && k.idleClipName && k.runClipName && k.idleClipName !== k.runClipName) {
+      const nextState = len > 0.01 ? 'run' : 'idle';
+      if (nextState !== k.currentAnimState) {
+        k.currentAnimState = nextState;
+        k.playerAnim.setClipAsync(nextState === 'run' ? k.runClipName : k.idleClipName, {
+          blendDuration: 0.18,
+          loop: true,
+        });
+      }
+    }
+    if (len > 0.01) {
+      const targetYaw = Math.atan2(fwdX * inputForward + rightX * inputRight, fwdZ * inputForward + rightZ * inputRight);
+      let diff = targetYaw - k.facingYaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      k.facingYaw += diff * Math.min(1, dt * 12);
+      this.demo.kccScene.setLocalTransform(k.playerNodeId, {
+        rot: Quat.fromEulerXYZ(this._qTmp, 0, k.facingYaw, 0),
+      });
+    }
+
+    let useRootMotion = false;
+    let rmGravity = true;
+    let rmMode = 'NONE';
+    if (k.playerAnim) {
+      k.playerAnim.advance(dt);
+      const rm = k.playerAnim.getRootMotionDelta();
+      if (rm.active && k.playerAnim.computeRootMotionVelocity(k.tmpRmVel)) {
+        useRootMotion = true;
+        rmGravity = rm.useGravity;
+        rmMode = rm.mode;
+        if (Math.abs(rm.yaw) > 1e-6) {
+          k.facingYaw += rm.yaw;
+          this.demo.kccScene.setLocalTransform(k.playerNodeId, {
+            rot: Quat.fromEulerXYZ(this._qTmp, 0, k.facingYaw, 0),
+          });
         }
       }
-      if (dt !== 0) {
-        d.animCpuMs = performance.now() - t0;
+    }
+
+    let moveX = 0;
+    let moveZ = 0;
+    if (useRootMotion) {
+      moveX = k.tmpRmVel[0];
+      moveZ = k.tmpRmVel[2];
+    } else {
+      const speed = (this._keys.has('ShiftLeft') || this._keys.has('ShiftRight')) ? 8.5 : 5.2;
+      moveX = (fwdX * inputForward + rightX * inputRight) * speed;
+      moveZ = (fwdZ * inputForward + rightZ * inputRight) * speed;
+    }
+
+    // 3. 重力与跳跃（含移动平台速度叠加；FULL_3D 且关闭重力时直接采用 Root Motion Y 速度）
+    const onGround = character.ground.state === crashcat.kcc.GroundState.ON_GROUND;
+    if (useRootMotion && rmMode === 'FULL_3D' && !rmGravity) {
+      k.velY = k.tmpRmVel[1];
+    } else if (onGround) {
+      if (k.jumpRequested) {
+        k.velY = 8.4;
+      } else {
+        k.velY = Math.min(0, character.ground.velocity[1]);
       }
+      // 站在移动平台上时继承平台水平速度
+      moveX += character.ground.velocity[0];
+      moveZ += character.ground.velocity[2];
+    } else {
+      k.velY = Math.max(-28.0, k.velY - 22.0 * dt);
+    }
+    k.jumpRequested = false;
+
+    const kccGravity = (useRootMotion && rmMode === 'FULL_3D' && !rmGravity) ? [0, 0, 0] : [0, -22.0, 0];
+    character.linearVelocity = [moveX, k.velY, moveZ];
+    crashcat.kcc.update(world, character, dt, kccGravity, kccUpdateSettings, undefined, kccFilter);
+
+    // 掉出地板边界自动复位
+    if (character.position[1] < -10) {
+      crashcat.kcc.setPosition(world, character, [...k.spawnPos]);
+      k.velY = 0;
+    }
+
+    // 4. 同步 KCC 位置至 SceneNode
+    sync.syncToScene();
+
+    // 5. 动态调试线框（仅开启时更新 KCC 胶囊体与移动平台，静态盒零重建）
+    if (k.debugVisible) {
+      crashcat.kcc.getCenterOfMassTransform(character, k.tmpComPos, k.tmpComQuat);
+      const kccColor = onGround ? [0.2, 1.0, 0.45] : [1.0, 0.75, 0.2];
+      const capDbg = crashcat.debug.shape(character.shape, k.tmpComPos, k.tmpComQuat, { color: kccColor });
+      const platDbg = crashcat.debug.body(k.kinPlatformBody, { color: [1.0, 0.45, 0.9] });
+
+      const vTotal = new Float32Array(capDbg.vertices.length + platDbg.vertices.length);
+      vTotal.set(capDbg.vertices, 0);
+      vTotal.set(platDbg.vertices, capDbg.vertices.length);
+
+      const cTotal = new Float32Array(capDbg.colors.length + platDbg.colors.length);
+      cTotal.set(capDbg.colors, 0);
+      cTotal.set(platDbg.colors, capDbg.colors.length);
+
+      k.dynamicDebugLines.setLines(vTotal, cTotal, capDbg.numLines + platDbg.numLines);
     }
   }
 
   _updateCameras(timeSec) {
     const cosP = Math.cos(this.pitch);
     const t = this.mainCamera.targetPos;
+    if (this.activeScene === this.demo.kccScene && this.demo.kcc) {
+      const p = this.demo.kcc.character.position;
+      t[0] = p[0];
+      t[1] = p[1] + 1.15;
+      t[2] = p[2];
+    } else {
+      t[0] = 0;
+      t[1] = 1.5;
+      t[2] = 0;
+    }
     this.mainCamera.setLookAt(
       [
         t[0] + this.distance * cosP * Math.sin(this.yaw),
@@ -782,10 +1209,18 @@ export class Engine {
 
     if (this.enablePipCamera && this.pipCamera) {
       const ang = timeSec * 0.35;
-      this.pipCamera.setLookAt(
-        [Math.cos(ang) * 9.0, 12.5, Math.sin(ang) * 9.0],
-        [0, 1.0, 0]
-      );
+      if (this.activeScene === this.demo.kccScene && this.demo.kcc) {
+        const p = this.demo.kcc.character.position;
+        this.pipCamera.setLookAt(
+          [p[0] + Math.cos(ang) * 7.5, p[1] + 11.0, p[2] + Math.sin(ang) * 7.5],
+          [p[0], p[1] + 0.8, p[2]]
+        );
+      } else {
+        this.pipCamera.setLookAt(
+          [Math.cos(ang) * 9.0, 12.5, Math.sin(ang) * 9.0],
+          [0, 1.0, 0]
+        );
+      }
       this.pipCamera.updateMatrices(this.pipRenderTarget.width / this.pipRenderTarget.height);
     }
   }
@@ -840,10 +1275,18 @@ export class Engine {
     } else if (this.activeScene === d.stressScene) {
       const charCount = d.animPlayers.length;
       const boneCount = charCount > 0 ? d.animPlayers[0].boneCount * charCount : 0;
-      const totalAnims = d.glbAsset?.animations?.length ?? 0;
+      const totalAnims = d.glbAsset?.allAnimationNames?.length ?? d.glbAsset?.animations?.length ?? 0;
+      const bakedClips = this.resources.animationClips.filter(Boolean).length;
       const texMB = (this.resources.gpuTextureBytes / (1024 * 1024)).toFixed(1);
       extraLine =
-        `GLB Stress: ${charCount} chars (${boneCount} bones) | Clips: ${totalAnims} (offset=${d.animBatchOffset}) | AnimCPU: ${d.animCpuMs.toFixed(2)}ms | Load: ${Math.round(d.glbLoadMs)}ms | TexVRAM: ${texMB}MB\n`;
+        `GPU Anim: ${charCount} chars (${boneCount} bones) | Clips: ${bakedClips}/${totalAnims} baked (offset=${d.animBatchOffset}) | AnimCPU: ${d.animCpuMs.toFixed(2)}ms | Load: ${Math.round(d.glbLoadMs)}ms | TexVRAM: ${texMB}MB\n`;
+    } else if (this.activeScene === d.kccScene && d.kcc) {
+      const k = d.kcc;
+      const p = k.character.position;
+      const groundNames = ['ON_GROUND', 'ON_STEEP_GROUND', 'NOT_SUPPORTED', 'IN_AIR'];
+      const gName = groundNames[k.character.ground.state] ?? String(k.character.ground.state);
+      extraLine =
+        `Crashcat KCC: Pos=(${p[0].toFixed(2)}, ${p[1].toFixed(2)}, ${p[2].toFixed(2)}) | Ground=${gName} | VelY=${k.velY.toFixed(1)} | Wireframe[V]=${k.debugVisible ? 'ON' : 'OFF'} | XRay[X]=${k.dynamicDebugLines.depthTest ? 'OFF' : 'ON'}\n`;
     } else {
       extraLine = `OrbitArena: ${d.ringNodes?.length ?? 0} orbiting satellites with local moons\n`;
     }
@@ -859,9 +1302,11 @@ export class Engine {
       vfsInfo = `PakVFS(${m.pakCount} paks, ${m.totalFiles} files, idbHits=${m.cacheHits})`;
     }
 
-    const controlsLine = this.activeScene === d.stressScene
-      ? `Controls: Drag=Orbit | Wheel=Zoom | [S]=SwitchScene | [N]=NextAnims | [+]/[-]=Chars(${d.animPlayers.length}) | [Space]=Pause | [P]=PIP | [0-4]=Debug`
-      : `Controls: Drag=Orbit | Wheel=Zoom | [S]=SwitchScene | [P]=TogglePIP | [R]=Reparent | [A]=AutoReparent | [0-4]=Debug`;
+    const controlsLine = this.activeScene === d.kccScene
+      ? `Controls: [WASD/Arrows]=Move | [Shift]=Sprint | [Space]=Jump | [V]=Wireframe | [X]=XRay | [R]=Reset | [Tab]=SwitchScene | [P]=PIP | [0-4]=Debug`
+      : this.activeScene === d.stressScene
+      ? `Controls: Drag=Orbit | Wheel=Zoom | [Tab/S]=SwitchScene | [N]=NextAnims | [+]/[-]=Chars(${d.animPlayers.length}) | [Space]=Pause | [P]=PIP | [0-4]=Debug`
+      : `Controls: Drag=Orbit | Wheel=Zoom | [Tab/S]=SwitchScene | [P]=TogglePIP | [R]=Reparent | [A]=AutoReparent | [0-4]=Debug`;
 
     this.hudEl.textContent =
       `LastDance Engine [Scene ${this.activeSceneIdx + 1}/${this.scenes.length}: ${this.activeScene.name}]\n` +
@@ -886,6 +1331,13 @@ export class Engine {
       p.dispose();
     }
     this.demo.animPlayers = [];
+    if (this.demo.kcc) {
+      this.demo.kcc.playerAnim?.dispose();
+      this.demo.kcc.staticDebugLines?.dispose();
+      this.demo.kcc.dynamicDebugLines?.dispose();
+      this.demo.kcc.sync?.clear();
+      this.demo.kcc = null;
+    }
     for (const scene of this.scenes) {
       scene.dispose();
     }

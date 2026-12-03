@@ -2,7 +2,12 @@
  * ResourceManager：管理跨场景共享的网格与材质资产（DrawBucket 按 Scene 独立管理）。
  */
 
-import { MaterialDataSchema, SkeletonBoneMetaSchema } from '../rhi/StructSchema.js';
+import {
+  MaterialDataSchema,
+  SkeletonBoneMetaSchema,
+  LocalBonePoseSchema,
+  ClipMetaSchema,
+} from '../rhi/StructSchema.js';
 import { getSharedLayouts } from '../rhi/SharedLayouts.js';
 import { PagedSlabAllocator } from '../rhi/PagedSlabAllocator.js';
 import { VirtualFileSystem, MemoryFileSystem, normalizeLogicalPath } from './VirtualFileSystem.js';
@@ -13,6 +18,189 @@ import { parseGLB } from './GLBParser.js';
 import { ShaderAssembler } from '../render/ShaderAssembler.js';
 
 const INVALID_ID = 0xFFFFFFFF;
+const CLIP_BLOCK_ALIGN = 256; // 256 poses = 12 KB 量子对齐（见 AnimationSystem.md 2.2 节）
+
+/**
+ * 连续 Arena 空闲块合并分配器（用于 sharedClipPosesBuffer 帧表显存管理）
+ */
+class ClipPoseArenaAllocator {
+  constructor(initialPoses = 65536) {
+    const cap = Math.max(CLIP_BLOCK_ALIGN, Math.ceil(initialPoses / CLIP_BLOCK_ALIGN) * CLIP_BLOCK_ALIGN);
+    this.totalCapacityPoses = cap;
+    this.allocatedPoses = 0;
+    /** @type {Array<{ offset: number, count: number }>} 按 offset 升序维护 */
+    this.freeBlocks = [{ offset: 0, count: cap }];
+  }
+
+  alloc(poseCount) {
+    const aligned = Math.max(CLIP_BLOCK_ALIGN, Math.ceil(poseCount / CLIP_BLOCK_ALIGN) * CLIP_BLOCK_ALIGN);
+    for (let i = 0; i < this.freeBlocks.length; i++) {
+      const blk = this.freeBlocks[i];
+      if (blk.count >= aligned) {
+        const offset = blk.offset;
+        blk.offset += aligned;
+        blk.count -= aligned;
+        if (blk.count === 0) this.freeBlocks.splice(i, 1);
+        this.allocatedPoses += aligned;
+        return { offset, alignedPoses: aligned, expanded: false };
+      }
+    }
+
+    const prevCap = this.totalCapacityPoses;
+    let nextCap = prevCap * 2;
+    while (nextCap - prevCap < aligned) {
+      nextCap *= 2;
+    }
+    this.totalCapacityPoses = nextCap;
+    const tail = this.freeBlocks[this.freeBlocks.length - 1];
+    if (tail && tail.offset + tail.count === prevCap) {
+      tail.count += (nextCap - prevCap);
+    } else {
+      this.freeBlocks.push({ offset: prevCap, count: nextCap - prevCap });
+    }
+
+    const res = this.alloc(aligned);
+    return { ...res, expanded: true };
+  }
+
+  free(offset, alignedPoses) {
+    if (offset < 0 || alignedPoses <= 0) return;
+    this.allocatedPoses = Math.max(0, this.allocatedPoses - alignedPoses);
+    let insertIdx = 0;
+    while (insertIdx < this.freeBlocks.length && this.freeBlocks[insertIdx].offset < offset) {
+      insertIdx++;
+    }
+    this.freeBlocks.splice(insertIdx, 0, { offset, count: alignedPoses });
+    // 向后合并
+    if (insertIdx + 1 < this.freeBlocks.length) {
+      const cur = this.freeBlocks[insertIdx];
+      const next = this.freeBlocks[insertIdx + 1];
+      if (cur.offset + cur.count === next.offset) {
+        cur.count += next.count;
+        this.freeBlocks.splice(insertIdx + 1, 1);
+      }
+    }
+    // 向前合并
+    if (insertIdx > 0) {
+      const prev = this.freeBlocks[insertIdx - 1];
+      const cur = this.freeBlocks[insertIdx];
+      if (prev.offset + prev.count === cur.offset) {
+        prev.count += cur.count;
+        this.freeBlocks.splice(insertIdx, 1);
+      }
+    }
+  }
+}
+
+function findKeyIndex(times, t) {
+  const n = times.length;
+  if (n <= 1 || t <= times[0]) return 0;
+  if (t >= times[n - 1]) return n - 1;
+  let lo = 0;
+  let hi = n - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (times[mid] <= t) lo = mid;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function slerpInto(out, outOff, values, off0, off1, alpha) {
+  let ax = values[off0 + 0], ay = values[off0 + 1], az = values[off0 + 2], aw = values[off0 + 3];
+  let bx = values[off1 + 0], by = values[off1 + 1], bz = values[off1 + 2], bw = values[off1 + 3];
+  let dot = ax * bx + ay * by + az * bz + aw * bw;
+  if (dot < 0) {
+    dot = -dot;
+    bx = -bx; by = -by; bz = -bz; bw = -bw;
+  }
+  let s0, s1;
+  if (dot > 0.9995) {
+    s0 = 1.0 - alpha;
+    s1 = alpha;
+  } else {
+    const omega = Math.acos(Math.min(1.0, dot));
+    const invSin = 1.0 / Math.sin(omega);
+    s0 = Math.sin((1.0 - alpha) * omega) * invSin;
+    s1 = Math.sin(alpha * omega) * invSin;
+  }
+  const rx = s0 * ax + s1 * bx;
+  const ry = s0 * ay + s1 * by;
+  const rz = s0 * az + s1 * bz;
+  const rw = s0 * aw + s1 * bw;
+  const invLen = 1.0 / (Math.hypot(rx, ry, rz, rw) || 1.0);
+  out[outOff + 0] = rx * invLen;
+  out[outOff + 1] = ry * invLen;
+  out[outOff + 2] = rz * invLen;
+  out[outOff + 3] = rw * invLen;
+}
+
+const VALID_ROOT_MOTION_MODES = new Set(['NONE', 'XZ_ONLY', 'XZ_YAW', 'FULL_3D']);
+
+function resolveClipRootMotionConfig(glbAnim, skeleton, {
+  rootMotionMode = null,
+  rootBone = null,
+  useGravity = undefined,
+} = {}) {
+  const rawCfg = glbAnim?.extras?.rootMotion ?? glbAnim?.userData?.rootMotion ?? null;
+
+  let mode = 'NONE';
+  if (rootMotionMode !== null && rootMotionMode !== undefined) {
+    mode = VALID_ROOT_MOTION_MODES.has(rootMotionMode) ? rootMotionMode : 'NONE';
+  } else if (rawCfg && typeof rawCfg === 'object') {
+    if (rawCfg.enabled === false) {
+      mode = 'NONE';
+    } else if (typeof rawCfg.mode === 'string' && VALID_ROOT_MOTION_MODES.has(rawCfg.mode)) {
+      mode = rawCfg.mode;
+    } else if (rawCfg.enabled === true) {
+      mode = 'FULL_3D';
+    }
+  }
+
+  let rootBoneIndex = 0;
+  const boneSpec = (rootBone !== null && rootBone !== undefined) ? rootBone : rawCfg?.rootBone;
+  if (typeof boneSpec === 'string' && skeleton?.jointNameMap) {
+    const mapped = skeleton.jointNameMap.get(boneSpec);
+    if (mapped !== undefined) rootBoneIndex = mapped;
+  } else if (typeof boneSpec === 'number' && Number.isFinite(boneSpec)) {
+    const idx = boneSpec | 0;
+    if (idx >= 0 && idx < (skeleton?.boneCount || 0)) {
+      rootBoneIndex = idx;
+    }
+  }
+
+  const resolvedGravity = useGravity !== undefined
+    ? Boolean(useGravity)
+    : (rawCfg && rawCfg.useGravity !== undefined ? Boolean(rawCfg.useGravity) : true);
+
+  return { mode, rootBoneIndex, useGravity: resolvedGravity };
+}
+
+function quatConjMul(ax, ay, az, aw, bx, by, bz, bw) {
+  // conj(a) * b，假设 a、b 为单位四元数
+  const iax = -ax, iay = -ay, iaz = -az, iaw = aw;
+  const rx = iaw * bx + iax * bw + iay * bz - iaz * by;
+  const ry = iaw * by - iax * bz + iay * bw + iaz * bx;
+  const rz = iaw * bz + iax * by - iay * bx + iaz * bw;
+  const rw = iaw * bw - iax * bx - iay * by - iaz * bz;
+  const invLen = 1.0 / (Math.hypot(rx, ry, rz, rw) || 1.0);
+  return [rx * invLen, ry * invLen, rz * invLen, rw * invLen];
+}
+
+function quatMulRaw(ax, ay, az, aw, bx, by, bz, bw) {
+  const rx = aw * bx + ax * bw + ay * bz - az * by;
+  const ry = aw * by - ax * bz + ay * bw + az * bx;
+  const rz = aw * bz + ax * by - ay * bx + az * bw;
+  const rw = aw * bw - ax * bx - ay * by - az * bz;
+  const invLen = 1.0 / (Math.hypot(rx, ry, rz, rw) || 1.0);
+  return [rx * invLen, ry * invLen, rz * invLen, rw * invLen];
+}
+
+function extractTwistY(qx, qy, qz, qw) {
+  const len = Math.hypot(qy, qw);
+  if (len < 1e-6) return [0, 0, 0, 1];
+  return [0, qy / len, 0, qw / len];
+}
 
 export const DEFAULT_PBR_SHADER_PATH = '/engine/shaders/pbr.wgsl';
 
@@ -66,26 +254,37 @@ export class ResourceManager {
     this.materials = [];
     this.textures = [];
     this.skeletons = [];
+    this.animationClips = [];
 
     this._freeMeshIds = [];
     this._freeMaterialIds = [];
     this._freeTextureIds = [];
     this._freeSkeletonIds = [];
+    this._freeClipIds = [];
     this._samplerCache = new Map();
     this._textureCache = new Map();
     this._meshCache = new Map();
     this._skeletonCache = new Map();
+    this._clipCache = new Map();
     this._shaderCache = new Map();
     this._materialCache = new Map();
     this._pendingTextureLoads = new Map();
     this._pendingMeshLoads = new Map();
     this._pendingShaderLoads = new Map();
     this._pendingMaterialLoads = new Map();
+    this._pendingAnimGlbLoads = new Map();
     this._pendingDestroyResources = [];
 
     this.skeletonSlabAllocator = new PagedSlabAllocator(2);
     this.sharedSkeletonBuffer = null;
     this._skeletonCpuMirror = null;
+
+    this.clipPoseArena = new ClipPoseArenaAllocator(65536);
+    this.sharedClipPosesBuffer = null;
+    this._clipPosesCapacity = 0;
+    this.sharedClipMetaBuffer = null;
+    this._clipMetaCapacity = 0;
+    this.gpuClipBufferVersion = 0;
 
     this.materialDirtyVersion = 0;
     this.gpuTextureBytes = 0;
@@ -117,6 +316,8 @@ export class ResourceManager {
     };
 
     this._ensureSkeletonBuffer(this.skeletonSlabAllocator.totalCapacityBones);
+    this._ensureClipPosesBuffer(this.clipPoseArena.totalCapacityPoses);
+    this._ensureClipMetaBuffer(64);
   }
 
   /**
@@ -168,6 +369,62 @@ export class ResourceManager {
       usage: storageFlag | copyDstFlag,
     });
     this.gpu.device.queue.writeBuffer(this.sharedSkeletonBuffer, 0, nextMirror);
+    this.gpuClipBufferVersion++;
+  }
+
+  _ensureClipPosesBuffer(capacityPoses) {
+    if (this.sharedClipPosesBuffer && this._clipPosesCapacity >= capacityPoses) {
+      return;
+    }
+    const { device } = this.gpu;
+    const prevBuf = this.sharedClipPosesBuffer;
+    const prevCap = this._clipPosesCapacity;
+    const storageFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.STORAGE ? GPUBufferUsage.STORAGE : 128;
+    const copyDstFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.COPY_DST ? GPUBufferUsage.COPY_DST : 8;
+    const copySrcFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.COPY_SRC ? GPUBufferUsage.COPY_SRC : 4;
+
+    const nextBuf = device.createBuffer({
+      label: 'SharedClipPosesArenaBuffer',
+      size: capacityPoses * LocalBonePoseSchema.byteSize,
+      usage: storageFlag | copyDstFlag | copySrcFlag,
+    });
+    if (prevBuf && prevCap > 0 && typeof device.createCommandEncoder === 'function') {
+      const enc = device.createCommandEncoder({ label: 'GrowSharedClipPoses' });
+      enc.copyBufferToBuffer(prevBuf, 0, nextBuf, 0, prevCap * LocalBonePoseSchema.byteSize);
+      device.queue.submit([enc.finish()]);
+      this._pendingDestroyResources.push(prevBuf);
+    }
+    this.sharedClipPosesBuffer = nextBuf;
+    this._clipPosesCapacity = capacityPoses;
+    this.gpuClipBufferVersion++;
+  }
+
+  _ensureClipMetaBuffer(minClips) {
+    if (this.sharedClipMetaBuffer && this._clipMetaCapacity >= minClips) {
+      return;
+    }
+    const { device } = this.gpu;
+    const prevBuf = this.sharedClipMetaBuffer;
+    const prevCap = this._clipMetaCapacity;
+    const nextCap = Math.max(64, prevCap > 0 ? prevCap * 2 : 64, minClips);
+    const storageFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.STORAGE ? GPUBufferUsage.STORAGE : 128;
+    const copyDstFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.COPY_DST ? GPUBufferUsage.COPY_DST : 8;
+    const copySrcFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.COPY_SRC ? GPUBufferUsage.COPY_SRC : 4;
+
+    const nextBuf = device.createBuffer({
+      label: 'SharedClipMetaBuffer',
+      size: nextCap * ClipMetaSchema.byteSize,
+      usage: storageFlag | copyDstFlag | copySrcFlag,
+    });
+    if (prevBuf && prevCap > 0 && typeof device.createCommandEncoder === 'function') {
+      const enc = device.createCommandEncoder({ label: 'GrowSharedClipMeta' });
+      enc.copyBufferToBuffer(prevBuf, 0, nextBuf, 0, prevCap * ClipMetaSchema.byteSize);
+      device.queue.submit([enc.finish()]);
+      this._pendingDestroyResources.push(prevBuf);
+    }
+    this.sharedClipMetaBuffer = nextBuf;
+    this._clipMetaCapacity = nextCap;
+    this.gpuClipBufferVersion++;
   }
 
   /**
@@ -1069,6 +1326,534 @@ export class ResourceManager {
     }
   }
 
+  /**
+   * 将 glTF 稀疏动画定频重采样为密集 LocalBonePose 帧表并上传至 sharedClipPosesBuffer（支持 Root Motion 剥离）
+   * - 同文件自带动画：沿用 `skeleton.nodeToJoint`（按节点下标绑定）
+   * - 外部纯动画 GLB（`sourceNodes` 或 `glbAnim._sourceNodes` 存在）：按骨骼名称 `node.name -> skeleton.jointNameMap` 绑定
+   */
+  registerAnimationClip({
+    key = null,
+    label = 'Clip',
+    skeleton,
+    glbAnim,
+    sourceNodes = null,
+    sampleRate = 30,
+    loop = true,
+    rootMotionMode = null, // null -> 读取 anim.extras.rootMotion；或显式传入 'NONE' | 'XZ_ONLY' | 'XZ_YAW' | 'FULL_3D'
+    rootBone = null,       // null -> 读取 anim.extras.rootMotion.rootBone，缺省 0
+    useGravity = undefined,
+    persistent = false,
+  }) {
+    if (key) {
+      const existing = this._clipCache.get(key);
+      if (existing && !existing.disposed) {
+        return existing;
+      }
+    }
+
+    const anim = (glbAnim?.lazy && typeof glbAnim.decode === 'function')
+      ? glbAnim.decode()
+      : glbAnim;
+    const boneCount = skeleton.boneCount;
+    const alignedBoneCount = Math.ceil(boneCount / 16) * 16;
+    const duration = anim && anim.duration > 0 ? anim.duration : 0;
+    const rate = Math.max(1, Number(sampleRate) || 30);
+    const frameCount = duration > 1e-5 ? Math.max(2, Math.ceil(duration * rate) + 1) : 1;
+
+    const rmCfg = resolveClipRootMotionConfig(anim ?? glbAnim, skeleton, {
+      rootMotionMode,
+      rootBone,
+      useGravity,
+    });
+    const resolvedMode = rmCfg.mode;
+    const rootBoneIndex = rmCfg.rootBoneIndex;
+    const resolvedGravity = rmCfg.useGravity;
+
+    // 预解析命中当前骨架的通道（外部动画 GLB 按骨骼名匹配，同文件自带动画沿用 nodeIndex 匹配）
+    const extNodes = sourceNodes ?? glbAnim?._sourceNodes ?? null;
+    const jointNameMap = skeleton.jointNameMap;
+    const nodeToJoint = skeleton.nodeToJoint;
+    const channels = [];
+    for (const ch of anim?.channels || []) {
+      let boneIdx;
+      if (extNodes && jointNameMap) {
+        const nodeName = extNodes[ch.targetNode]?.name;
+        if (nodeName) boneIdx = jointNameMap.get(nodeName);
+      } else if (nodeToJoint) {
+        boneIdx = nodeToJoint.get(ch.targetNode);
+      }
+      if (boneIdx === undefined || !ch.times || ch.times.length === 0) continue;
+      if (ch.path !== 'translation' && ch.path !== 'rotation' && ch.path !== 'scale') continue;
+      channels.push({
+        boneIdx,
+        path: ch.path,
+        interp: ch.interpolation || 'LINEAR',
+        times: ch.times,
+        values: ch.values,
+      });
+    }
+
+    const totalPoses = frameCount * alignedBoneCount;
+    const poseFloats = LocalBonePoseSchema.f32Length; // 12 floats = 48 B
+    const poseData = new Float32Array(totalPoses * poseFloats);
+
+    const hasRootMotion = resolvedMode !== 'NONE' && boneCount > 0;
+    const rootPosTrack = hasRootMotion ? new Float32Array(frameCount * 3) : null;
+    const rootRotTrack = hasRootMotion ? new Float32Array(frameCount * 4) : null;
+    let basePosX = 0, basePosY = 0, basePosZ = 0;
+    let baseRotX = 0, baseRotY = 0, baseRotZ = 0, baseRotW = 1;
+
+    const restPos = skeleton.restPos;
+    const restRot = skeleton.restRot;
+    const restScale = skeleton.restScale;
+
+    for (let f = 0; f < frameCount; f++) {
+      const t = frameCount > 1 ? Math.min(duration, f / rate) : 0;
+      const frameBase = f * alignedBoneCount;
+
+      // 先填充 Rest Pose
+      for (let b = 0; b < boneCount; b++) {
+        const dst = (frameBase + b) * poseFloats;
+        poseData[dst + 0] = restPos[b * 3 + 0];
+        poseData[dst + 1] = restPos[b * 3 + 1];
+        poseData[dst + 2] = restPos[b * 3 + 2];
+        poseData[dst + 3] = 0;
+        poseData[dst + 4] = restRot[b * 4 + 0];
+        poseData[dst + 5] = restRot[b * 4 + 1];
+        poseData[dst + 6] = restRot[b * 4 + 2];
+        poseData[dst + 7] = restRot[b * 4 + 3];
+        poseData[dst + 8] = restScale[b * 3 + 0];
+        poseData[dst + 9] = restScale[b * 3 + 1];
+        poseData[dst + 10] = restScale[b * 3 + 2];
+        poseData[dst + 11] = 0;
+      }
+
+      // 叠加采样每个活跃轨道
+      for (let c = 0; c < channels.length; c++) {
+        const ch = channels[c];
+        const times = ch.times;
+        const values = ch.values;
+        const n = times.length;
+        const stride = ch.path === 'rotation' ? 4 : 3;
+        const dstBase = (frameBase + ch.boneIdx) * poseFloats;
+        const fieldOff = ch.path === 'translation' ? 0 : (ch.path === 'rotation' ? 4 : 8);
+
+        if (n === 1 || t <= times[0]) {
+          const sOff = ch.interp === 'CUBICSPLINE' ? stride : 0;
+          for (let k = 0; k < stride; k++) poseData[dstBase + fieldOff + k] = values[sOff + k];
+        } else if (t >= times[n - 1]) {
+          const last = n - 1;
+          const sOff = ch.interp === 'CUBICSPLINE' ? (last * 3 + 1) * stride : last * stride;
+          for (let k = 0; k < stride; k++) poseData[dstBase + fieldOff + k] = values[sOff + k];
+        } else {
+          const k0 = findKeyIndex(times, t);
+          const k1 = Math.min(k0 + 1, n - 1);
+          if (ch.interp === 'STEP' || k0 === k1) {
+            const sOff = k0 * stride;
+            for (let k = 0; k < stride; k++) poseData[dstBase + fieldOff + k] = values[sOff + k];
+          } else {
+            const dt = times[k1] - times[k0];
+            const u = dt > 1e-8 ? (t - times[k0]) / dt : 0;
+            if (ch.interp === 'CUBICSPLINE') {
+              const u2 = u * u, u3 = u2 * u;
+              const h00 = 2 * u3 - 3 * u2 + 1;
+              const h10 = u3 - 2 * u2 + u;
+              const h01 = -2 * u3 + 3 * u2;
+              const h11 = u3 - u2;
+              const p0 = (k0 * 3 + 1) * stride;
+              const b0 = (k0 * 3 + 2) * stride;
+              const a1 = (k1 * 3 + 0) * stride;
+              const p1 = (k1 * 3 + 1) * stride;
+              for (let k = 0; k < stride; k++) {
+                poseData[dstBase + fieldOff + k] =
+                  h00 * values[p0 + k] + h10 * dt * values[b0 + k] + h01 * values[p1 + k] + h11 * dt * values[a1 + k];
+              }
+              if (stride === 4) {
+                const len = Math.hypot(
+                  poseData[dstBase + 4], poseData[dstBase + 5], poseData[dstBase + 6], poseData[dstBase + 7]
+                ) || 1.0;
+                poseData[dstBase + 4] /= len;
+                poseData[dstBase + 5] /= len;
+                poseData[dstBase + 6] /= len;
+                poseData[dstBase + 7] /= len;
+              }
+            } else if (stride === 4) {
+              slerpInto(poseData, dstBase + 4, values, k0 * 4, k1 * 4, u);
+            } else {
+              const o0 = k0 * 3, o1 = k1 * 3;
+              poseData[dstBase + fieldOff + 0] = values[o0 + 0] + (values[o1 + 0] - values[o0 + 0]) * u;
+              poseData[dstBase + fieldOff + 1] = values[o0 + 1] + (values[o1 + 1] - values[o0 + 1]) * u;
+              poseData[dstBase + fieldOff + 2] = values[o0 + 2] + (values[o1 + 2] - values[o0 + 2]) * u;
+            }
+          }
+        }
+      }
+
+      // Root Motion 剥离（严格以 frame0 为基准提取相对变化，并将 GPU 对应自由度锁回 frame0）
+      if (hasRootMotion) {
+        const rootDst = (frameBase + rootBoneIndex) * poseFloats;
+        const rx = poseData[rootDst + 0];
+        const ry = poseData[rootDst + 1];
+        const rz = poseData[rootDst + 2];
+        const qx = poseData[rootDst + 4];
+        const qy = poseData[rootDst + 5];
+        const qz = poseData[rootDst + 6];
+        const qw = poseData[rootDst + 7];
+
+        if (f === 0) {
+          basePosX = rx;
+          basePosY = ry;
+          basePosZ = rz;
+          const qLen = Math.hypot(qx, qy, qz, qw) || 1.0;
+          baseRotX = qx / qLen;
+          baseRotY = qy / qLen;
+          baseRotZ = qz / qLen;
+          baseRotW = qw / qLen;
+        }
+
+        rootPosTrack[f * 3 + 0] = rx - basePosX;
+        rootPosTrack[f * 3 + 1] = resolvedMode === 'FULL_3D' ? (ry - basePosY) : 0;
+        rootPosTrack[f * 3 + 2] = rz - basePosZ;
+
+        // GPU 侧水平位移锁回 frame0
+        poseData[rootDst + 0] = basePosX;
+        poseData[rootDst + 2] = basePosZ;
+
+        if (resolvedMode === 'FULL_3D') {
+          const [rqx, rqy, rqz, rqw] = quatConjMul(baseRotX, baseRotY, baseRotZ, baseRotW, qx, qy, qz, qw);
+          rootRotTrack[f * 4 + 0] = rqx;
+          rootRotTrack[f * 4 + 1] = rqy;
+          rootRotTrack[f * 4 + 2] = rqz;
+          rootRotTrack[f * 4 + 3] = rqw;
+
+          poseData[rootDst + 1] = basePosY;
+          poseData[rootDst + 4] = baseRotX;
+          poseData[rootDst + 5] = baseRotY;
+          poseData[rootDst + 6] = baseRotZ;
+          poseData[rootDst + 7] = baseRotW;
+        } else if (resolvedMode === 'XZ_YAW') {
+          const [rqx, rqy, rqz, rqw] = quatConjMul(baseRotX, baseRotY, baseRotZ, baseRotW, qx, qy, qz, qw);
+          const [tyx, tyy, tyz, tyw] = extractTwistY(rqx, rqy, rqz, rqw);
+          rootRotTrack[f * 4 + 0] = tyx;
+          rootRotTrack[f * 4 + 1] = tyy;
+          rootRotTrack[f * 4 + 2] = tyz;
+          rootRotTrack[f * 4 + 3] = tyw;
+
+          // GPU 侧剥离相对 frame0 的 Yaw，保留 Pitch/Roll 与 frame0 基础朝向：q0 * (conj(qYaw) * qRel)
+          const [sx, sy, sz, sw] = quatConjMul(tyx, tyy, tyz, tyw, rqx, rqy, rqz, rqw);
+          const [gx, gy, gz, gw] = quatMulRaw(baseRotX, baseRotY, baseRotZ, baseRotW, sx, sy, sz, sw);
+          poseData[rootDst + 4] = gx;
+          poseData[rootDst + 5] = gy;
+          poseData[rootDst + 6] = gz;
+          poseData[rootDst + 7] = gw;
+        } else {
+          // XZ_ONLY：不提取旋转
+          rootRotTrack[f * 4 + 0] = 0;
+          rootRotTrack[f * 4 + 1] = 0;
+          rootRotTrack[f * 4 + 2] = 0;
+          rootRotTrack[f * 4 + 3] = 1;
+        }
+      }
+    }
+
+    const alloc = this.clipPoseArena.alloc(totalPoses);
+    this._ensureClipPosesBuffer(this.clipPoseArena.totalCapacityPoses);
+
+    const clipId = this._freeClipIds.length > 0 ? this._freeClipIds.pop() : this.animationClips.length;
+    this._ensureClipMetaBuffer(clipId + 1);
+
+    this.gpu.device.queue.writeBuffer(
+      this.sharedClipPosesBuffer,
+      alloc.offset * LocalBonePoseSchema.byteSize,
+      poseData
+    );
+
+    const metaStaging = ClipMetaSchema.createArray(1);
+    const mf = ClipMetaSchema.f32Offsets;
+    const mu = ClipMetaSchema.u32Offsets;
+    metaStaging.u32[mu.poseOffset] = alloc.offset;
+    metaStaging.u32[mu.frameCount] = frameCount;
+    metaStaging.u32[mu.alignedBoneCount] = alignedBoneCount;
+    metaStaging.f32[mf.sampleRate] = rate;
+    metaStaging.f32[mf.duration] = duration;
+    metaStaging.u32[mu.flags] = loop ? 1 : 0;
+    metaStaging.u32[mu.pad0] = 0;
+    metaStaging.u32[mu.pad1] = 0;
+
+    this.gpu.device.queue.writeBuffer(
+      this.sharedClipMetaBuffer,
+      clipId * ClipMetaSchema.byteSize,
+      metaStaging.buffer
+    );
+
+    const clip = {
+      clipId,
+      key,
+      label: anim?.name || label,
+      skeletonId: skeleton.skeletonId,
+      boneCount,
+      alignedBoneCount,
+      poseOffset: alloc.offset,
+      alignedPoses: alloc.alignedPoses,
+      frameCount,
+      sampleRate: rate,
+      duration,
+      loop,
+      rootMotionTrack: hasRootMotion
+        ? {
+            mode: resolvedMode,
+            rootBoneIndex,
+            useGravity: resolvedGravity,
+            sampleRate: rate,
+            frameCount,
+            duration,
+            pos: rootPosTrack,
+            rot: rootRotTrack,
+          }
+        : null,
+      persistent,
+      refCount: 0,
+      disposed: false,
+    };
+
+    this.animationClips[clipId] = clip;
+    if (key) {
+      this._clipCache.set(key, clip);
+    }
+    return clip;
+  }
+
+  /**
+   * 按需将 GLB 中指定索引或名称的动作烘焙并上传到 GPU Clip Arena（同资产+同动作自动缓存复用）
+   * @param {object} glbAsset
+   * @param {number | string} animIndexOrName
+   */
+  ensureGLBAnimationClip(glbAsset, animIndexOrName, {
+    sampleRate = 30,
+    loop = true,
+    rootMotionMode = null,
+    rootBone = null,
+    useGravity = undefined,
+    persistent = false,
+  } = {}) {
+    const skeleton = glbAsset.skeletons?.[0];
+    if (!skeleton || !glbAsset.animations || glbAsset.animations.length === 0) return null;
+
+    let idx = -1;
+    if (typeof animIndexOrName === 'string') {
+      if (glbAsset.animationNameMap?.has(animIndexOrName)) {
+        idx = glbAsset.animationNameMap.get(animIndexOrName);
+      } else {
+        idx = glbAsset.animations.findIndex((a) => a?.name === animIndexOrName);
+      }
+      if (idx < 0) return null;
+    } else {
+      idx = ((animIndexOrName | 0) % glbAsset.animations.length + glbAsset.animations.length) % glbAsset.animations.length;
+    }
+
+    const glbAnim = glbAsset.animations[idx];
+    const rmCfg = resolveClipRootMotionConfig(glbAnim, skeleton, { rootMotionMode, rootBone, useGravity });
+    const sourceKey = glbAnim?._sourcePath || glbAsset.path;
+    const clipTag = glbAnim?._sourcePath ? `${glbAnim.name || idx}@${idx}` : `${idx}`;
+    const key = `${sourceKey}#clip:${clipTag}:${sampleRate}:${loop ? 1 : 0}:${rmCfg.mode}:${rmCfg.rootBoneIndex}:${rmCfg.useGravity ? 1 : 0}`;
+    const existing = this._clipCache.get(key);
+    if (existing && !existing.disposed) return existing;
+
+    return this.registerAnimationClip({
+      key,
+      label: glbAnim?.name || `clip_${idx}`,
+      skeleton,
+      glbAnim,
+      sourceNodes: glbAnim?._sourceNodes ?? null,
+      sampleRate,
+      loop,
+      rootMotionMode: rmCfg.mode,
+      rootBone: rmCfg.rootBoneIndex,
+      useGravity: rmCfg.useGravity,
+      persistent,
+    });
+  }
+
+  /**
+   * 异步按需获取 GLB 动作：
+   * 1. 若动作已在 `glbAsset.animations` 中（内置或已加载外部包），直接同步命中返回；
+   * 2. 否则自动查 `glbAsset.externalAnimations`（来自主模型 glTF `extras.externalAnimations`），
+   *    异步调用 `loadAnimationGLB` 拉取对应外部纯动画 `.glb`（自动并发去重），再按骨骼名绑定烘焙。
+   *
+   * @param {object} glbAsset
+   * @param {number | string} animIndexOrName
+   */
+  async ensureGLBAnimationClipAsync(glbAsset, animIndexOrName, {
+    sampleRate = 30,
+    loop = true,
+    rootMotionMode = null,
+    rootBone = null,
+    useGravity = undefined,
+    persistent = false,
+  } = {}) {
+    if (!glbAsset?.skeletons?.[0]) return null;
+    const clipOpts = { sampleRate, loop, rootMotionMode, rootBone, useGravity, persistent };
+
+    // 1. 优先命中已加载（含内置动画或已挂载的外部动画）
+    if (typeof animIndexOrName === 'string') {
+      if (glbAsset.animationNameMap?.has(animIndexOrName)) {
+        return this.ensureGLBAnimationClip(glbAsset, animIndexOrName, clipOpts);
+      }
+    } else if (glbAsset.animations?.length > 0 && !glbAsset.externalAnimations) {
+      return this.ensureGLBAnimationClip(glbAsset, animIndexOrName, clipOpts);
+    }
+
+    // 2. 通过主模型 extras.externalAnimations 自动寻址并异步加载外部纯动画 GLB
+    const ext = glbAsset.externalAnimations;
+    if (!ext) {
+      return this.ensureGLBAnimationClip(glbAsset, animIndexOrName, clipOpts);
+    }
+
+    let clipName = null;
+    if (typeof animIndexOrName === 'string') {
+      clipName = animIndexOrName;
+    } else if (glbAsset.allAnimationNames?.length > 0) {
+      const len = glbAsset.allAnimationNames.length;
+      const idx = ((animIndexOrName | 0) % len + len) % len;
+      clipName = glbAsset.allAnimationNames[idx];
+    }
+
+    if (!clipName) return null;
+    if (glbAsset.animationNameMap?.has(clipName)) {
+      return this.ensureGLBAnimationClip(glbAsset, clipName, clipOpts);
+    }
+
+    const extInfo = ext.clips.get(clipName);
+    if (!extInfo) return null;
+
+    await this.loadAnimationGLB(extInfo.path, glbAsset, { lazyAnimations: true });
+    return this.ensureGLBAnimationClip(glbAsset, clipName, clipOpts);
+  }
+
+  /**
+   * 从外部纯动画 `.glb` 加载动画，并通过骨骼名称匹配绑定到目标 `glbAsset`（或返回独立动画列表）。
+   * - 原模型自带动画仍按原 `nodeIndex` 流程加载；
+   * - 通过本函数追加的外部动画带有 `_sourceNodes`，在烘焙时自动按 `node.name -> skeleton.jointNameMap` 绑定；
+   * - 内置并发去重（同路径对同一目标资产的并发调用共享同一个 Promise，已加载过直接跳过）。
+   *
+   * @param {string} logicalPath 外部纯动画 `.glb` 路径（例如 `/Player_Child/Animations/Move.glb`）
+   * @param {object | null} [targetGlbAsset=null] 由 `loadGLB()` 返回的模型资产对象；传入时自动追加到 `targetGlbAsset.animations` 与 `animationNameMap`
+   * @param {{ lazyAnimations?: boolean, dedupeByName?: boolean }} [options]
+   */
+  async loadAnimationGLB(logicalPath, targetGlbAsset = null, {
+    lazyAnimations = true,
+    dedupeByName = true,
+  } = {}) {
+    const normPath = normalizeLogicalPath(logicalPath);
+    if (targetGlbAsset?._loadedAnimGlbPaths?.has(normPath)) {
+      return {
+        path: normPath,
+        animations: [],
+        startIndex: targetGlbAsset.animations.length,
+        count: 0,
+        totalAnimations: targetGlbAsset.animations.length,
+        cached: true,
+      };
+    }
+
+    const inflightKey = `${normPath}::${targetGlbAsset?.path ?? ''}`;
+    const existingPromise = this._pendingAnimGlbLoads.get(inflightKey);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const task = (async () => {
+      const rawBuf = await this.vfs.readAll(normPath);
+      const parsed = parseGLB(rawBuf, { lazyAnimations });
+      const sourceNodes = parsed.nodes || [];
+
+      const taggedAnims = (parsed.animations || []).map((anim) => ({
+        ...anim,
+        _sourceNodes: sourceNodes,
+        _sourcePath: normPath,
+      }));
+
+      if (targetGlbAsset && Array.isArray(targetGlbAsset.animations)) {
+        if (!targetGlbAsset.animationNameMap) {
+          targetGlbAsset.animationNameMap = new Map();
+          for (let i = 0; i < targetGlbAsset.animations.length; i++) {
+            const n = targetGlbAsset.animations[i]?.name;
+            if (n && !targetGlbAsset.animationNameMap.has(n)) {
+              targetGlbAsset.animationNameMap.set(n, i);
+            }
+          }
+        }
+        if (!targetGlbAsset._loadedAnimGlbPaths) {
+          targetGlbAsset._loadedAnimGlbPaths = new Set();
+        }
+        const startIndex = targetGlbAsset.animations.length;
+        const added = [];
+        for (const anim of taggedAnims) {
+          if (dedupeByName && anim.name && targetGlbAsset.animationNameMap.has(anim.name)) {
+            continue;
+          }
+          const newIdx = targetGlbAsset.animations.length;
+          targetGlbAsset.animations.push(anim);
+          if (anim.name) {
+            targetGlbAsset.animationNameMap.set(anim.name, newIdx);
+            if (targetGlbAsset.allAnimationNames && !targetGlbAsset._allAnimNameSet?.has(anim.name)) {
+              targetGlbAsset.allAnimationNames.push(anim.name);
+              targetGlbAsset._allAnimNameSet?.add(anim.name);
+            }
+          }
+          added.push(anim);
+        }
+        targetGlbAsset._loadedAnimGlbPaths.add(normPath);
+        return {
+          path: normPath,
+          animations: added,
+          startIndex,
+          count: added.length,
+          totalAnimations: targetGlbAsset.animations.length,
+          cached: false,
+        };
+      }
+
+      return {
+        path: normPath,
+        animations: taggedAnims,
+        nodes: sourceNodes,
+        startIndex: 0,
+        count: taggedAnims.length,
+        totalAnimations: taggedAnims.length,
+        cached: false,
+      };
+    })();
+
+    this._pendingAnimGlbLoads.set(inflightKey, task);
+    try {
+      return await task;
+    } finally {
+      this._pendingAnimGlbLoads.delete(inflightKey);
+    }
+  }
+
+  retainAnimationClip(clipOrId) {
+    const clip = typeof clipOrId === 'number' ? this.animationClips[clipOrId] : clipOrId;
+    if (clip && !clip.disposed) clip.refCount++;
+    return clip;
+  }
+
+  releaseAnimationClip(clipOrId, force = false) {
+    const clip = typeof clipOrId === 'number' ? this.animationClips[clipOrId] : clipOrId;
+    if (!clip || clip.disposed) return;
+    clip.refCount = Math.max(0, clip.refCount - 1);
+    if (force || (!clip.persistent && clip.refCount === 0)) {
+      clip.disposed = true;
+      if (clip.key && this._clipCache.get(clip.key) === clip) {
+        this._clipCache.delete(clip.key);
+      }
+      this.animationClips[clip.clipId] = null;
+      this._freeClipIds.push(clip.clipId);
+      this.clipPoseArena.free(clip.poseOffset, clip.alignedPoses);
+    }
+  }
+
   _retainTextureSlot(texInput) {
     if (texInput && typeof texInput === 'object' && 'textureId' in texInput) {
       this.acquireTexture(texInput);
@@ -1532,8 +2317,49 @@ export class ResourceManager {
         );
     }
 
+    const animationNameMap = new Map();
+    const allAnimationNames = [];
+    const allAnimNameSet = new Set();
+    for (let i = 0; i < (parsed.animations?.length ?? 0); i++) {
+      const n = parsed.animations[i]?.name;
+      if (n && !animationNameMap.has(n)) {
+        animationNameMap.set(n, i);
+        allAnimationNames.push(n);
+        allAnimNameSet.add(n);
+      }
+    }
+
+    // 解析主模型 glTF extras.externalAnimations（由 GLBEditor 写入的外部动画自动索引）
+    let externalAnimations = null;
+    const rawExtAnims = parsed.extras?.externalAnimations;
+    if (rawExtAnims && Array.isArray(rawExtAnims.files) && rawExtAnims.clips && typeof rawExtAnims.clips === 'object') {
+      const resolvedFiles = rawExtAnims.files.map((rel) =>
+        rel.startsWith('/') ? normalizeLogicalPath(rel) : normalizeLogicalPath(`${glbDir}/${rel}`)
+      );
+      const extClipsMap = new Map();
+      for (const [clipName, tuple] of Object.entries(rawExtAnims.clips)) {
+        if (!Array.isArray(tuple) || tuple.length < 2) continue;
+        const filePath = resolvedFiles[tuple[0]];
+        if (!filePath) continue;
+        extClipsMap.set(clipName, {
+          path: filePath,
+          animIndex: tuple[1] | 0,
+          duration: typeof tuple[2] === 'number' ? tuple[2] : 0,
+        });
+        if (!allAnimNameSet.has(clipName)) {
+          allAnimationNames.push(clipName);
+          allAnimNameSet.add(clipName);
+        }
+      }
+      externalAnimations = {
+        files: resolvedFiles,
+        clips: extClipsMap,
+      };
+    }
+
     return {
       path: normPath,
+      extras: parsed.extras ?? null,
       meshes,
       skeletons,
       materials,
@@ -1541,6 +2367,14 @@ export class ResourceManager {
       nodes: parsed.nodes,
       scenes: parsed.scenes,
       animations: parsed.animations,
+      animationNameMap,
+      externalAnimations,
+      allAnimationNames,
+      _allAnimNameSet: allAnimNameSet,
+      _loadedAnimGlbPaths: new Set(),
+      hasAnimation(name) {
+        return allAnimNameSet.has(name);
+      },
       decodeAnimation: parsed.decodeAnimation,
       raw: parsed,
     };
@@ -1705,6 +2539,8 @@ export class ResourceManager {
       m.indexBuffer?.destroy();
     }
     this.sharedSkeletonBuffer?.destroy();
+    this.sharedClipPosesBuffer?.destroy();
+    this.sharedClipMetaBuffer?.destroy();
     for (const mat of this.materials) {
       if (!mat) continue;
       mat.uniformBuffer?.destroy();

@@ -129,22 +129,39 @@ SkeletonBoneMeta (112 Bytes, 0 padding):
    - 从初始局部 TRS 提取 `restPose`；向上补齐到 **16 的倍数** 后向 `sharedSkeletonBuffer` 的 `PagedSlabAllocator` 申请空间上传。
 4. **动画重采样与 Root 剥离（`AnimationClip`）**：
    - **定频采样**：按目标采样率（默认 `30 Hz`，支持单 Clip 配置 `60 Hz`）对 glTF 稀疏关键帧（`STEP / LINEAR / CUBICSPLINE`）统一重采样为密集 `LocalBonePose` 数组；未在当前 Clip 出现动画轨道的骨骼自动填充 `Skeleton.restPose`；
-   - **Root Motion 剥离**：按 Clip 的 `rootMotionMode`（`NONE` / `XZ_ONLY` / `XZ_YAW` / `FULL_3D`），将 Root 骨骼对应自由度的局部轨迹提取为 CPU 侧轻量 `clip.rootMotionTrack`，同时将 GPU 帧表里 Root 骨骼对应的平移/偏航分量归零，保证 GPU 动画原地执行。
+   - **`.glb` 单动画元数据配置（`animation.extras.rootMotion`）**：`GLBParser` 保留每个动画的 `extras`（对应 Three.js 导出时的 `clip.userData`），`ResourceManager` 烘焙 Clip 时自动读取（不读取 glTF 根级 `extras`）：
+     ```json
+     {
+       "rootMotion": {
+         "enabled": true,
+         "mode": "FULL_3D",   // "NONE" | "XZ_ONLY" | "XZ_YAW" | "FULL_3D"
+         "rootBone": "Root",  // 骨骼名或索引，缺省 0
+         "useGravity": true   // 预留重力开关（FULL_3D 下 false 时覆盖 Y 速度并关闭 KCC 重力）
+       }
+     }
+     ```
+   - **相对 `frame0` 的 Root Motion 剥离**：设第 0 帧目标根骨局部变换为 $(p_0, q_0)$：
+     - CPU 轻轨 `clip.rootMotionTrack` 存储相对 `frame0` 的位移 $p_f - p_0$（`FULL_3D` 取全三轴，`XZ_ONLY`/`XZ_YAW` 取 `xz` 且 `y=0`）与相对旋转 $q_0^{-1} \cdot q_f$（第 0 帧恒为 `(0,0,0)` 与单位四元数 `(0,0,0,1)`）；
+     - GPU 帧表里将该根骨被剥离的自由度锁回 **`frame0` 的 $(p_0, q_0)$**（`XZ_ONLY` 锁回 `p0.xz`；`XZ_YAW` 额外按 Swing-Twist 剥离相对 `q0` 的 Yaw 旋转；`FULL_3D` 锁回完整 `p0` 与 `q0`），保证无论根骨是原点 `Root` 还是带高度/倾角的 `Hips`，第 0 帧姿态与原动画 100% 一致、绝不陷地。
 
 ---
 
 ## 5. CPU/GPU 协同 Root Motion 闭环与帧内流水线
 
-### 5.1 Root Motion 闭环（零脚滑 + CPU 碰撞检测）
-为同时满足 **CPU 物理胶囊体碰撞/贴墙滑动/地形贴合** 与 **GPU 全骨架加速**，采用 **CPU 主导时间相位 + GPU 对齐采样**：
+### 5.1 Root Motion 闭环（零脚滑 + CPU KCC 碰撞解算）
+为同时满足 **CPU 物理胶囊体碰撞/贴墙滑动/地形贴合** 与 **GPU 全骨架加速**，采用 **CPU 先步进相位 + 瞬时速度驱动 KCC + GPU 同帧复用相位**：
 
-1. **时间推进与增量求取（CPU）**：
-   - CPU `Animator` 组件根据 `dt` 推进当前播放相位 `prevTime → currTime` 与 `blendWeight`；
-   - 对 `clipA.rootMotionTrack`（过渡期间叠加 `clipB`）执行 O(1) 采样求得局部根位移增量 $\Delta p_{\text{local}}$ 与旋转增量 $\Delta q_{\text{local}}$（自动处理循环回绕跨尾帧）；
-   - 转换至角色当前世界朝向得到期望位移 $\Delta P_{\text{world}}$，送入 CPU 物理/碰撞系统解算贴墙、爬坡与重力，得到最终合法的 `finalPos` 与 `finalRot`。
-2. **双端精确同步下发（CPU → GPU）**：
-   - `finalPos / finalRot` 写进本帧 `NodePatch` 更新 `SceneNode`；
-   - 同一帧精确的 `(clipATime, clipBTime, blendWeight)` 写入活跃角色的 `AnimInstance` Staging 并上传 GPU（仅活跃且变化的角色写入，1000 角色仅约 64 KB）。
+1. **时间推进与局部增量求取（`GPUAnimInstance.advance(dt)`）**：
+   - 在每帧物理/KCC 更新**之前**，业务层使用与 `kcc.update` 完全一致的 `dt` 调用 `playerAnim.advance(dt)`；
+   - 内部推进 `clipATime / clipBTime / blendWeight`，对 `clipA.rootMotionTrack`（过渡期间同步采样 `clipB` 按 `blendWeight` 混合）执行 O(1) 采样求得本帧局部增量 $(\Delta p_{\text{local}}, \Delta q_{\text{local}}, \Delta \text{yaw})$，自动处理循环回绕（跨尾帧）与倒放；
+   - 结果写入零 GC 复用对象，可通过 `playerAnim.getRootMotionDelta()` 只读获取；同时置位 `_advancedThisFrame = true`，确保同帧后续 `GPUAnimationSystem.encodeCompute` 直接复用该相位、绝不重复步进。
+2. **局部增量 → 世界速度（`GPUAnimInstance.computeRootMotionVelocity(outVel)`）**：
+   - 将局部增量先乘角色节点 `scale`、再按角色朝向四元数旋转至世界空间，最后除以同一个 `dt` 得到瞬时速度：
+     $$v_{\text{world}} = \frac{\text{rotate}(q_{\text{char}},\ \Delta p_{\text{local}} \odot \text{scale})}{dt}$$
+   - 送入 Crashcat KCC 的 `character.linearVelocity`（未启用 Root Motion 的动作返回 `false`，平滑回退代码输入速度），由 KCC 完成贴墙、爬坡、跨台阶与重力解算，再经 `PhysicsSync.syncToScene()` 写回 `SceneNode`。
+3. **双端精确同步下发（CPU → GPU）**：
+   - 物理碰撞后的 `finalPos / finalRot` 经 `NodePatch` 更新 `SceneNode`；
+   - 同帧 `GPUAnimationSystem.encodeCompute` 上传完全一致的 `(clipATime, clipBTime, blendWeight)` 供 `AnimSampleCS` 采样其余骨骼。
    - **结果**：CPU 只计算 **1 根** Root 骨头参与碰撞，GPU 拿到完全一致的时间戳计算其余几十上百根骨骼，**彻底杜绝脚滑（Foot Sliding）**。
 
 ### 5.2 单帧 GPU 调度时序（Single `GPUCommandEncoder`）

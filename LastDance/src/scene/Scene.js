@@ -10,6 +10,7 @@
 
 import { LevelPageAllocator, INVALID_ID, PAGE_SIZE } from './LevelPageAllocator.js';
 import { GPUParticleSystem } from './GPUParticleSystem.js';
+import { GPUAnimationSystem } from './GPUAnimationSystem.js';
 import { SkinMesh } from './SkinMesh.js';
 import { SceneUniformSchema, SceneNodeSchema, NodePatchSchema } from '../rhi/StructSchema.js';
 import { getSharedLayouts } from '../rhi/SharedLayouts.js';
@@ -153,11 +154,39 @@ export class Scene {
 
     this.sceneUniformStaging = SceneUniformSchema.createArray(1);
     this.particles = new GPUParticleSystem(gpu, this);
+    this.animations = new GPUAnimationSystem(gpu, this);
+    /** @type {Array<{ visible?: boolean, encodeRender: (pass: GPURenderPassEncoder, ctx: object) => void }>} */
+    this.forwardRenderables = [];
     this._renderCache = null;
   }
 
   async createParticleEmitter(options = {}) {
     return this.particles.createEmitter(options);
+  }
+
+  /**
+   * 注册自定义 Forward 阶段可渲染对象（如 Lines3D 线框、Gizmo、调试视图等）。
+   * 渲染器不硬编码任何具体类型，在 ForwardTransparentPass 中统一调用 `encodeRender(pass, ctx)`。
+   * @template {{ visible?: boolean, encodeRender: (pass: GPURenderPassEncoder, ctx: object) => void }} T
+   * @param {T} renderable
+   * @returns {T}
+   */
+  addForwardRenderable(renderable) {
+    if (renderable && !this.forwardRenderables.includes(renderable)) {
+      this.forwardRenderables.push(renderable);
+    }
+    return renderable;
+  }
+
+  /**
+   * 移除已注册的自定义 Forward 可渲染对象。
+   * @param {object} renderable
+   */
+  removeForwardRenderable(renderable) {
+    const idx = this.forwardRenderables.indexOf(renderable);
+    if (idx !== -1) {
+      this.forwardRenderables.splice(idx, 1);
+    }
   }
 
   async init() {
@@ -216,6 +245,7 @@ export class Scene {
     this.pipelines = await getSharedScenePipelines(this.gpu);
     this._ensureBoneMatricesBuffer(this.boneSlabAllocator.totalCapacityBones);
     this._rebuildBindGroups();
+    await this.animations.init();
   }
 
   _ensureBoneMatricesBuffer(capacityBones) {
@@ -527,6 +557,37 @@ export class Scene {
     this.dirtyNodes.add(nodeId);
   }
 
+  /**
+   * 切换节点（及可选子树）的可见性（直接更新 NODE_FLAG_VISIBLE 并标脏同步至 GPU）。
+   * @param {number} nodeId
+   * @param {boolean} visible
+   * @param {boolean} [recursive=true]
+   */
+  setNodeVisible(nodeId, visible, recursive = true) {
+    if (nodeId === INVALID_ID || !this.allocator.active[nodeId]) return;
+    const applyOne = (id) => {
+      if (visible) {
+        this.flags[id] = (this.flags[id] | NODE_FLAG_VISIBLE) >>> 0;
+      } else {
+        this.flags[id] = (this.flags[id] & ~NODE_FLAG_VISIBLE) >>> 0;
+      }
+      this.dirtyNodes.add(id);
+    };
+    applyOne(nodeId);
+    if (recursive && this.allocator.childrenOf) {
+      const stack = [...(this.allocator.childrenOf[nodeId] || [])];
+      while (stack.length > 0) {
+        const child = stack.pop();
+        if (!this.allocator.active[child]) continue;
+        applyOne(child);
+        const kids = this.allocator.childrenOf[child];
+        if (kids && kids.length > 0) {
+          for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
+        }
+      }
+    }
+  }
+
   setRenderable(nodeId, { meshId, materialId, bucketId, bucketCount }) {
     if (!this.allocator.active[nodeId]) return;
     const oldBucket = this.bucketIds[nodeId];
@@ -737,6 +798,9 @@ export class Scene {
       patchPass.end();
     }
 
+    // GPU 骨骼动画采样 + 层级 FK（位于 TransformUpdate 之前，以同步 BoneSocket 挂点）
+    this.animations?.encodeCompute(encoder, sceneDt);
+
     const maxDepth = this.dispatchTable.maxDepth;
     for (let level = 0; level <= maxDepth; level++) {
       const pageCount = this.dispatchTable.levelCounts[level];
@@ -763,6 +827,8 @@ export class Scene {
       }
     }
     this.particles?.dispose();
+    this.animations?.dispose();
+    this.forwardRenderables.length = 0;
     this.sceneUniformBuffer?.destroy();
     this.nodesBuffer?.destroy();
     this.pageNodeIdsBuffer?.destroy();

@@ -11,6 +11,8 @@ import { Scene } from '../src/scene/Scene.js';
 import { AnimationPlayer } from '../src/scene/AnimationPlayer.js';
 import { INVALID_ID } from '../src/scene/LevelPageAllocator.js';
 import { buildCullingWGSL } from '../src/shaders/compute/scene_compute.wgsl.js';
+import { buildAnimSampleWGSL, buildAnimHierarchyWGSL } from '../src/shaders/compute/anim_compute.wgsl.js';
+import { AnimInstanceSchema, ClipMetaSchema, BoneSocketSchema } from '../src/rhi/StructSchema.js';
 
 function createMockGPU() {
   const writes = [];
@@ -226,4 +228,104 @@ test('Native SubMesh merges primitives into one VB/IB, uses one SceneNode with c
   const cullWgsl = buildCullingWGSL();
   assert.ok(cullWgsl.includes('node.flags >> 16u'));
   assert.ok(cullWgsl.includes('let bId = node.bucketId + s;'));
+});
+
+test('GPUAnimationSystem structs, WGSL shaders, ClipPoseArena coalescing, and encodeCompute pipeline', async () => {
+  assert.equal(AnimInstanceSchema.byteSize, 64);
+  assert.equal(ClipMetaSchema.byteSize, 32);
+  assert.equal(BoneSocketSchema.byteSize, 48);
+
+  const sampleWgsl = buildAnimSampleWGSL();
+  const hierWgsl = buildAnimHierarchyWGSL();
+  assert.ok(sampleWgsl.includes('fn cs_anim_sample'));
+  assert.ok(sampleWgsl.includes('engine_sampleClipPose'));
+  assert.ok(hierWgsl.includes('fn cs_anim_hierarchy'));
+  assert.ok(hierWgsl.includes('storageBarrier()'));
+  assert.ok(hierWgsl.includes('boneSockets'));
+
+  const { gpu } = createMockGPU();
+  const res = new ResourceManager(gpu);
+  res.init();
+
+  const skel = res.registerSkeleton({
+    label: 'GpuSkel',
+    parentIndices: [INVALID_ID, 0],
+    restPos: new Float32Array([0, 0, 0, 0, 1, 0]),
+    restRot: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1]),
+    restScale: new Float32Array([1, 1, 1, 1, 1, 1]),
+    inverseBindMatrices: new Float32Array([
+      1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1,
+      1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  0, -1, 0, 1,
+    ]),
+    jointNames: ['Root', 'Hand'],
+  });
+  skel.nodeToJoint = new Map([[0, 0], [1, 1]]);
+
+  const clipA = res.registerAnimationClip({
+    key: 'clipA',
+    skeleton: skel,
+    sampleRate: 30,
+    rootMotionMode: 'XZ_ONLY',
+    glbAnim: {
+      name: 'Walk',
+      duration: 0.5,
+      channels: [
+        { targetNode: 0, path: 'translation', interpolation: 'LINEAR', times: new Float32Array([0, 0.5]), values: new Float32Array([0, 0, 0, 2, 0, 0]) },
+      ],
+    },
+  });
+  const clipB = res.registerAnimationClip({
+    key: 'clipB',
+    skeleton: skel,
+    sampleRate: 30,
+    glbAnim: { name: 'Idle', duration: 0.5, channels: [] },
+  });
+
+  assert.ok(clipA.rootMotionTrack);
+  assert.equal(clipA.poseOffset, 0);
+  assert.equal(clipB.poseOffset, 256);
+
+  // Free clipA and verify ClipPoseArena coalescing / reuse
+  res.releaseAnimationClip(clipA, true);
+  assert.equal(res.clipPoseArena.allocatedPoses, 256);
+
+  const mesh = res.registerMesh({
+    label: 'GpuMesh',
+    positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    uvs: new Float32Array([0, 0, 1, 0, 0, 1]),
+    indices: new Uint16Array([0, 1, 2]),
+    joints: new Uint16Array([0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]),
+    weights: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]),
+    skeleton: skel,
+  });
+  const mat = res.createMaterial({ label: 'GpuMat', effect: DefaultSkinnedPBRShader });
+  const scene = new Scene(gpu, { name: 'GpuAnimScene', maxPages: 8, resources: res });
+  await scene.init();
+
+  const fakeGLB = {
+    path: '/gpu_test.glb',
+    skeletons: [skel],
+    meshes: [{ name: 'm', skinIndex: 0, mesh, materials: [mat], primitives: [{ mesh, material: mat, skeleton: skel }] }],
+    animations: [{ name: 'Idle', duration: 0.5, channels: [] }],
+  };
+
+  const inst = scene.animations.instantiateGLB(fakeGLB, { animIndex: 0, time: 0.1 });
+  const weaponNode = scene.createNode({ parentId: inst.nodeId });
+  inst.attachSocket('Hand', weaponNode, { localPos: [0, 0.2, 0] });
+
+  const dispatchedPasses = [];
+  const mockEncoder = {
+    beginComputePass: (desc) => {
+      dispatchedPasses.push(desc.label);
+      return { setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {} };
+    },
+  };
+  scene.animations.encodeCompute(mockEncoder, 1 / 60);
+  assert.deepEqual(dispatchedPasses, ['GpuAnimScene_AnimSampleCS', 'GpuAnimScene_AnimHierarchyCS']);
+
+  inst.dispose();
+  assert.equal(scene.animations.instances.length, 0);
+  assert.equal(scene.animations.sockets.length, 0);
+  assert.equal(scene.boneSlabAllocator.allocatedBones, 0);
 });

@@ -9,6 +9,7 @@
   "scripts": {
     "start": "electron .",
     "lastdance": "electron . --lastdance",
+    "editor": "electron . --lastdance-editor",
     "web:pack": "node WebServer/pack.mjs",
     "web:serve": "node WebServer/server.mjs --pack",
     "web:https": "node WebServer/server.mjs --pack --https"

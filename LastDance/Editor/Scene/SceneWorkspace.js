@@ -1,0 +1,299 @@
+/**
+ * SceneWorkspace：编辑器主场景工作区。
+ * - 持有主 `Scene`、地面网格/坐标轴辅助线与场景对象列表（Box / GLB Skinned Character / 未来扩展特效与灯光）；
+ * - 选中带骨架对象后可一键进入原地 `Resource Edit`（自动隐藏原节点并生成临时预览对象）；
+ * - 支持加载 VFS 资产（如 `/Player_Child/Player_Child.glb`）或本地磁盘 `.glb` 放入场景。
+ */
+
+import { Scene } from '../../src/scene/Scene.js';
+import { INVALID_ID } from '../../src/scene/LevelPageAllocator.js';
+import { DefaultPBRShader, createBoxMesh } from '../../src/resource/ResourceManager.js';
+import { computeNodeWorldTransform } from '../../src/scene/PhysicsSync.js';
+import { Quat } from '../../src/math/Math.js';
+import { ViewportGizmos } from '../Core/ViewportGizmos.js';
+import { FileIO } from '../Core/FileIO.js';
+import { renderSceneHierarchy, renderSceneInspector } from './ScenePanels.js';
+
+export class SceneWorkspace {
+  /**
+   * @param {import('../Core/EditorApp.js').EditorApp} app
+   */
+  constructor(app) {
+    this.app = app;
+    this.scene = null;
+    this.gizmos = null;
+    this.boxMesh = null;
+    this.defaultMat = null;
+    this.floorMat = null;
+
+    /** @type {Array<{ id: string, name: string, type: 'box' | 'skinned_glb' | 'empty', nodeId: number, glbAsset?: object, animInst?: object, rawBytes?: Uint8Array | null, vfsPath?: string | null, eulerDeg: number[] }>} */
+    this.objects = [];
+    this.selectedId = null;
+    this._idCounter = 1;
+    this._qTmp = new Float32Array(4);
+  }
+
+  async init() {
+    const { gpu, resources, renderer } = this.app;
+    this.scene = new Scene(gpu, { name: 'Editor_MainScene', maxPages: 128, resources });
+    await this.scene.init();
+
+    this.scene.dirLight.direction = [-0.45, -0.82, -0.35];
+    this.scene.dirLight.color = [1.0, 0.97, 0.92];
+    this.scene.dirLight.intensity = 3.0;
+    this.scene.dirLight.shadowExtent = 18;
+    this.scene.ambient = { color: [0.26, 0.30, 0.38], intensity: 0.8 };
+
+    this.scene.addPointLight({
+      nodeId: INVALID_ID,
+      localOffset: [-5, 4.5, 5],
+      color: [0.4, 0.78, 1.0],
+      intensity: 12.0,
+      radius: 16.0,
+    });
+    this.scene.addPointLight({
+      nodeId: INVALID_ID,
+      localOffset: [5, 4.5, -5],
+      color: [1.0, 0.62, 0.35],
+      intensity: 12.0,
+      radius: 16.0,
+    });
+
+    this.boxMesh = createBoxMesh(resources, 'Editor_BoxMesh');
+    this.floorMat = resources.createMaterial({
+      label: 'Editor_FloorMat',
+      effect: DefaultPBRShader,
+      baseColor: [0.24, 0.26, 0.30, 1.0],
+      metallic: 0.05,
+      roughness: 0.88,
+      persistent: true,
+    });
+    this.defaultMat = resources.createMaterial({
+      label: 'Editor_DefaultMat',
+      effect: DefaultPBRShader,
+      baseColor: [0.58, 0.66, 0.78, 1.0],
+      metallic: 0.15,
+      roughness: 0.5,
+      persistent: true,
+    });
+
+    // 地面（非编辑对象，仅作阴影接收面）
+    this.scene.createMeshNode({
+      mesh: this.boxMesh,
+      material: this.floorMat,
+      pos: [0, -0.25, 0],
+      scale: [40, 0.5, 40],
+      castShadow: false,
+    });
+
+    // 参照台阶（方便原地编辑 Root Motion 时直接参照真实高度）
+    this.addBox({ name: 'Ref_Step_0.3m', pos: [2.8, 0.15, 0], scale: [1.2, 0.3, 2.6] });
+    this.addBox({ name: 'Ref_Step_0.6m', pos: [4.0, 0.30, 0], scale: [1.2, 0.6, 2.6] });
+
+    this.gizmos = new ViewportGizmos(gpu, this.scene);
+    await this.gizmos.init({ halfExtent: 16, step: 1 });
+
+    // 若 VFS 中存在 Player_Child.glb，自动放进场景作为默认角色
+    const defaultGlb = '/Player_Child/Player_Child.glb';
+    if (resources.vfs.exists(defaultGlb)) {
+      try {
+        this.app.setStatus(`Loading ${defaultGlb}...`);
+        await this.spawnGLBFromVFS(defaultGlb, { pos: [0, 0, 0], scale: [1.35, 1.35, 1.35] });
+      } catch (err) {
+        console.warn('[SceneWorkspace] Failed to auto-load default GLB:', err);
+      }
+    }
+
+    await renderer.warmUpScene(this.scene);
+    this.refreshPanels();
+  }
+
+  addBox({ name = null, pos = [0, 0.5, 0], scale = [1, 1, 1] } = {}) {
+    const id = `obj_${this._idCounter++}`;
+    const nodeId = this.scene.createMeshNode({
+      mesh: this.boxMesh,
+      material: this.defaultMat,
+      pos,
+      scale,
+      castShadow: true,
+    });
+    const entry = {
+      id,
+      name: name || `Box_${this._idCounter - 1}`,
+      type: 'box',
+      nodeId,
+      eulerDeg: [0, 0, 0],
+    };
+    this.objects.push(entry);
+    this.selectObject(id);
+    return entry;
+  }
+
+  async spawnGLBFromVFS(logicalPath, { pos = [0, 0, 0], scale = [1, 1, 1] } = {}) {
+    const glbAsset = await this.app.resources.loadGLB(logicalPath, {
+      persistent: true,
+      lazyAnimations: true,
+      mergeSubMeshes: true,
+    });
+    return this._spawnGLBAsset(glbAsset, {
+      name: logicalPath.split('/').pop(),
+      pos,
+      scale,
+      vfsPath: logicalPath,
+      rawBytes: null,
+    });
+  }
+
+  async importLocalGLB() {
+    const picked = await FileIO.pickLocalBinaryFile({ accept: '.glb' });
+    if (!picked) return null;
+    const virtualPath = `/__editor_local__/${Date.now()}_${picked.name}`;
+    this.app.resources.vfs.mountMemoryFile?.(virtualPath, picked.bytes);
+    // 若 MemoryFS 未挂载为 overlay，直接调用 parse/loadGLBFromBuffer 或临时挂载
+    let glbAsset;
+    if (this.app.resources.vfs.exists(virtualPath)) {
+      glbAsset = await this.app.resources.loadGLB(virtualPath, {
+        persistent: true,
+        lazyAnimations: true,
+        mergeSubMeshes: true,
+      });
+    } else {
+      // 直接挂载内存文件系统 overlay
+      const { MemoryFileSystem } = await import('../../src/resource/VirtualFileSystem.js');
+      if (!this._localMemFS) {
+        this._localMemFS = new MemoryFileSystem('EditorLocalOverlay');
+        this.app.resources.vfs.mount('/__editor_local__', this._localMemFS, 100);
+      }
+      this._localMemFS.addFile(virtualPath.replace('/__editor_local__', ''), picked.bytes);
+      glbAsset = await this.app.resources.loadGLB(virtualPath, {
+        persistent: true,
+        lazyAnimations: true,
+        mergeSubMeshes: true,
+      });
+    }
+    const obj = this._spawnGLBAsset(glbAsset, {
+      name: picked.name,
+      pos: [0, 0, 0],
+      scale: [1, 1, 1],
+      vfsPath: null,
+      rawBytes: picked.bytes,
+    });
+    this.app.setStatus(`Imported ${picked.name}`);
+    return obj;
+  }
+
+  _spawnGLBAsset(glbAsset, { name, pos, scale, vfsPath, rawBytes }) {
+    const id = `obj_${this._idCounter++}`;
+    let nodeId = INVALID_ID;
+    let animInst = null;
+    let type = 'empty';
+
+    if (glbAsset.skeletons?.length > 0) {
+      type = 'skinned_glb';
+      animInst = this.scene.animations.instantiateGLB(glbAsset, {
+        pos,
+        scale,
+        animIndex: 0,
+        loop: true,
+        castShadow: true,
+        fallbackMaterial: this.defaultMat,
+      });
+      const names = glbAsset.allAnimationNames || [];
+      const idle = names.find((n) => n === 'Wait_Normal' || n === 'Wait') || names[0];
+      if (idle) {
+        animInst.setClipAsync(idle, { loop: true });
+      }
+      nodeId = animInst.rootNodeId;
+    } else if (glbAsset.meshes?.length > 0) {
+      type = 'box';
+      const firstMesh = glbAsset.meshes[0];
+      nodeId = this.scene.createMeshNode({
+        mesh: firstMesh.mesh || firstMesh.primitives?.[0]?.mesh,
+        materials: firstMesh.materials || [firstMesh.primitives?.[0]?.material || this.defaultMat],
+        pos,
+        scale,
+        castShadow: true,
+      });
+    } else {
+      nodeId = this.scene.createNode({ pos, scale });
+    }
+
+    const entry = {
+      id,
+      name: name || `Asset_${this._idCounter - 1}`,
+      type,
+      nodeId,
+      glbAsset,
+      animInst,
+      vfsPath,
+      rawBytes,
+      eulerDeg: [0, 0, 0],
+    };
+    this.objects.push(entry);
+    this.selectObject(id);
+    return entry;
+  }
+
+  getSelectedObject() {
+    return this.objects.find((o) => o.id === this.selectedId) || null;
+  }
+
+  getSelectedWorldPos() {
+    const obj = this.getSelectedObject();
+    if (!obj || obj.nodeId === INVALID_ID) return null;
+    return Array.from(computeNodeWorldTransform(this.scene, obj.nodeId).pos);
+  }
+
+  selectObject(id) {
+    this.selectedId = id;
+    if (!this.app.activeResourceEditor) {
+      this.refreshPanels();
+    }
+  }
+
+  deleteObject(id) {
+    const idx = this.objects.findIndex((o) => o.id === id);
+    if (idx === -1) return;
+    const obj = this.objects[idx];
+    if (obj.animInst) {
+      obj.animInst.dispose();
+    } else if (obj.nodeId !== INVALID_ID) {
+      this.scene.destroyNode(obj.nodeId);
+    }
+    this.objects.splice(idx, 1);
+    if (this.selectedId === id) {
+      this.selectedId = this.objects[0]?.id || null;
+    }
+    this.refreshPanels();
+  }
+
+  setObjectTransform(obj, { pos, eulerDeg, scale }) {
+    if (!obj || obj.nodeId === INVALID_ID) return;
+    let rot;
+    if (eulerDeg) {
+      obj.eulerDeg = [...eulerDeg];
+      const d2r = Math.PI / 180;
+      rot = Quat.fromEulerXYZ(this._qTmp, eulerDeg[0] * d2r, eulerDeg[1] * d2r, eulerDeg[2] * d2r);
+    }
+    this.scene.setLocalTransform(obj.nodeId, { pos, rot, scale });
+  }
+
+  refreshPanels() {
+    if (this.app.activeResourceEditor) return;
+    renderSceneHierarchy(this.app.dom.leftPanelEl, this);
+    renderSceneInspector(this.app.dom.rightPanelEl, this);
+  }
+
+  update(_deltaSec) {
+    // 场景中普通对象由 GPUAnimationSystem 自动步进；原地编辑的临时预览对象由 ResourceEditor.update 驱动
+  }
+
+  dispose() {
+    for (const obj of this.objects) {
+      if (obj.animInst) obj.animInst.dispose();
+    }
+    this.objects.length = 0;
+    this.gizmos?.dispose();
+    this.scene?.dispose();
+  }
+}

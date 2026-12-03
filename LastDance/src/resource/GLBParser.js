@@ -606,6 +606,7 @@ export function parseGLB(buffer, { lazyAnimations = false } = {}) {
       name: anim.name || `anim_${aIdx}`,
       duration,
       channels,
+      extras: anim.extras ?? null,
     };
   };
 
@@ -626,6 +627,7 @@ export function parseGLB(buffer, { lazyAnimations = false } = {}) {
         channelCount: anim.channels ? anim.channels.length : 0,
         duration: 0,
         channels: null,
+        extras: anim.extras ?? null,
         lazy: true,
         decode: () => decodeAnimation(aIdx),
       }))
@@ -637,6 +639,7 @@ export function parseGLB(buffer, { lazyAnimations = false } = {}) {
 
   return {
     asset: json.asset || { version: '2.0' },
+    extras: json.extras ?? null,
     meshes,
     skins,
     materials,

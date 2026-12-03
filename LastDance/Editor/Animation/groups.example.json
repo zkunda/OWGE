@@ -1,0 +1,26 @@
+{
+  "mesh": "Player_Child_mesh.glb",
+  "groups": {
+    "locomotion": [
+      "*Walk*",
+      "*Run*",
+      "*Jump*",
+      "*BackFlip*",
+      "*Climb*",
+      "*Swim*"
+    ],
+    "combat": [
+      "*Sword*",
+      "*Shield*",
+      "*Boomerang*",
+      "*Bow*",
+      "*Bomb*"
+    ],
+    "items": [
+      "*Bottle*",
+      "*Hookshot*",
+      "*Ocarina*"
+    ]
+  },
+  "rest": "misc.glb"
+}

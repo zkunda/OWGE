@@ -296,3 +296,43 @@ export const LocalBonePoseSchema = defineStruct('LocalBonePose', [
   ['scale', 'vec3f'],
   ['pad1', 'f32'],
 ]);
+
+export const AnimInstanceSchema = defineStruct('AnimInstance', [
+  ['nodeId', 'u32'],
+  ['skeletonOffset', 'u32'],
+  ['skinOffset', 'u32'],
+  ['flags', 'u32'],
+  ['clipAId', 'u32'],
+  ['clipATime', 'f32'],
+  ['boneCount', 'u32'],
+  ['blendWeight', 'f32'],
+  ['clipBId', 'u32'],
+  ['clipBTime', 'f32'],
+  ['maxDepth', 'u32'],
+  ['pad0', 'u32'],
+  ['layerClipId', 'u32'],
+  ['layerTime', 'f32'],
+  ['layerWeight', 'f32'],
+  ['layerMaskOffset', 'u32'],
+]);
+
+export const ClipMetaSchema = defineStruct('ClipMeta', [
+  ['poseOffset', 'u32'],
+  ['frameCount', 'u32'],
+  ['alignedBoneCount', 'u32'],
+  ['sampleRate', 'f32'],
+  ['duration', 'f32'],
+  ['flags', 'u32'],
+  ['pad0', 'u32'],
+  ['pad1', 'u32'],
+]);
+
+export const BoneSocketSchema = defineStruct('BoneSocket', [
+  ['animIdx', 'u32'],
+  ['boneIndex', 'u32'],
+  ['targetNodeId', 'u32'],
+  ['pad0', 'u32'],
+  ['localOffsetPos', 'vec3f'],
+  ['pad1', 'f32'],
+  ['localOffsetRot', 'vec4f'],
+]);

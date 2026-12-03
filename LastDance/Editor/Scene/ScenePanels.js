@@ -1,0 +1,129 @@
+/**
+ * ScenePanels：场景工作区的左侧 Hierarchy 树与右侧 Instance Inspector（含原地 Resource Edit 入口）。
+ */
+
+import { el, createSection, createVec3Row, createButton } from '../Core/UIKit.js';
+
+export function renderSceneHierarchy(container, workspace) {
+  container.innerHTML = '';
+
+  const menu = el('div', { className: 'ed-dropdown-menu ed-dropdown-right ed-hidden' });
+  const closeMenu = () => menu.classList.add('ed-hidden');
+
+  const addMenuItem = (label, action) => {
+    menu.appendChild(el('button', {
+      className: 'ed-dropdown-item',
+      text: label,
+      onClick: (e) => {
+        e.stopPropagation();
+        closeMenu();
+        action();
+      },
+    }));
+  };
+  addMenuItem('Box', () => workspace.addBox());
+  addMenuItem('Import GLB...', () => workspace.importLocalGLB());
+
+  const addBtn = createButton('+ Add ▾', (e) => {
+    e.stopPropagation();
+    const willOpen = menu.classList.contains('ed-hidden');
+    menu.classList.toggle('ed-hidden', !willOpen);
+    if (willOpen) {
+      window.addEventListener('click', closeMenu, { once: true });
+    }
+  });
+
+  const searchInput = el('input', {
+    type: 'text',
+    className: 'ed-input',
+    placeholder: 'Search...',
+    value: workspace.searchQuery || '',
+  });
+
+  const list = el('div', { className: 'ed-list ed-list-tall' });
+  const renderItems = () => {
+    list.innerHTML = '';
+    const q = (workspace.searchQuery || '').trim().toLowerCase();
+    for (const obj of workspace.objects) {
+      if (q && !obj.name.toLowerCase().includes(q)) continue;
+      const isSel = obj.id === workspace.selectedId;
+      const item = el('div', {
+        className: `ed-list-item${isSel ? ' selected' : ''}`,
+        onClick: () => workspace.selectObject(obj.id),
+        onDblclick: () => {
+          if (obj.type === 'skinned_glb') {
+            workspace.app.openResourceEditor('animation', { targetObject: obj });
+          }
+        },
+      },
+        el('span', { className: 'ed-list-name', text: obj.name })
+      );
+      list.appendChild(item);
+    }
+  };
+
+  searchInput.addEventListener('input', () => {
+    workspace.searchQuery = searchInput.value;
+    renderItems();
+  });
+
+  renderItems();
+
+  const headerBar = el('div', { className: 'ed-search-bar' },
+    searchInput,
+    el('div', { className: 'ed-dropdown' }, addBtn, menu)
+  );
+
+  container.appendChild(el('div', { className: 'ed-section' },
+    headerBar,
+    el('div', { className: 'ed-section-body' }, list)
+  ));
+}
+
+export function renderSceneInspector(container, workspace) {
+  container.innerHTML = '';
+  const obj = workspace.getSelectedObject();
+  if (!obj) {
+    container.appendChild(createSection('Inspector', el('div', {
+      className: 'ed-muted',
+      text: 'Select an object in Scene Hierarchy or import a .glb asset.',
+    })));
+    return;
+  }
+
+  const scene = workspace.scene;
+  const p0 = obj.nodeId * 3;
+  const pos = [scene.localPos[p0], scene.localPos[p0 + 1], scene.localPos[p0 + 2]];
+  const scale = [scene.localScale[p0], scene.localScale[p0 + 1], scene.localScale[p0 + 2]];
+
+  const transformSec = createSection('Instance Transform',
+    createVec3Row('Position', pos, (v) => workspace.setObjectTransform(obj, { pos: v }), { step: 0.1 }),
+    createVec3Row('Rotation', obj.eulerDeg || [0, 0, 0], (v) => workspace.setObjectTransform(obj, { eulerDeg: v }), { step: 5 }),
+    createVec3Row('Scale', scale, (v) => workspace.setObjectTransform(obj, { scale: v }), { step: 0.05 })
+  );
+  container.appendChild(transformSec);
+
+  if (obj.type === 'skinned_glb' && obj.glbAsset) {
+    const animCount = obj.glbAsset.allAnimationNames?.length || obj.glbAsset.animations?.length || 0;
+    const boneCount = obj.glbAsset.skeletons?.[0]?.boneCount || 0;
+    const resSec = createSection('Resource Asset (In-Place Edit)',
+      el('div', { className: 'ed-kv', text: `Asset: ${obj.vfsPath || obj.name}` }),
+      el('div', { className: 'ed-kv', text: `Bones: ${boneCount} | Animations: ${animCount}` }),
+      el('div', { className: 'ed-hint', text: '进入原地编辑将临时隐藏场景中的该对象，并用独立预览体编辑 Root Motion，不污染场景数据。' }),
+      createButton('Edit Animation & Root Motion', () => {
+        workspace.app.openResourceEditor('animation', { targetObject: obj });
+      }, { variant: 'accent' })
+    );
+    container.appendChild(resSec);
+  }
+
+  container.appendChild(createSection('Actions',
+    el('div', { className: 'ed-toolbar-row' },
+      createButton('Focus (F)', () => {
+        const p = workspace.getSelectedWorldPos();
+        if (p) workspace.app.cameraCtrl.focusOn([p[0], p[1] + 0.9, p[2]]);
+      }),
+      createButton('Delete', () => workspace.deleteObject(obj.id), { variant: 'danger' })
+    )
+  ));
+}

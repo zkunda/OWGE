@@ -1308,8 +1308,10 @@ export class DeferredRenderer {
         lightPass.end();
       });
 
-      // 6c. Forward Transparent Pass（GPU Particle Multi-Camera Billboard + Soft Particles）
-      if (scene.particles && scene.particles.emitters.length > 0) {
+      // 6c. Forward Transparent Pass（GPU Particle + 可插拔自定义 Forward Renderables，如 Lines3D / Gizmo）
+      const hasParticles = !!(scene.particles && scene.particles.emitters.length > 0);
+      const hasForwardRenderables = !!(scene.forwardRenderables && scene.forwardRenderables.length > 0);
+      if (hasParticles || hasForwardRenderables) {
         track(`ForwardTransparentPass_Cam${camIdx}`, () => {
           const forwardPass = encoder.beginRenderPass({
             label: `ForwardTransparentPass_Cam${camIdx}`,
@@ -1323,7 +1325,27 @@ export class DeferredRenderer {
               depthReadOnly: true,
             },
           });
-          scene.particles.encodeRender(forwardPass, this.engineGroup0, gbuf.particleViewGroup2, camDynOffset);
+          if (hasParticles) {
+            scene.particles.encodeRender(forwardPass, this.engineGroup0, gbuf.particleViewGroup2, camDynOffset);
+          }
+          if (hasForwardRenderables) {
+            const forwardCtx = {
+              gpu: this.gpu,
+              scene,
+              engineGroup0: this.engineGroup0,
+              sceneReadGroup1: scene.sharedReadGroup1,
+              viewGroup2: gbuf.particleViewGroup2,
+              viewDynOffset: camDynOffset,
+              camera: cam,
+              camIdx,
+            };
+            for (let i = 0; i < scene.forwardRenderables.length; i++) {
+              const renderable = scene.forwardRenderables[i];
+              if (renderable && renderable.visible !== false) {
+                renderable.encodeRender(forwardPass, forwardCtx);
+              }
+            }
+          }
           forwardPass.end();
         });
       }
