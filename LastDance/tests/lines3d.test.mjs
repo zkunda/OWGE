@@ -8,7 +8,7 @@ globalThis.GPUTextureUsage ??= { TEXTURE_BINDING: 4, COPY_DST: 2 };
 import { Lines3D, Lines3DUniformSchema } from '../src/scene/Lines3D.js';
 import { Scene } from '../src/scene/Scene.js';
 import { INVALID_ID } from '../src/scene/LevelPageAllocator.js';
-import * as crashcat from '../src/thirdparty/crashcat.js';
+import * as crashcat from '../../shared/thirdparty/crashcat.js';
 
 crashcat.registerAll();
 

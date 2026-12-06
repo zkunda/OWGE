@@ -28,15 +28,17 @@
 ## 2. 文件布局
 
 ```text
-LastDance/
-├── PhysicsEngine.md                  # 本文档
-├── src/
-│   ├── thirdparty/
-│   │   └── crashcat.js               # Crashcat 0.0.5 + mathcat 0.0.13 自包含可读单文件原生 ESM（MIT）
-│   └── scene/
-│       └── PhysicsSync.js            # 可选轻量胶水：CPU 世界变换级联、双向同步、TriMesh 提取
-└── tests/
-    └── physics_sync.test.mjs         # Crashcat + TriMesh + Raycast + KCC + PhysicsSync 单元测试
+OWGE/
+├── shared/
+│   └── thirdparty/
+│       └── crashcat.js               # Crashcat 0.0.5 + mathcat 0.0.13 自包含可读单文件原生 ESM（Client/Server 共享，MIT）
+└── LastDance/
+    ├── PhysicsEngine.md              # 本文档
+    ├── src/
+    │   └── scene/
+    │       └── PhysicsSync.js        # 可选轻量胶水：CPU 世界变换级联、双向同步、TriMesh 提取
+    └── tests/
+        └── physics_sync.test.mjs     # Crashcat + TriMesh + Raycast + KCC + PhysicsSync 单元测试
 ```
 
 ---
@@ -45,9 +47,9 @@ LastDance/
 
 ### 3.1 按需加载与创建世界
 ```js
-// 支持静态 import，也支持按场景需求动态懒加载：
-const crashcat = await import('./thirdparty/crashcat.js');
-const { PhysicsSync, extractMeshTriangles } = await import('./scene/PhysicsSync.js');
+// 支持静态 import，也支持按场景需求动态懒加载（以 LastDance/src/scene/* 为例）：
+const crashcat = await import('../../../shared/thirdparty/crashcat.js');
+const { PhysicsSync, extractMeshTriangles } = await import('./PhysicsSync.js');
 
 // 1. 注册碰撞形状（全局调用一次即可）
 crashcat.registerAll();

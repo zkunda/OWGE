@@ -12,7 +12,7 @@ import { PhysicsSync } from '../src/scene/PhysicsSync.js';
 import { LevelPageAllocator, INVALID_ID } from '../src/scene/LevelPageAllocator.js';
 import { LocalBonePoseSchema } from '../src/rhi/StructSchema.js';
 import { Quat } from '../src/math/Math.js';
-import * as crashcat from '../src/thirdparty/crashcat.js';
+import * as crashcat from '../../shared/thirdparty/crashcat.js';
 
 crashcat.registerAll();
 

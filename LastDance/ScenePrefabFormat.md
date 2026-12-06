@@ -336,3 +336,18 @@
 4. **退出清理与恢复（`onExit`）**：
    - 彻底销毁 `previewRootNodeId` 及其下所有临时子节点与关联资源（动画实例、灯光、粒子、辅助线），恢复原场景节点可见性；未保存的修改直接丢弃，零残留。
 
+
+---
+
+## 9. 旁挂导航资产约定（`*.navmesh.json` 同目录自动发现）
+
+为保持 `*.scene.json` 的纯粹性与解耦，**场景文件本身不记录 NavMesh 引用、不记录 `navMeshConfig` 烘焙参数，也不记录运行框架模式（Standalone / Net Client）**，导航数据统一通过同目录命名约定自动关联：
+
+1. **命名与路径规则**：
+   - 若场景路径为 `<dir>/<name>.scene.json`，其对应的导航网格文件固定为同目录下的 **`<dir>/<name>.navmesh.json`**（例如 `/scenes/net_arena.scene.json` ↔ `/scenes/net_arena.navmesh.json`）。
+2. **文件内容（`navcat-json` v1 过渡格式）**：
+   - 由 [NavMeshBuilder.js](../shared/navigation/NavMeshBuilder.js) 统一序列化与反序列化，包含 `version`、`format`、`sceneName`、`config`（烘焙参数）、`colliders`（预留静态碰撞体元数据）与原生 `navcat` `navMesh` 对象。
+   - 后期可按需平滑演进为同目录紧凑 Binary `.navmesh`（仅存 `TileParams` 五段连续 `TypedArray`），不改动 `*.scene.json`。
+3. **编辑器与双端自动发现**：
+   - **编辑器（`SceneWorkspace`）**：加载场景时自动检测同目录 `<name>.navmesh.json`；若存在则自动回填 `SceneSettings → Nav` 面板的 `navMeshConfig` 并在视口渲染 `Lines3D` 预览线框；点击 `Build NavMesh` 时直接覆盖写回同目录文件。
+   - **客户端 / 服务端运行时**：按需根据场景路径推导同目录 `.navmesh.json` 加载并按路径做资源级只读缓存，零场景耦合。

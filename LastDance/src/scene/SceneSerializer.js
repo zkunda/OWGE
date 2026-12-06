@@ -778,7 +778,7 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
   let physics = null;
   if (needsPhysics) {
     const [crashcat, { PhysicsSync }] = await Promise.all([
-      import('../thirdparty/crashcat.js'),
+      import('../../../shared/thirdparty/crashcat.js'),
       import('./PhysicsSync.js'),
     ]);
     crashcat.registerAll();
@@ -795,9 +795,15 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
     physics = { crashcat, world, sync, objMoving, objStatic, bodies: new Map(), kccs: new Map() };
   }
 
+  const netSyncNodes = [];
+
   for (const n of sortedNodes) {
     const nodeId = idToNodeId.get(n.id);
     const c = n.components;
+
+    if (c.netSync) {
+      netSyncNodes.push({ id: n.id, nodeId, config: c.netSync });
+    }
 
     if (c.animation?.sockets && animInstances.has(n.id)) {
       const animInst = animInstances.get(n.id);
@@ -902,11 +908,13 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
 
   return {
     scene,
+    sceneDoc,
     physics,
     cameras,
     animations: animInstances,
     idToNodeId,
     nodeIdToId,
+    netSyncNodes,
     getNodeId: (id) => idToNodeId.get(id) ?? INVALID_ID,
     getAnim: (id) => animInstances.get(id) ?? null,
     dispose() {

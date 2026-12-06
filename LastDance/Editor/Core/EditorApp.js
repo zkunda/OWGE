@@ -51,6 +51,8 @@ export class EditorApp {
     this.pieSession = null;
     /** @type {((host: object) => Promise<object> | object) | null} */
     this._pieFactory = null;
+    /** @type {'standalone' | 'net_client'} */
+    this.playMode = 'standalone';
 
     this.running = false;
     this.rafId = 0;
@@ -243,6 +245,9 @@ export class EditorApp {
       this.dom.playBtnEl.classList.toggle('ed-btn-accent', !inPie);
       this.dom.playBtnEl.disabled = !inPie && Boolean(resEd);
     }
+    if (this.dom.playModeSelectEl) {
+      this.dom.playModeSelectEl.disabled = inPie;
+    }
     if (this.dom.exitResourceBtnEl) {
       this.dom.exitResourceBtnEl.classList.toggle('ed-hidden', !resEd || inPie);
     }
@@ -263,6 +268,12 @@ export class EditorApp {
         this.stopPlay();
       } else {
         this.startPlay();
+      }
+    });
+    this.dom.playModeSelectEl?.addEventListener('change', (e) => {
+      const val = e.target?.value;
+      if (val === 'standalone' || val === 'net_client') {
+        this.playMode = val;
       }
     });
     this.dom.exitResourceBtnEl?.addEventListener('click', () => this.closeResourceEditor());

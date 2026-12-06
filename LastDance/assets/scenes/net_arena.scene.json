@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "name": "NetArena_30x20",
+  "environment": {
+    "dirLight": {
+      "direction": [0.45, -0.82, 0.35],
+      "color": [1.0, 0.98, 0.94],
+      "intensity": 2.6,
+      "shadowExtent": 20
+    },
+    "ambient": {
+      "color": [0.22, 0.25, 0.3],
+      "intensity": 0.7
+    }
+  },
+  "nodes": [
+    {
+      "id": "wall_north",
+      "name": "Wall_North",
+      "pos": [0, 0.75, -10.25],
+      "scale": [30.5, 1.5, 0.5],
+      "components": { "mesh": { "primitive": "box" } }
+    },
+    {
+      "id": "wall_south",
+      "name": "Wall_South",
+      "pos": [0, 0.75, 10.25],
+      "scale": [30.5, 1.5, 0.5],
+      "components": { "mesh": { "primitive": "box" } }
+    },
+    {
+      "id": "wall_west",
+      "name": "Wall_West",
+      "pos": [-15.25, 0.75, 0],
+      "scale": [0.5, 1.5, 20],
+      "components": { "mesh": { "primitive": "box" } }
+    },
+    {
+      "id": "wall_east",
+      "name": "Wall_East",
+      "pos": [15.25, 0.75, 0],
+      "scale": [0.5, 1.5, 20],
+      "components": { "mesh": { "primitive": "box" } }
+    },
+    {
+      "id": "pillar_left",
+      "name": "Pillar_Left",
+      "pos": [-4.5, 1.5, 0],
+      "scale": [1.6, 3.0, 1.6],
+      "components": { "mesh": { "primitive": "box" } }
+    },
+    {
+      "id": "pillar_right",
+      "name": "Pillar_Right",
+      "pos": [4.5, 1.5, 0],
+      "scale": [1.6, 3.0, 1.6],
+      "components": { "mesh": { "primitive": "box" } }
+    },
+    {
+      "id": "platform_left",
+      "name": "Platform_Left",
+      "pos": [-10.5, 0.25, 0],
+      "scale": [4.0, 0.5, 6.0],
+      "components": { "mesh": { "primitive": "box" } }
+    },
+    {
+      "id": "platform_right",
+      "name": "Platform_Right",
+      "pos": [10.5, 0.25, 0],
+      "scale": [4.0, 0.5, 6.0],
+      "components": { "mesh": { "primitive": "box" } }
+    }
+  ]
+}

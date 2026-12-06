@@ -11,6 +11,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(__dirname, 'dist');
 const LIVE_DIR = path.join(ROOT_DIR, 'LastDance');
+const SHARED_DIR = path.join(ROOT_DIR, 'shared');
 const CERTS_DIR = path.join(__dirname, 'certs');
 
 const MIME_TYPES = {
@@ -194,6 +195,8 @@ function resolveServeRoot(opts) {
 function createRequestHandler(serveRoot) {
   const rootResolved = path.resolve(serveRoot);
   const rootPrefix = rootResolved.endsWith(path.sep) ? rootResolved : rootResolved + path.sep;
+  const sharedResolved = path.resolve(SHARED_DIR);
+  const sharedPrefix = sharedResolved.endsWith(path.sep) ? sharedResolved : sharedResolved + path.sep;
 
   return (req, res) => {
     const method = req.method || 'GET';
@@ -221,6 +224,17 @@ function createRequestHandler(serveRoot) {
       res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Forbidden');
       return;
+    }
+
+    if (!fs.existsSync(filePath) && (reqPath === '/shared' || reqPath.startsWith('/shared/'))) {
+      const sharedRel = reqPath.slice('/shared'.length).replace(/^\/+/, '');
+      const sharedCandidate = path.resolve(sharedResolved, sharedRel);
+      if (sharedCandidate !== sharedResolved && !sharedCandidate.startsWith(sharedPrefix)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Forbidden');
+        return;
+      }
+      filePath = sharedCandidate;
     }
 
     if (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) {

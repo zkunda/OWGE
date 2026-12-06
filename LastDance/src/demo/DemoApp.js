@@ -10,6 +10,8 @@ import { Camera } from '../scene/Camera.js';
 import { RenderTarget } from '../render/RenderTarget.js';
 import { DefaultPBRShader, createBoxMesh } from '../resource/ResourceManager.js';
 import { Quat } from '../math/Math.js';
+import { NetClient } from '../net/NetClient.js';
+import { ClientType } from '../../../shared/protocol/Codec.js';
 
 const PulseStripeShader = {
   id: 'pulse_stripe_pbr',
@@ -171,10 +173,12 @@ export class DemoApp {
     this.animPaused = false;
     this._keys = new Set();
     this._unbindCallbacks = [];
+    this.netClient = new NetClient({ clientType: ClientType.WEB });
   }
 
   async init() {
     await this.engine.init();
+    this.netClient.connect();
 
     this.pipRenderTarget = new RenderTarget(this.engine.gpu, {
       label: 'PipCamRT',
@@ -524,7 +528,7 @@ export class DemoApp {
 
   async _buildKccDemoScene({ boxMesh, floorMat, armAMat, armBMat, goldMat, pillarMat, cargoMat }) {
     const [crashcat, { PhysicsSync }, { Lines3D }] = await Promise.all([
-      import('../thirdparty/crashcat.js'),
+      import('../../../shared/thirdparty/crashcat.js'),
       import('../scene/PhysicsSync.js'),
       import('../scene/Lines3D.js'),
     ]);
@@ -1204,6 +1208,7 @@ export class DemoApp {
       `Res: ${gpu.width}x${gpu.height} | FPS: ${this.engine.currentFps} | Cams: ${s.cameraCount} (PIP[P]: ${this.enablePipCamera ? 'ON' : 'OFF'}) | View: ${debugNames[this.engine.renderer.debugMode]}\n` +
       `Nodes: ${s.activeNodes} | ActivePages: ${s.activePages} | MaxDepth: ${s.maxDepth} | Buckets: ${s.buckets} | PtLights: ${s.pointLights} | Emitters: ${s.emitterCount ?? 0}\n` +
       extraLine +
+      `Server: ${this.netClient.getStatusText()}\n` +
       `VFS: ${vfsInfo} | indirect-first-instance: ${gpu.supportsIndirectFirstInstance} | Validation: ${valErr}\n` +
       controlsLine;
   }
@@ -1225,6 +1230,7 @@ export class DemoApp {
       this.demo.kcc.sync?.clear();
       this.demo.kcc = null;
     }
+    this.netClient.dispose();
     this.pipRenderTarget?.dispose();
     this.engine.dispose();
   }

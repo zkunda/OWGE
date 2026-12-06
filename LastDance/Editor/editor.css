@@ -160,6 +160,90 @@ html, body {
   gap: 8px;
 }
 
+.ed-tabbar {
+  display: flex;
+  gap: 2px;
+  background: #080808;
+  border: 1px solid #1f1f1f;
+  border-radius: 6px;
+  padding: 3px;
+}
+
+.ed-tab {
+  flex: 1 1 0;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #8f8f8f;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.ed-tab:hover {
+  color: #d8d8d8;
+  background: #141414;
+}
+
+.ed-tab.active {
+  color: #ffffff;
+  background: #22262e;
+}
+
+.ed-vtab-layout {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+  min-height: 220px;
+}
+
+.ed-vtabs {
+  flex: 0 0 60px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px;
+  background: #080808;
+  border: 1px solid #1f1f1f;
+  border-radius: 6px;
+}
+
+.ed-vtab {
+  width: 100%;
+  padding: 6px 4px;
+  border: none;
+  border-left: 2px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: #8f8f8f;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.ed-vtab:hover {
+  color: #d8d8d8;
+  background: #141414;
+}
+
+.ed-vtab.active {
+  color: #ffffff;
+  background: #1c222b;
+  border-left-color: #4f9cf9;
+}
+
+.ed-vtab-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .ed-toolbar-row {
   display: flex;
   gap: 6px;

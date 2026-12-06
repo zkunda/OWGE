@@ -9,10 +9,12 @@
   "scripts": {
     "start": "electron .",
     "lastdance": "electron . --lastdance",
+    "net:arena": "electron . --net-arena",
     "editor": "electron . --lastdance-editor",
     "web:pack": "node WebServer/pack.mjs",
     "web:serve": "node WebServer/server.mjs --pack",
     "web:https": "node WebServer/server.mjs --pack --https",
+    "server": "node server/src/index.js",
     "typecheck": "tsc -p LastDance/tsconfig.json"
   },
   "devDependencies": {

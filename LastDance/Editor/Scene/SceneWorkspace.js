@@ -17,6 +17,14 @@ import {
   topoSortNodes,
 } from '../../src/scene/SceneSerializer.js';
 import { Quat } from '../../src/math/Math.js';
+import { Lines3D } from '../../src/scene/Lines3D.js';
+import {
+  DEFAULT_NAVMESH_CONFIG,
+  buildNavMeshFromSceneDoc,
+  deserializeNavMeshDoc,
+  extractNavMeshWireframe,
+  serializeNavMeshDoc,
+} from '../../../shared/navigation/NavMeshBuilder.js';
 import { ViewportGizmos } from '../Core/ViewportGizmos.js';
 import { FileIO } from '../Core/FileIO.js';
 import { renderSceneHierarchy, renderSceneInspector } from './ScenePanels.js';
@@ -48,6 +56,20 @@ export class SceneWorkspace {
     this._prefabDocs = new Map();
     /** @type {string | null} */
     this.sceneVfsPath = null;
+    /** @type {any} */
+    this.sceneDoc = null;
+    /** @type {any} */
+    this.navMesh = null;
+    /** @type {Lines3D | null} */
+    this.navMeshLines = null;
+    this.navMeshVisible = true;
+    this.navMeshConfig = { ...DEFAULT_NAVMESH_CONFIG };
+    this.navMeshStats = null;
+    this.navMeshSavedPath = null;
+    /** @type {'object' | 'scene'} */
+    this.inspectorTab = 'object';
+    /** @type {'nav'} */
+    this.sceneSettingsTab = 'nav';
   }
 
   async init() {
@@ -103,26 +125,64 @@ export class SceneWorkspace {
       castShadow: false,
     });
 
-    // 参照台阶（方便原地编辑 Root Motion 时直接参照真实高度）
-    this.addBox({ name: 'Ref_Step_0.3m', pos: [2.8, 0.15, 0], scale: [1.2, 0.3, 2.6] });
-    this.addBox({ name: 'Ref_Step_0.6m', pos: [4.0, 0.30, 0], scale: [1.2, 0.6, 2.6] });
+    const startupScene = typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search || '').get('scene')
+      : null;
+
+    if (startupScene === 'net_arena') {
+      await this.loadNetArenaScene();
+    } else {
+      // 参照台阶（方便原地编辑 Root Motion 时直接参照真实高度）
+      this.addBox({ name: 'Ref_Step_0.3m', pos: [2.8, 0.15, 0], scale: [1.2, 0.3, 2.6] });
+      this.addBox({ name: 'Ref_Step_0.6m', pos: [4.0, 0.30, 0], scale: [1.2, 0.6, 2.6] });
+
+      // 若 VFS 中存在 Player_Child.glb，自动放进场景作为默认角色
+      const defaultGlb = '/Player_Child/Player_Child.glb';
+      if (resources.vfs.exists(defaultGlb)) {
+        try {
+          this.app.setStatus(`Loading ${defaultGlb}...`);
+          await this.spawnGLBFromVFS(defaultGlb, { pos: [0, 0, 0], scale: [1.35, 1.35, 1.35] });
+        } catch (err) {
+          console.warn('[SceneWorkspace] Failed to auto-load default GLB:', err);
+        }
+      }
+    }
 
     this.gizmos = new ViewportGizmos(gpu, this.scene);
     await this.gizmos.init({ halfExtent: 16, step: 1 });
 
-    // 若 VFS 中存在 Player_Child.glb，自动放进场景作为默认角色
-    const defaultGlb = '/Player_Child/Player_Child.glb';
-    if (resources.vfs.exists(defaultGlb)) {
-      try {
-        this.app.setStatus(`Loading ${defaultGlb}...`);
-        await this.spawnGLBFromVFS(defaultGlb, { pos: [0, 0, 0], scale: [1.35, 1.35, 1.35] });
-      } catch (err) {
-        console.warn('[SceneWorkspace] Failed to auto-load default GLB:', err);
-      }
-    }
-
     await renderer.warmUpScene(this.scene);
     this.refreshPanels();
+  }
+
+  /**
+   * 一键切换到零模型加载的 30m × 20m NetArena 网络同步测试场景。
+   */
+  async loadNetArenaScene() {
+    const vfsPath = '/scenes/net_arena.scene.json';
+    let doc = null;
+    if (this.app.resources?.vfs?.exists(vfsPath)) {
+      const text = await this.app.resources.vfs.readText(vfsPath);
+      doc = JSON.parse(text);
+    } else {
+      doc = {
+        version: 1,
+        name: 'NetArena_30x20',
+        nodes: [
+          { id: 'wall_north', name: 'Wall_North', pos: [0, 0.75, -10.25], scale: [30.5, 1.5, 0.5], components: { mesh: { primitive: 'box' } } },
+          { id: 'wall_south', name: 'Wall_South', pos: [0, 0.75, 10.25], scale: [30.5, 1.5, 0.5], components: { mesh: { primitive: 'box' } } },
+          { id: 'wall_west', name: 'Wall_West', pos: [-15.25, 0.75, 0], scale: [0.5, 1.5, 20], components: { mesh: { primitive: 'box' } } },
+          { id: 'wall_east', name: 'Wall_East', pos: [15.25, 0.75, 0], scale: [0.5, 1.5, 20], components: { mesh: { primitive: 'box' } } },
+          { id: 'pillar_left', name: 'Pillar_Left', pos: [-4.5, 1.5, 0], scale: [1.6, 3.0, 1.6], components: { mesh: { primitive: 'box' } } },
+          { id: 'pillar_right', name: 'Pillar_Right', pos: [4.5, 1.5, 0], scale: [1.6, 3.0, 1.6], components: { mesh: { primitive: 'box' } } },
+          { id: 'platform_left', name: 'Platform_Left', pos: [-10.5, 0.25, 0], scale: [4.0, 0.5, 6.0], components: { mesh: { primitive: 'box' } } },
+          { id: 'platform_right', name: 'Platform_Right', pos: [10.5, 0.25, 0], scale: [4.0, 0.5, 6.0], components: { mesh: { primitive: 'box' } } },
+        ],
+      };
+    }
+    this.sceneVfsPath = vfsPath;
+    await this.loadSceneDoc(doc);
+    this.app.setStatus('Loaded NetArena_30x20 (Zero-Model / Empty SceneNode KCC)');
   }
 
   addBox({ name = null, pos = [0, 0.5, 0], scale = [1, 1, 1] } = {}) {
@@ -603,6 +663,125 @@ export class SceneWorkspace {
     return res;
   }
 
+  _resolveSiblingNavMeshVfsPath() {
+    if (this.sceneVfsPath) {
+      return this.sceneVfsPath.replace(/(\.scene)?\.json$/i, '.navmesh.json');
+    }
+    const baseName = (this.scene?.name || 'scene').replace(/[^a-zA-Z0-9_-]/g, '_');
+    return `/scenes/${baseName}.navmesh.json`;
+  }
+
+  /**
+   * 按同目录约定自动查找并加载 <scene>.navmesh.json（回填 navMeshConfig 与预览线框）。
+   */
+  async loadSiblingNavMesh() {
+    const vfs = this.app.resources?.vfs;
+    const navVfsPath = this._resolveSiblingNavMeshVfsPath();
+    if (!vfs || !vfs.exists(navVfsPath)) {
+      this.navMesh = null;
+      this.navMeshStats = null;
+      this.navMeshSavedPath = null;
+      this.navMeshConfig = { ...DEFAULT_NAVMESH_CONFIG };
+      if (this.navMeshLines) this.navMeshLines.visible = false;
+      return false;
+    }
+
+    try {
+      const text = await vfs.readText(navVfsPath);
+      const restored = deserializeNavMeshDoc(JSON.parse(text));
+      this.navMesh = restored.navMesh;
+      this.navMeshConfig = { ...DEFAULT_NAVMESH_CONFIG, ...(restored.config || {}) };
+      this.navMeshSavedPath = navVfsPath;
+
+      let polyCount = 0;
+      let vertexCount = 0;
+      for (const tile of Object.values(restored.navMesh.tiles || {})) {
+        polyCount += tile.polys?.length || 0;
+        vertexCount += (tile.vertices?.length || 0) / 3;
+      }
+      this.navMeshStats = {
+        boxCount: restored.colliders.length,
+        polyCount,
+        vertexCount,
+        buildMs: 0,
+      };
+
+      const wire = extractNavMeshWireframe(restored.navMesh);
+      if (!this.navMeshLines) {
+        this.navMeshLines = new Lines3D(this.app.gpu, { label: 'Editor_NavMeshPreview', depthTest: true });
+        await this.navMeshLines.init();
+        this.scene.addForwardRenderable(this.navMeshLines);
+      }
+      this.navMeshLines.setLines(wire.vertices, wire.colors, wire.numLines);
+      this.navMeshLines.visible = this.navMeshVisible;
+      return true;
+    } catch (err) {
+      console.warn(`[SceneWorkspace] Failed to load sibling navmesh (${navVfsPath}):`, err);
+      return false;
+    }
+  }
+
+  /**
+   * 烘焙当前场景 NavMesh，在视口以 Lines3D 预览，并导出 .navmesh.json 至场景同目录。
+   * @param {{ save?: boolean, config?: object }} [options]
+   */
+  async buildNavMesh({ save = true, config = undefined } = {}) {
+    const doc = this.exportSceneDoc();
+    const { navMesh, config: usedConfig, colliders, stats } = buildNavMeshFromSceneDoc(doc, {
+      config: config || this.navMeshConfig,
+      includeDefaultFloor: true,
+      floorPos: [0, -0.25, 0],
+      floorScale: [40, 0.5, 40],
+    });
+    this.navMesh = navMesh;
+    this.navMeshStats = stats;
+
+    const wire = extractNavMeshWireframe(navMesh);
+    if (!this.navMeshLines) {
+      this.navMeshLines = new Lines3D(this.app.gpu, { label: 'Editor_NavMeshPreview', depthTest: true });
+      await this.navMeshLines.init();
+      this.scene.addForwardRenderable(this.navMeshLines);
+    }
+    this.navMeshLines.setLines(wire.vertices, wire.colors, wire.numLines);
+    this.navMeshLines.visible = this.navMeshVisible;
+
+    let savedPath = null;
+    if (save) {
+      const navDoc = serializeNavMeshDoc({
+        sceneName: this.scene.name || 'scene',
+        navMesh,
+        config: usedConfig,
+        colliders,
+      });
+      const vfsPath = this._resolveSiblingNavMeshVfsPath();
+      const defaultName = vfsPath.split('/').pop() || 'scene.navmesh.json';
+      const res = await FileIO.saveTextFile(JSON.stringify(navDoc, null, 2), {
+        defaultName,
+        vfsLogicalPath: vfsPath,
+        overwriteVfs: true,
+      });
+      if (res.saved) savedPath = res.path;
+    }
+    this.navMeshSavedPath = savedPath;
+
+    const suffix = savedPath ? ` -> ${savedPath}` : '';
+    this.app.setStatus(`NavMesh Built: ${stats.polyCount} polys, ${stats.vertexCount} verts (${stats.buildMs}ms)${suffix}`);
+    this.refreshPanels();
+    return { navMesh, stats, savedPath };
+  }
+
+  setNavMeshVisible(visible) {
+    this.navMeshVisible = Boolean(visible);
+    if (this.navMeshLines) {
+      this.navMeshLines.visible = this.navMeshVisible;
+    }
+  }
+
+  resetNavMeshConfig() {
+    this.navMeshConfig = { ...DEFAULT_NAVMESH_CONFIG };
+    this.refreshPanels();
+  }
+
   async openSceneFile() {
     const picked = await FileIO.pickLocalTextFile({ accept: '.scene.json,.json' });
     if (!picked) return null;
@@ -613,6 +792,7 @@ export class SceneWorkspace {
   }
 
   async loadSceneDoc(sceneDoc) {
+    this.sceneDoc = sceneDoc;
     for (const obj of [...this.objects]) {
       this._disposeObjectRuntime(obj);
     }
@@ -651,6 +831,7 @@ export class SceneWorkspace {
         this.addBox({ name: raw.name || raw.id, pos, scale });
       }
     }
+    await this.loadSiblingNavMesh();
     this.refreshPanels({ itemsChanged: true });
   }
 
@@ -691,6 +872,9 @@ export class SceneWorkspace {
     }
     this.objects.length = 0;
     this.objectMap.clear();
+    this.navMeshLines?.dispose();
+    this.navMeshLines = null;
+    this.navMesh = null;
     this.gizmos?.dispose();
     this.scene?.dispose();
   }

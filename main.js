@@ -6,6 +6,15 @@ import { fileURLToPath } from 'url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isLastDance = process.argv.includes('--lastdance');
 const isLastDanceEditor = process.argv.includes('--lastdance-editor');
+const isNetArena = process.argv.includes('--net-arena');
+const startupSceneArg = (() => {
+  for (let i = 0; i < process.argv.length; i++) {
+    const a = process.argv[i];
+    if (a.startsWith('--scene=')) return a.slice('--scene='.length);
+    if (a === '--scene' && process.argv[i + 1]) return process.argv[i + 1];
+  }
+  return null;
+})();
 
 function resolveAssetsRootArg() {
   for (let i = 0; i < process.argv.length; i++) {
@@ -89,10 +98,16 @@ const createWindow = () => {
         app.dock.setIcon(image);
     }
 
-    const entryHtml = isLastDance && !isLastDanceEditor
+    const entryHtml = isNetArena
+      ? './LastDance/net_arena.html'
+      : isLastDance && !isLastDanceEditor
       ? './LastDance/index.html'
       : './LastDance/Editor/index.html';
-    win.loadFile(entryHtml);
+    if (startupSceneArg) {
+      win.loadFile(entryHtml, { query: { scene: startupSceneArg } });
+    } else {
+      win.loadFile(entryHtml);
+    }
     //win.webContents.openDevTools();
     win.on('close', (e) => {
       e.preventDefault();
@@ -250,8 +265,9 @@ app.whenReady().then(() => {
       return filePath.replaceAll('\\', '/');
     });
 
-    ipcMain.handle('dialog:saveFile', async(event, path, content) => {
-      fs.writeFileSync(path, Buffer.from(content), 'utf8');
+    ipcMain.handle('dialog:saveFile', async (event, filePath, content) => {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, Buffer.from(content));
     });
 
     // LastDance VFS 只读白名单资产目录 IPC（仅限 lastDanceAssetsRoot 下）

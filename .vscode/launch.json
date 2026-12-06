@@ -10,9 +10,41 @@
       "name": "LastDance Editor (Main + renderer)",
       "configurations": ["Main (LastDance Editor)", "Renderer"],
       "stopAll": true
+    },
+    {
+      "name": "Server + LastDance Editor (Main + renderer)",
+      "configurations": ["Battle Server", "Main (LastDance Editor - NetArena)", "Renderer"],
+      "stopAll": true
+    },
+    {
+      "name": "Server + NetArena (Main + renderer)",
+      "configurations": ["Battle Server", "Main (NetArena)", "Renderer"],
+      "stopAll": true
     }
   ],
   "configurations": [
+    {
+      "name": "Battle Server",
+      "type": "node",
+      "request": "launch",
+      "cwd": "${workspaceFolder}",
+      "program": "${workspaceFolder}/server/src/index.js",
+      "outputCapture": "std",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Main (NetArena)",
+      "type": "node",
+      "request": "launch",
+      "cwd": "${workspaceFolder}",
+      "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron",
+      "windows": {
+        "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron.cmd"
+      },
+      "args": [".", "--net-arena", "--remote-debugging-port=9222"],
+      "outputCapture": "std",
+      "console": "integratedTerminal"
+    },
     {
       "name": "Renderer",
       "port": 9222,
@@ -43,6 +75,19 @@
         "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron.cmd"
       },
       "args": [".", "--lastdance-editor", "--remote-debugging-port=9222"],
+      "outputCapture": "std",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Main (LastDance Editor - NetArena)",
+      "type": "node",
+      "request": "launch",
+      "cwd": "${workspaceFolder}",
+      "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron",
+      "windows": {
+        "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron.cmd"
+      },
+      "args": [".", "--lastdance-editor", "--scene=net_arena", "--remote-debugging-port=9222"],
       "outputCapture": "std",
       "console": "integratedTerminal"
     }

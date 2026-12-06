@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta
     http-equiv="Content-Security-Policy"
-    content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https: http: blob: data:;"
+    content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https: http: ws: wss: blob: data:;"
   />
   <title>LastDance Editor</title>
   <link rel="stylesheet" href="./editor.css" />
@@ -19,6 +19,10 @@
         <button id="btn-save-resource" class="ed-btn ed-btn-primary ed-hidden">Save Resource</button>
         <button id="btn-exit-resource" class="ed-btn ed-hidden">Exit Edit (Esc)</button>
         <span class="ed-divider"></span>
+        <select id="sel-play-mode" class="ed-btn" title="PIE Runtime Framework Mode">
+          <option value="standalone">Standalone</option>
+          <option value="net_client">Net Client</option>
+        </select>
         <button id="btn-play" class="ed-btn ed-btn-accent">▶ Play</button>
       </div>
     </header>
@@ -51,6 +55,7 @@
       breadcrumbEl: document.getElementById('ed-breadcrumb'),
       statusEl: document.getElementById('ed-status'),
       playBtnEl: document.getElementById('btn-play'),
+      playModeSelectEl: document.getElementById('sel-play-mode'),
       exitResourceBtnEl: document.getElementById('btn-exit-resource'),
       saveResourceBtnEl: document.getElementById('btn-save-resource'),
     });

@@ -101,7 +101,8 @@ export const FileIO = {
     if (typeof window !== 'undefined' && window.fsAPI) {
       let targetPath = null;
       if (overwriteVfs && vfsLogicalPath && window.lastdanceFS?.getRoot) {
-        const root = await window.lastdanceFS.getRoot();
+        const rootInfo = await window.lastdanceFS.getRoot();
+        const root = typeof rootInfo === 'string' ? rootInfo : rootInfo?.root;
         if (root) {
           const cleanRoot = String(root).replace(/[\\/]+$/, '');
           const cleanRel = String(vfsLogicalPath).replace(/^\/+/, '');

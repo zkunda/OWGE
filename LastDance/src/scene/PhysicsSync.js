@@ -1,6 +1,6 @@
 /**
  * PhysicsSync（可选碰撞/物理胶水模块）：
- * - 不对 Crashcat 做任何二次封装，业务代码直接 import 并使用 `../thirdparty/crashcat.js` 的原生 API 与对象。
+ * - 不对 Crashcat 做任何二次封装，业务代码直接 import 并使用 `../../../shared/thirdparty/crashcat.js` 的原生 API 与对象。
  * - 本文件仅处理 Crashcat 无法感知的引擎衔接工作：
  *   1. `nodeId ↔ RigidBody / KCC` 双向索引映射（方便 castRay / 碰撞回调快速反查 SceneNode）
  *   2. CPU 端按 `scene.allocator.parentOf` 轻量级联计算节点世界变换（绝不触发 GPU 回读）
@@ -11,7 +11,7 @@
  */
 
 import { INVALID_ID } from './LevelPageAllocator.js';
-import { MotionType, rigidBody } from '../thirdparty/crashcat.js';
+import { MotionType, rigidBody } from '../../../shared/thirdparty/crashcat.js';
 
 const SYNC_EPS_SQ = 1e-10;
 

@@ -17,9 +17,12 @@
     "src/math/**/*.js",
     "src/render/**/*.js",
     "src/resource/**/*.js",
-    "src/scene/**/*.js"
+    "src/scene/**/*.js",
+    "src/net/**/*.js",
+    "src/framework/**/*.js"
   ],
   "exclude": [
-    "src/thirdparty/**/*"
+    "src/thirdparty/**/*",
+    "../shared/thirdparty/**/*"
   ]
 }

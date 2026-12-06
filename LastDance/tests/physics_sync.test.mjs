@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import * as crashcat from '../src/thirdparty/crashcat.js';
+import * as crashcat from '../../shared/thirdparty/crashcat.js';
 import {
   PhysicsSync,
   computeNodeWorldTransform,

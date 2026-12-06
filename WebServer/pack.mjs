@@ -78,7 +78,21 @@ export function packEngine(options = {}) {
   stats.files += 1;
   stats.bytes += fs.statSync(indexDst).size;
 
+  const netArenaSrc = path.join(sourceDir, 'net_arena.html');
+  if (fs.existsSync(netArenaSrc)) {
+    const netArenaDst = path.join(outDir, 'net_arena.html');
+    fs.copyFileSync(netArenaSrc, netArenaDst);
+    patchIndexForMobileTouch(netArenaDst);
+    stats.files += 1;
+    stats.bytes += fs.statSync(netArenaDst).size;
+  }
+
   copyRecursive(srcDir, path.join(outDir, 'src'), stats);
+
+  const sharedSrc = path.join(ROOT_DIR, 'shared');
+  if (fs.existsSync(sharedSrc)) {
+    copyRecursive(sharedSrc, path.join(outDir, 'shared'), stats);
+  }
 
   // 将 LastDance/assets/ 打包为 paks/boot.pak 并生成根 manifest.json（同时保留 assets/ 目录便于直连调试）
   const assetsSrc = path.join(sourceDir, 'assets');

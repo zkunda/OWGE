@@ -2,7 +2,16 @@
  * ScenePanels：场景工作区的左侧 Hierarchy 树（VirtualList 虚拟滚动）与右侧 Instance Inspector（含原地 Resource Edit 入口）。
  */
 
-import { el, createSection, createVec3Row, createButton, VirtualList } from '../Core/UIKit.js';
+import {
+  el,
+  createSection,
+  createFieldRow,
+  createCheckbox,
+  createNumberInput,
+  createVec3Row,
+  createButton,
+  VirtualList,
+} from '../Core/UIKit.js';
 
 export function renderSceneHierarchy(container, workspace) {
   container.innerHTML = '';
@@ -123,11 +132,10 @@ export function renderSceneHierarchy(container, workspace) {
   };
 }
 
-export function renderSceneInspector(container, workspace) {
-  container.innerHTML = '';
+function renderObjectPropertyTab(container, workspace) {
   const obj = workspace.getSelectedObject();
   if (!obj) {
-    container.appendChild(createSection('Inspector', el('div', {
+    container.appendChild(createSection('Object Property', el('div', {
       className: 'ed-muted',
       text: 'Select an object in Scene Hierarchy or import a .glb asset.',
     })));
@@ -181,4 +189,110 @@ export function renderSceneInspector(container, workspace) {
       createButton('Delete', () => workspace.deleteObject(obj.id), { variant: 'danger' })
     )
   ));
+}
+
+function renderNavSettingsSubTab(container, workspace) {
+  const cfg = workspace.navMeshConfig;
+  const numField = (label, key, opts) => createFieldRow(
+    label,
+    createNumberInput(cfg[key], {
+      ...opts,
+      onChange: (v) => {
+        if (Number.isFinite(v)) cfg[key] = opts.integer ? Math.round(v) : v;
+      },
+    })
+  );
+
+  const buildSec = createSection('NavMesh Bake',
+    numField('Cell Size', 'cellSize', { step: 0.05, min: 0.05, max: 2 }),
+    numField('Cell Height', 'cellHeight', { step: 0.05, min: 0.05, max: 1 }),
+    numField('Max Slope°', 'walkableSlopeAngleDegrees', { step: 1, min: 5, max: 85 }),
+    numField('Climb Vox', 'walkableClimbVoxels', { step: 1, min: 0, max: 20, integer: true }),
+    numField('Height Vox', 'walkableHeightVoxels', { step: 1, min: 2, max: 60, integer: true }),
+    numField('Radius Vox', 'walkableRadiusVoxels', { step: 1, min: 0, max: 20, integer: true }),
+    createFieldRow('Preview', createCheckbox(workspace.navMeshVisible, (checked) => {
+      workspace.setNavMeshVisible(checked);
+    })),
+    el('div', { className: 'ed-toolbar-row' },
+      createButton('Build NavMesh', async () => {
+        if (workspace.app.pieSession) return;
+        try {
+          await workspace.buildNavMesh({ save: true });
+        } catch (err) {
+          workspace.app.setStatus(`Build Nav Failed: ${err.message}`);
+          console.error(err);
+        }
+      }, { variant: 'accent' }),
+      createButton('Reset', () => workspace.resetNavMeshConfig())
+    )
+  );
+  container.appendChild(buildSec);
+
+  const stats = workspace.navMeshStats;
+  const infoLines = stats
+    ? [
+        el('div', { className: 'ed-kv', text: `Polys: ${stats.polyCount} | Verts: ${stats.vertexCount}` }),
+        el('div', { className: 'ed-kv', text: `Boxes: ${stats.boxCount} | Time: ${stats.buildMs}ms` }),
+        el('div', { className: 'ed-hint', text: `Output: ${workspace.navMeshSavedPath || '(in-memory)'}` }),
+      ]
+    : [
+        el('div', { className: 'ed-muted', text: 'Not built yet. Click Build NavMesh to bake and export .navmesh.json beside scene.' }),
+      ];
+  container.appendChild(createSection('NavMesh Info', ...infoLines));
+}
+
+function renderSceneSettingsTab(container, workspace) {
+  const vTabs = [
+    { id: 'nav', label: 'Nav' },
+  ];
+  const activeVTab = workspace.sceneSettingsTab || 'nav';
+
+  const vTabBar = el('div', { className: 'ed-vtabs' },
+    ...vTabs.map((t) => el('button', {
+      className: `ed-vtab${activeVTab === t.id ? ' active' : ''}`,
+      text: t.label,
+      onClick: () => {
+        workspace.sceneSettingsTab = t.id;
+        workspace.refreshPanels();
+      },
+    }))
+  );
+
+  const vContent = el('div', { className: 'ed-vtab-content' });
+  if (activeVTab === 'nav') {
+    renderNavSettingsSubTab(vContent, workspace);
+  }
+
+  container.appendChild(el('div', { className: 'ed-vtab-layout' }, vTabBar, vContent));
+}
+
+export function renderSceneInspector(container, workspace) {
+  container.innerHTML = '';
+
+  const activeTab = workspace.inspectorTab || 'object';
+  const topTabBar = el('div', { className: 'ed-tabbar' },
+    el('button', {
+      className: `ed-tab${activeTab === 'object' ? ' active' : ''}`,
+      text: 'ObjectProperty',
+      onClick: () => {
+        workspace.inspectorTab = 'object';
+        workspace.refreshPanels();
+      },
+    }),
+    el('button', {
+      className: `ed-tab${activeTab === 'scene' ? ' active' : ''}`,
+      text: 'SceneSettings',
+      onClick: () => {
+        workspace.inspectorTab = 'scene';
+        workspace.refreshPanels();
+      },
+    })
+  );
+  container.appendChild(topTabBar);
+
+  if (activeTab === 'scene') {
+    renderSceneSettingsTab(container, workspace);
+  } else {
+    renderObjectPropertyTab(container, workspace);
+  }
 }
