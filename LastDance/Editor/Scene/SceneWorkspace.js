@@ -18,10 +18,12 @@ import {
 } from '../../src/scene/SceneSerializer.js';
 import { Quat } from '../../src/math/Math.js';
 import { Lines3D } from '../../src/scene/Lines3D.js';
+import { Primitives3D } from '../../src/scene/Primitives3D.js';
 import {
   DEFAULT_NAVMESH_CONFIG,
   buildNavMeshFromSceneDoc,
   deserializeNavMeshDoc,
+  extractNavMeshTriangles,
   extractNavMeshWireframe,
   serializeNavMeshDoc,
 } from '../../../shared/navigation/NavMeshBuilder.js';
@@ -60,6 +62,8 @@ export class SceneWorkspace {
     this.sceneDoc = null;
     /** @type {any} */
     this.navMesh = null;
+    /** @type {Primitives3D | null} */
+    this.navMeshFill = null;
     /** @type {Lines3D | null} */
     this.navMeshLines = null;
     this.navMeshVisible = true;
@@ -682,6 +686,7 @@ export class SceneWorkspace {
       this.navMeshStats = null;
       this.navMeshSavedPath = null;
       this.navMeshConfig = { ...DEFAULT_NAVMESH_CONFIG };
+      if (this.navMeshFill) this.navMeshFill.visible = false;
       if (this.navMeshLines) this.navMeshLines.visible = false;
       return false;
     }
@@ -706,19 +711,37 @@ export class SceneWorkspace {
         buildMs: 0,
       };
 
-      const wire = extractNavMeshWireframe(restored.navMesh);
-      if (!this.navMeshLines) {
-        this.navMeshLines = new Lines3D(this.app.gpu, { label: 'Editor_NavMeshPreview', depthTest: true });
-        await this.navMeshLines.init();
-        this.scene.addForwardRenderable(this.navMeshLines);
-      }
-      this.navMeshLines.setLines(wire.vertices, wire.colors, wire.numLines);
-      this.navMeshLines.visible = this.navMeshVisible;
+      await this._updateNavMeshPreview(restored.navMesh);
       return true;
     } catch (err) {
       console.warn(`[SceneWorkspace] Failed to load sibling navmesh (${navVfsPath}):`, err);
       return false;
     }
+  }
+
+  async _updateNavMeshPreview(navMesh) {
+    const fill = extractNavMeshTriangles(navMesh);
+    if (!this.navMeshFill) {
+      this.navMeshFill = new Primitives3D(this.app.gpu, {
+        label: 'Editor_NavMeshFill',
+        depthTest: true,
+        depthWrite: false,
+        shading: 0.0,
+      });
+      await this.navMeshFill.init();
+      this.scene.addForwardRenderable(this.navMeshFill);
+    }
+    this.navMeshFill.setTriangles(fill.positions, fill.colors, fill.numTriangles);
+    this.navMeshFill.visible = this.navMeshVisible;
+
+    const wire = extractNavMeshWireframe(navMesh);
+    if (!this.navMeshLines) {
+      this.navMeshLines = new Lines3D(this.app.gpu, { label: 'Editor_NavMeshPreview', depthTest: true });
+      await this.navMeshLines.init();
+      this.scene.addForwardRenderable(this.navMeshLines);
+    }
+    this.navMeshLines.setLines(wire.vertices, wire.colors, wire.numLines);
+    this.navMeshLines.visible = this.navMeshVisible;
   }
 
   /**
@@ -736,14 +759,7 @@ export class SceneWorkspace {
     this.navMesh = navMesh;
     this.navMeshStats = stats;
 
-    const wire = extractNavMeshWireframe(navMesh);
-    if (!this.navMeshLines) {
-      this.navMeshLines = new Lines3D(this.app.gpu, { label: 'Editor_NavMeshPreview', depthTest: true });
-      await this.navMeshLines.init();
-      this.scene.addForwardRenderable(this.navMeshLines);
-    }
-    this.navMeshLines.setLines(wire.vertices, wire.colors, wire.numLines);
-    this.navMeshLines.visible = this.navMeshVisible;
+    await this._updateNavMeshPreview(navMesh);
 
     let savedPath = null;
     if (save) {
@@ -772,6 +788,9 @@ export class SceneWorkspace {
 
   setNavMeshVisible(visible) {
     this.navMeshVisible = Boolean(visible);
+    if (this.navMeshFill) {
+      this.navMeshFill.visible = this.navMeshVisible;
+    }
     if (this.navMeshLines) {
       this.navMeshLines.visible = this.navMeshVisible;
     }
@@ -872,6 +891,8 @@ export class SceneWorkspace {
     }
     this.objects.length = 0;
     this.objectMap.clear();
+    this.navMeshFill?.dispose();
+    this.navMeshFill = null;
     this.navMeshLines?.dispose();
     this.navMeshLines = null;
     this.navMesh = null;

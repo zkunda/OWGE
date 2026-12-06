@@ -280,3 +280,49 @@ export function extractNavMeshWireframe(navMesh, options = {}) {
     numLines: verts.length / 6,
   };
 }
+
+/**
+ * 提取 NavMesh 多边形填充三角面片，输出格式与 LastDance Primitives3D.setTriangles() 1:1 对齐。
+ * @param {any} navMesh
+ * @param {{ yOffset?: number, fillColor?: [number, number, number, number] }} [options]
+ * @returns {{ positions: Float32Array, colors: Float32Array, numTriangles: number }}
+ */
+export function extractNavMeshTriangles(navMesh, options = {}) {
+  const yOffset = options.yOffset ?? 0.02;
+  const fillColor = options.fillColor ?? [0.15, 0.55, 1.0, 0.35];
+  const [r, g, b, a] = fillColor;
+
+  const pos = [];
+  const col = [];
+
+  for (const tile of Object.values(navMesh?.tiles || {})) {
+    const tv = tile.vertices;
+    const polys = tile.polys;
+    if (!tv || !polys) continue;
+
+    for (let p = 0; p < polys.length; p++) {
+      const pv = polys[p].vertices;
+      const nv = pv.length;
+      if (nv < 3) continue;
+      const i0 = pv[0] * 3;
+      const x0 = tv[i0], y0 = tv[i0 + 1] + yOffset, z0 = tv[i0 + 2];
+
+      for (let i = 1; i < nv - 1; i++) {
+        const ia = pv[i] * 3;
+        const ib = pv[i + 1] * 3;
+        pos.push(
+          x0, y0, z0,
+          tv[ia], tv[ia + 1] + yOffset, tv[ia + 2],
+          tv[ib], tv[ib + 1] + yOffset, tv[ib + 2]
+        );
+        col.push(r, g, b, a, r, g, b, a, r, g, b, a);
+      }
+    }
+  }
+
+  return {
+    positions: new Float32Array(pos),
+    colors: new Float32Array(col),
+    numTriangles: pos.length / 9,
+  };
+}
