@@ -287,6 +287,21 @@ html, body {
   flex: 0 0 auto;
 }
 
+.ed-hierarchy {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 6px;
+}
+
+.ed-hierarchy .ed-search-bar {
+  padding: 0;
+  background: transparent;
+  border-bottom: none;
+  border-radius: 0;
+}
+
 .ed-search-bar {
   display: flex;
   align-items: center;

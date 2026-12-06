@@ -108,9 +108,9 @@ export function renderSceneHierarchy(container, workspace) {
     el('div', { className: 'ed-dropdown' }, addBtn, menu)
   );
 
-  const rootSection = el('div', { className: 'ed-section' },
+  const rootSection = el('div', { className: 'ed-hierarchy' },
     headerBar,
-    el('div', { className: 'ed-section-body' }, vlist.el)
+    vlist.el
   );
   container.appendChild(rootSection);
   syncItems();
