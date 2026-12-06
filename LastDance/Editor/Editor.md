@@ -17,7 +17,8 @@ LastDance/Editor/
 │   ├── OrbitCameraController.js      # 3D 视口相机（Unreal 风格漫游 + Alt/Option 环绕）
 │   ├── ViewportGizmos.js             # 基于 Lines3D 的地面网格与世界坐标轴
 │   ├── FileIO.js                     # Electron fsAPI/lastdanceFS 与浏览器 File/Blob 统一适配
-│   └── UIKit.js                      # 声明式 DOM 面板控件 + VirtualList 虚拟滚动列表
+│   ├── Icons.js                      # 编辑器轻量内联 SVG 图标集（16x16 currentColor）
+│   └── UIKit.js                      # 声明式 DOM 面板控件、拖拽调值（Number Scrubbing）与 VirtualList
 ├── Scene/                            # 场景工作区与 PIE
 │   ├── SceneWorkspace.js             # 主场景管理、节点增删/导入 GLB、选中管理
 │   ├── ScenePanels.js                # Hierarchy 树与 Instance Inspector
@@ -79,6 +80,9 @@ LastDance/Editor/
 - **坐标系约定**：右手坐标系，`+Y` 向上，默认前向 `-Z`（`yaw = 0, pitch = 0` 时朝向 `[0, 0, -1]`）。
 - **输入隔离**：所有键盘快捷键需避开 `INPUT / TEXTAREA / SELECT / contentEditable` 以及 `Ctrl/Meta` 系统组合键；PIE 期间通过 `cameraCtrl.enabled = false` 暂停视口控制。
 - **资源清理**：任何挂载在 `canvas` 或 `window` 上的事件监听必须在 `dispose()` 中成对移除；原地资源编辑退出时必须彻底销毁临时预览对象并恢复原节点可见性。
+- **UI 面板与数字输入框约定**：
+  - **数字输入框禁用原生上下箭头 + 支持拖拽调值（Number Scrubbing）**：`input[type="number"].ed-input` 统一隐藏浏览器微调箭头，所有数值字段标题与 `X/Y/Z` 轴名通过 `UIKit.js` 的 `bindNumberScrub()` 支持按住拖动实时修改数值（**向右/向上增加，向左/向下减少；按住 `Shift` 5× 加速，`Alt` 0.2× 微调**）。
+  - **紧凑扁平排版与一体化页签**：右侧属性面板采用一体化传统页签（`ObjectProperties` / `SceneSettings`），子页签采用横向无框图标条（内联 SVG 集中维护于 `Core/Icons.js`）；面板内部不套冗余 Group 框，改用 1px `.ed-prop-divider` 分隔，直观基础属性（如 `Position / Rotation / Scale`）不加多余标题。
 
 ---
 

@@ -26,9 +26,70 @@ export function createSection(title, ...children) {
   return el('div', { className: 'ed-section' }, header, body);
 }
 
+/**
+ * 为标签/轴名绑定鼠标按住拖拽调值（向右或向上拖动增加，向左或向下拖动减少；Shift 加速 / Alt 微调）。
+ * @param {HTMLElement} handleEl
+ * @param {HTMLInputElement & { _scrubMeta?: { step: number, min?: number, max?: number, onChange?: (v: number) => void } }} inputEl
+ */
+function bindNumberScrub(handleEl, inputEl) {
+  const meta = inputEl?._scrubMeta;
+  if (!meta) return;
+  handleEl.classList.add('ed-scrub');
+  if (!handleEl.title) {
+    handleEl.title = 'Drag right/up to increase, left/down to decrease (Shift=5x, Alt=0.2x)';
+  }
+
+  handleEl.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startVal = Number.parseFloat(inputEl.value);
+    const baseVal = Number.isFinite(startVal) ? startVal : 0;
+    const step = Number(meta.step) > 0 ? Number(meta.step) : 0.05;
+
+    try {
+      handleEl.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture not supported
+    }
+
+    const onMove = (ev) => {
+      const deltaPx = (ev.clientX - startX) + (startY - ev.clientY);
+      const mult = ev.shiftKey ? 5 : ev.altKey ? 0.2 : 1;
+      let next = baseVal + (deltaPx / 4) * step * mult;
+      if (meta.min !== undefined && Number.isFinite(meta.min)) next = Math.max(meta.min, next);
+      if (meta.max !== undefined && Number.isFinite(meta.max)) next = Math.min(meta.max, next);
+      // 若 step 为整数（如 Voxels / Rotation 度数），按整数或步长对齐避免小数噪点
+      const rounded = step >= 1 ? Math.round(next) : Number(next.toFixed(3));
+      inputEl.value = step >= 1 ? String(rounded) : rounded.toFixed(3);
+      meta.onChange?.(rounded);
+    };
+
+    const onUp = (ev) => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      try {
+        handleEl.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  });
+}
+
 export function createFieldRow(label, control) {
+  const labelEl = el('label', { className: 'ed-label', text: label });
+  if (control?._scrubMeta) {
+    bindNumberScrub(labelEl, control);
+  }
   return el('div', { className: 'ed-row' },
-    el('label', { className: 'ed-label', text: label }),
+    labelEl,
     el('div', { className: 'ed-control' }, control)
   );
 }
@@ -53,14 +114,16 @@ export function createSelect(options, value, onChange) {
 }
 
 export function createNumberInput(value, { step = 0.05, min, max, onChange } = {}) {
+  const numVal = Number(value ?? 0);
   const input = el('input', {
     type: 'number',
     className: 'ed-input',
     step,
     min,
     max,
-    value: Number(value ?? 0).toFixed(3),
+    value: step >= 1 ? String(Math.round(numVal)) : numVal.toFixed(3),
   });
+  input._scrubMeta = { step, min, max, onChange };
   input.addEventListener('change', () => {
     const v = Number.parseFloat(input.value);
     if (Number.isFinite(v)) onChange?.(v);
@@ -78,10 +141,9 @@ export function createVec3Row(label, vec, onChange, { step = 0.1 } = {}) {
         onChange([cur[0], cur[1], cur[2]]);
       },
     });
-    return el('div', { className: 'ed-vec-item' },
-      el('span', { className: `ed-axis ed-axis-${axis.toLowerCase()}`, text: axis }),
-      inp
-    );
+    const axisEl = el('span', { className: `ed-axis ed-axis-${axis.toLowerCase()}`, text: axis });
+    bindNumberScrub(axisEl, inp);
+    return el('div', { className: 'ed-vec-item' }, axisEl, inp);
   });
   return createFieldRow(label, el('div', { className: 'ed-vec3' }, ...inputs));
 }

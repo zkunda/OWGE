@@ -243,8 +243,8 @@ export function deserializeNavMeshDoc(doc) {
  */
 export function extractNavMeshWireframe(navMesh, options = {}) {
   const yOffset = options.yOffset ?? 0.04;
-  const innerColor = options.innerColor ?? [0.15, 0.82, 1.0];
-  const borderColor = options.borderColor ?? [0.2, 1.0, 0.55];
+  const innerColor = options.innerColor ?? [0.10, 0.12, 0.15];
+  const borderColor = options.borderColor ?? [0.05, 0.05, 0.08];
 
   const verts = [];
   const cols = [];

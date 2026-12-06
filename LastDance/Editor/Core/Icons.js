@@ -1,0 +1,36 @@
+/**
+ * Icons：编辑器轻量级内联 SVG 图标集（统一 16x16 viewBox，使用 currentColor 自动适配主题与 hover/active）。
+ */
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/** @type {Record<string, string>} */
+const ICON_PATHS = {
+  // NavMesh：多边形导航网格 + 节点路径图标
+  nav: '<path d="M2.5 12.5L5.5 3.5L13.5 5.5L11.5 13.5L2.5 12.5Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M5.5 3.5L11.5 13.5M2.5 12.5L13.5 5.5" fill="none" stroke="currentColor" stroke-width="1.1" opacity="0.65"/><circle cx="5.5" cy="3.5" r="1.2" fill="currentColor"/><circle cx="13.5" cy="5.5" r="1.2" fill="currentColor"/><circle cx="11.5" cy="13.5" r="1.2" fill="currentColor"/><circle cx="2.5" cy="12.5" r="1.2" fill="currentColor"/>',
+  // Object：立方体对象图标
+  object: '<path d="M8 2L13.5 5V11L8 14L2.5 11V5L8 2Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M8 8V14M8 8L13.5 5M8 8L2.5 5" fill="none" stroke="currentColor" stroke-width="1.2"/>',
+  // Scene：地球/场景设置图标
+  scene: '<circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M2.5 8H13.5M8 2.5C9.8 4.2 9.8 11.8 8 13.5C6.2 11.8 6.2 4.2 8 2.5Z" fill="none" stroke="currentColor" stroke-width="1.15"/>',
+  // Lighting：太阳灯光图标（预留）
+  lighting: '<circle cx="8" cy="8" r="2.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.8V3.5M8 12.5V14.2M1.8 8H3.5M12.5 8H14.2M3.6 3.6L4.8 4.8M11.2 11.2L12.4 12.4M12.4 3.6L11.2 4.8M4.8 11.2L3.6 12.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>',
+  // Physics：碰撞/物理图标（预留）
+  physics: '<rect x="3" y="3" width="10" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.5 1.8"/><circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.3"/>',
+};
+
+/**
+ * 创建内联 SVG 图标元素。
+ * @param {string} name
+ * @param {number} [size=15]
+ * @returns {SVGSVGElement}
+ */
+export function createIcon(name, size = 15) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('aria-hidden', 'true');
+  svg.classList.add('ed-icon');
+  svg.innerHTML = ICON_PATHS[name] || '';
+  return svg;
+}

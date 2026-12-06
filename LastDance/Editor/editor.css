@@ -160,88 +160,119 @@ html, body {
   gap: 8px;
 }
 
+.ed-tab-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
 .ed-tabbar {
   display: flex;
+  align-items: flex-end;
   gap: 2px;
-  background: #080808;
-  border: 1px solid #1f1f1f;
-  border-radius: 6px;
-  padding: 3px;
+  padding: 0 4px;
+  border-bottom: 1px solid #262626;
 }
 
 .ed-tab {
-  flex: 1 1 0;
-  padding: 5px 8px;
-  border: none;
-  border-radius: 4px;
+  position: relative;
+  padding: 6px 12px;
+  margin-bottom: -1px;
+  border: 1px solid transparent;
+  border-bottom: 1px solid transparent;
+  border-radius: 5px 5px 0 0;
   background: transparent;
-  color: #8f8f8f;
+  color: #8a8a8a;
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
-  transition: background 0.12s, color 0.12s;
+  transition: color 0.12s, background 0.12s;
 }
 
 .ed-tab:hover {
-  color: #d8d8d8;
-  background: #141414;
+  color: #d4d4d4;
+  background: #121212;
 }
 
 .ed-tab.active {
-  color: #ffffff;
-  background: #22262e;
+  color: #f2f2f2;
+  background: #0d0d0d;
+  border-color: #262626;
+  border-bottom-color: #0d0d0d;
 }
 
-.ed-vtab-layout {
-  display: flex;
-  gap: 6px;
-  align-items: stretch;
-  min-height: 220px;
-}
-
-.ed-vtabs {
-  flex: 0 0 60px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 4px;
-  background: #080808;
-  border: 1px solid #1f1f1f;
-  border-radius: 6px;
-}
-
-.ed-vtab {
-  width: 100%;
-  padding: 6px 4px;
-  border: none;
-  border-left: 2px solid transparent;
-  border-radius: 4px;
-  background: transparent;
-  color: #8f8f8f;
-  font-size: 11px;
-  font-weight: 600;
-  text-align: left;
-  cursor: pointer;
-  transition: background 0.12s, color 0.12s, border-color 0.12s;
-}
-
-.ed-vtab:hover {
-  color: #d8d8d8;
-  background: #141414;
-}
-
-.ed-vtab.active {
-  color: #ffffff;
-  background: #1c222b;
-  border-left-color: #4f9cf9;
-}
-
-.ed-vtab-content {
+.ed-tab-panel {
   flex: 1 1 auto;
-  min-width: 0;
+  background: #0d0d0d;
+  border: 1px solid #262626;
+  border-top: none;
+  border-radius: 0 0 6px 6px;
+  padding: 8px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.ed-icon {
+  display: block;
+  flex: 0 0 auto;
+}
+
+.ed-subtab-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-bottom: 1px solid #1f1f1f;
+  margin-bottom: 2px;
+}
+
+.ed-subtab {
+  position: relative;
+  width: 32px;
+  height: 28px;
+  padding: 0;
+  margin-bottom: -1px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: #787878;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s, border-color 0.12s;
+}
+
+.ed-subtab:hover {
+  color: #d4d4d4;
+  background: #141414;
+}
+
+.ed-subtab.active {
+  color: #f2f2f2;
+  border-bottom-color: #4f9cf9;
+}
+
+.ed-subtab-content {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ed-prop-divider {
+  height: 1px;
+  background: #1f1f1f;
+  margin: 4px 0;
+}
+
+.ed-prop-label {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: #7a7a7a;
 }
 
 .ed-toolbar-row {
@@ -310,14 +341,19 @@ html, body {
 
 .ed-row {
   display: grid;
-  grid-template-columns: 92px 1fr;
+  grid-template-columns: 74px 1fr;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+}
+
+.ed-row:has(.ed-vec3) {
+  grid-template-columns: 52px 1fr;
 }
 
 .ed-label {
   color: #9e9e9e;
-  font-size: 12px;
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .ed-control {
@@ -328,6 +364,7 @@ html, body {
 
 .ed-input, .ed-select {
   width: 100%;
+  min-width: 0;
   background: #000000;
   color: #ececec;
   border: 1px solid #262626;
@@ -336,9 +373,30 @@ html, body {
   font-size: 12px;
 }
 
+input[type="number"].ed-input::-webkit-outer-spin-button,
+input[type="number"].ed-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type="number"].ed-input {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+.ed-scrub {
+  cursor: ew-resize;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.ed-scrub:hover {
+  filter: brightness(1.25);
+}
+
 .ed-vec3 {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
   width: 100%;
 }
@@ -346,7 +404,13 @@ html, body {
 .ed-vec-item {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ed-vec-item .ed-input {
+  padding: 3px 4px;
+  font-size: 11px;
 }
 
 .ed-axis {

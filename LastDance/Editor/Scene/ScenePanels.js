@@ -4,7 +4,6 @@
 
 import {
   el,
-  createSection,
   createFieldRow,
   createCheckbox,
   createNumberInput,
@@ -12,6 +11,7 @@ import {
   createButton,
   VirtualList,
 } from '../Core/UIKit.js';
+import { createIcon } from '../Core/Icons.js';
 
 export function renderSceneHierarchy(container, workspace) {
   container.innerHTML = '';
@@ -135,10 +135,10 @@ export function renderSceneHierarchy(container, workspace) {
 function renderObjectPropertyTab(container, workspace) {
   const obj = workspace.getSelectedObject();
   if (!obj) {
-    container.appendChild(createSection('Object Property', el('div', {
+    container.appendChild(el('div', {
       className: 'ed-muted',
       text: 'Select an object in Scene Hierarchy or import a .glb asset.',
-    })));
+    }));
     return;
   }
 
@@ -147,47 +147,41 @@ function renderObjectPropertyTab(container, workspace) {
   const pos = [scene.localPos[p0], scene.localPos[p0 + 1], scene.localPos[p0 + 2]];
   const scale = [scene.localScale[p0], scene.localScale[p0 + 1], scene.localScale[p0 + 2]];
 
-  const transformSec = createSection('Instance Transform',
-    createVec3Row('Position', pos, (v) => workspace.setObjectTransform(obj, { pos: v }), { step: 0.1 }),
-    createVec3Row('Rotation', obj.eulerDeg || [0, 0, 0], (v) => workspace.setObjectTransform(obj, { eulerDeg: v }), { step: 5 }),
-    createVec3Row('Scale', scale, (v) => workspace.setObjectTransform(obj, { scale: v }), { step: 0.05 })
-  );
-  container.appendChild(transformSec);
+  container.appendChild(createVec3Row('Position', pos, (v) => workspace.setObjectTransform(obj, { pos: v }), { step: 0.1 }));
+  container.appendChild(createVec3Row('Rotation', obj.eulerDeg || [0, 0, 0], (v) => workspace.setObjectTransform(obj, { eulerDeg: v }), { step: 5 }));
+  container.appendChild(createVec3Row('Scale', scale, (v) => workspace.setObjectTransform(obj, { scale: v }), { step: 0.05 }));
 
   if (obj.type === 'skinned_glb' && obj.glbAsset) {
     const animCount = obj.glbAsset.allAnimationNames?.length || obj.glbAsset.animations?.length || 0;
     const boneCount = obj.glbAsset.skeletons?.[0]?.boneCount || 0;
-    const resSec = createSection('Resource Asset (In-Place Edit)',
-      el('div', { className: 'ed-kv', text: `Asset: ${obj.vfsPath || obj.name}` }),
-      el('div', { className: 'ed-kv', text: `Bones: ${boneCount} | Animations: ${animCount}` }),
-      el('div', { className: 'ed-hint', text: '进入原地编辑将临时隐藏场景中的该对象，并用独立预览体编辑 Root Motion，不污染场景数据。' }),
-      createButton('Edit Animation & Root Motion', () => {
-        workspace.app.openResourceEditor('animation', { targetObject: obj });
-      }, { variant: 'accent' })
-    );
-    container.appendChild(resSec);
+    container.appendChild(el('div', { className: 'ed-prop-divider' }));
+    container.appendChild(el('div', { className: 'ed-prop-label', text: 'Resource Asset' }));
+    container.appendChild(el('div', { className: 'ed-kv', text: `Asset: ${obj.vfsPath || obj.name}` }));
+    container.appendChild(el('div', { className: 'ed-kv', text: `Bones: ${boneCount} | Animations: ${animCount}` }));
+    container.appendChild(el('div', { className: 'ed-hint', text: '进入原地编辑将临时隐藏场景中的该对象，并用独立预览体编辑 Root Motion，不污染场景数据。' }));
+    container.appendChild(createButton('Edit Animation & Root Motion', () => {
+      workspace.app.openResourceEditor('animation', { targetObject: obj });
+    }, { variant: 'accent' }));
   }
 
   if (obj.type === 'prefab') {
-    const resSec = createSection('Prefab Asset (In-Place Edit)',
-      el('div', { className: 'ed-kv', text: `Prefab: ${obj.prefabPath || obj.name}` }),
-      el('div', { className: 'ed-hint', text: '进入原地编辑将隐藏原实例，新增对象强制挂接在 Prefab Root 下，不污染外部场景。' }),
-      createButton('Edit Prefab (In-Place)', () => {
-        workspace.app.openResourceEditor('prefab', { targetObject: obj });
-      }, { variant: 'accent' })
-    );
-    container.appendChild(resSec);
+    container.appendChild(el('div', { className: 'ed-prop-divider' }));
+    container.appendChild(el('div', { className: 'ed-prop-label', text: 'Prefab Asset' }));
+    container.appendChild(el('div', { className: 'ed-kv', text: `Prefab: ${obj.prefabPath || obj.name}` }));
+    container.appendChild(el('div', { className: 'ed-hint', text: '进入原地编辑将隐藏原实例，新增对象强制挂接在 Prefab Root 下，不污染外部场景。' }));
+    container.appendChild(createButton('Edit Prefab (In-Place)', () => {
+      workspace.app.openResourceEditor('prefab', { targetObject: obj });
+    }, { variant: 'accent' }));
   }
 
-  container.appendChild(createSection('Actions',
-    el('div', { className: 'ed-toolbar-row' },
-      createButton('Focus (F)', () => {
-        const p = workspace.getSelectedWorldPos();
-        if (p) workspace.app.cameraCtrl.focusOn([p[0], p[1] + 0.9, p[2]]);
-      }),
-      ...(obj.type !== 'prefab' ? [createButton('Save as Prefab...', () => workspace.saveSelectedAsPrefab())] : []),
-      createButton('Delete', () => workspace.deleteObject(obj.id), { variant: 'danger' })
-    )
+  container.appendChild(el('div', { className: 'ed-prop-divider' }));
+  container.appendChild(el('div', { className: 'ed-toolbar-row' },
+    createButton('Focus (F)', () => {
+      const p = workspace.getSelectedWorldPos();
+      if (p) workspace.app.cameraCtrl.focusOn([p[0], p[1] + 0.9, p[2]]);
+    }),
+    ...(obj.type !== 'prefab' ? [createButton('Save as Prefab...', () => workspace.saveSelectedAsPrefab())] : []),
+    createButton('Delete', () => workspace.deleteObject(obj.id), { variant: 'danger' })
   ));
 }
 
@@ -203,67 +197,62 @@ function renderNavSettingsSubTab(container, workspace) {
     })
   );
 
-  const buildSec = createSection('NavMesh Bake',
-    numField('Cell Size', 'cellSize', { step: 0.05, min: 0.05, max: 2 }),
-    numField('Cell Height', 'cellHeight', { step: 0.05, min: 0.05, max: 1 }),
-    numField('Max Slope°', 'walkableSlopeAngleDegrees', { step: 1, min: 5, max: 85 }),
-    numField('Climb Vox', 'walkableClimbVoxels', { step: 1, min: 0, max: 20, integer: true }),
-    numField('Height Vox', 'walkableHeightVoxels', { step: 1, min: 2, max: 60, integer: true }),
-    numField('Radius Vox', 'walkableRadiusVoxels', { step: 1, min: 0, max: 20, integer: true }),
-    createFieldRow('Preview', createCheckbox(workspace.navMeshVisible, (checked) => {
-      workspace.setNavMeshVisible(checked);
-    })),
-    el('div', { className: 'ed-toolbar-row' },
-      createButton('Build NavMesh', async () => {
-        if (workspace.app.pieSession) return;
-        try {
-          await workspace.buildNavMesh({ save: true });
-        } catch (err) {
-          workspace.app.setStatus(`Build Nav Failed: ${err.message}`);
-          console.error(err);
-        }
-      }, { variant: 'accent' }),
-      createButton('Reset', () => workspace.resetNavMeshConfig())
-    )
-  );
-  container.appendChild(buildSec);
+  container.appendChild(numField('Cell Size', 'cellSize', { step: 0.05, min: 0.05, max: 2 }));
+  container.appendChild(numField('Cell Height', 'cellHeight', { step: 0.05, min: 0.05, max: 1 }));
+  container.appendChild(numField('Max Slope°', 'walkableSlopeAngleDegrees', { step: 1, min: 5, max: 85 }));
+  container.appendChild(numField('Climb Vox', 'walkableClimbVoxels', { step: 1, min: 0, max: 20, integer: true }));
+  container.appendChild(numField('Height Vox', 'walkableHeightVoxels', { step: 1, min: 2, max: 60, integer: true }));
+  container.appendChild(numField('Radius Vox', 'walkableRadiusVoxels', { step: 1, min: 0, max: 20, integer: true }));
+  container.appendChild(createFieldRow('Preview', createCheckbox(workspace.navMeshVisible, (checked) => {
+    workspace.setNavMeshVisible(checked);
+  })));
+  container.appendChild(el('div', { className: 'ed-toolbar-row' },
+    createButton('Build NavMesh', async () => {
+      if (workspace.app.pieSession) return;
+      try {
+        await workspace.buildNavMesh({ save: true });
+      } catch (err) {
+        workspace.app.setStatus(`Build Nav Failed: ${err.message}`);
+        console.error(err);
+      }
+    }, { variant: 'accent' }),
+    createButton('Reset', () => workspace.resetNavMeshConfig())
+  ));
 
+  container.appendChild(el('div', { className: 'ed-prop-divider' }));
   const stats = workspace.navMeshStats;
-  const infoLines = stats
-    ? [
-        el('div', { className: 'ed-kv', text: `Polys: ${stats.polyCount} | Verts: ${stats.vertexCount}` }),
-        el('div', { className: 'ed-kv', text: `Boxes: ${stats.boxCount} | Time: ${stats.buildMs}ms` }),
-        el('div', { className: 'ed-hint', text: `Output: ${workspace.navMeshSavedPath || '(in-memory)'}` }),
-      ]
-    : [
-        el('div', { className: 'ed-muted', text: 'Not built yet. Click Build NavMesh to bake and export .navmesh.json beside scene.' }),
-      ];
-  container.appendChild(createSection('NavMesh Info', ...infoLines));
+  if (stats) {
+    container.appendChild(el('div', { className: 'ed-kv', text: `Polys: ${stats.polyCount} | Verts: ${stats.vertexCount}` }));
+    container.appendChild(el('div', { className: 'ed-kv', text: `Boxes: ${stats.boxCount} | Time: ${stats.buildMs}ms` }));
+  } else {
+    container.appendChild(el('div', { className: 'ed-muted', text: 'Not built yet. Click Build NavMesh to bake and export .navmesh.json beside scene.' }));
+  }
 }
 
 function renderSceneSettingsTab(container, workspace) {
-  const vTabs = [
-    { id: 'nav', label: 'Nav' },
+  const subTabs = [
+    { id: 'nav', label: 'NavMesh', icon: 'nav' },
   ];
-  const activeVTab = workspace.sceneSettingsTab || 'nav';
+  const activeSubTab = workspace.sceneSettingsTab || 'nav';
 
-  const vTabBar = el('div', { className: 'ed-vtabs' },
-    ...vTabs.map((t) => el('button', {
-      className: `ed-vtab${activeVTab === t.id ? ' active' : ''}`,
-      text: t.label,
+  const subTabBar = el('div', { className: 'ed-subtab-bar' },
+    ...subTabs.map((t) => el('button', {
+      className: `ed-subtab${activeSubTab === t.id ? ' active' : ''}`,
+      title: t.label,
       onClick: () => {
         workspace.sceneSettingsTab = t.id;
         workspace.refreshPanels();
       },
-    }))
+    }, createIcon(t.icon, 15)))
   );
 
-  const vContent = el('div', { className: 'ed-vtab-content' });
-  if (activeVTab === 'nav') {
-    renderNavSettingsSubTab(vContent, workspace);
+  const subContent = el('div', { className: 'ed-subtab-content' });
+  if (activeSubTab === 'nav') {
+    renderNavSettingsSubTab(subContent, workspace);
   }
 
-  container.appendChild(el('div', { className: 'ed-vtab-layout' }, vTabBar, vContent));
+  container.appendChild(subTabBar);
+  container.appendChild(subContent);
 }
 
 export function renderSceneInspector(container, workspace) {
@@ -273,7 +262,7 @@ export function renderSceneInspector(container, workspace) {
   const topTabBar = el('div', { className: 'ed-tabbar' },
     el('button', {
       className: `ed-tab${activeTab === 'object' ? ' active' : ''}`,
-      text: 'ObjectProperty',
+      text: 'ObjectProperties',
       onClick: () => {
         workspace.inspectorTab = 'object';
         workspace.refreshPanels();
@@ -288,11 +277,12 @@ export function renderSceneInspector(container, workspace) {
       },
     })
   );
-  container.appendChild(topTabBar);
-
+  const tabPanel = el('div', { className: 'ed-tab-panel' });
   if (activeTab === 'scene') {
-    renderSceneSettingsTab(container, workspace);
+    renderSceneSettingsTab(tabPanel, workspace);
   } else {
-    renderObjectPropertyTab(container, workspace);
+    renderObjectPropertyTab(tabPanel, workspace);
   }
+
+  container.appendChild(el('div', { className: 'ed-tab-shell' }, topTabBar, tabPanel));
 }
