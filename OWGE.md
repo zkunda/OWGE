@@ -150,6 +150,12 @@ projects/ChineseChess/
    });
    ```
 
+### 2.4 资产管线演进 TODO（Cook 脚本与导入配置）
+- [ ] **通用增量 `cook` 脚本**：扫描 `projects/<ProjectName>/RawAssets/`，按文件时间戳/哈希增量调用 `utils/KTX/{win,osx,linux}` 与 `utils/FBX2glTF` 输出到镜像路径 `Assets/`，并**自动生成 `Assets/index.json`**（消除手工维护文件清单与 `size` 的出错风险）。
+- [ ] **资产导入配方（`cook.json` / `*.import.json`）**：支持按目录或单文件声明压缩策略（例如 Albedo 用 `ASTC_6x6_SRGB_BLOCK`、Normal Map 强制 `ASTC_4x4_UNORM_BLOCK`、字形/UI 图集用 `ASTC_8x8_SRGB_BLOCK`、是否生成 Mipmap 等），避免人工记忆命令行参数。
+- [ ] **多平台纹理格式变体**：针对不支持 ASTC 的 Windows/Linux 桌面显卡，规划 `BC7` 双变体输出或 KTX2 UASTC/BasisU 转码方案，由客户端按 `GPUContext` 能力自动择优加载。
+- [ ] **大项目 Git 边界**：小型参考用例（如 `ChineseChess`）可将 `RawAssets/` 与 `Assets/` 一并入库以便开箱运行；中大型项目应仅将 `RawAssets/` 与 `cook` 配方纳入 Git/LFS，`Assets/` 列入 `.gitignore` 由 `cook` 脚本或 CI 统一生成。
+
 ---
 
 ## 3. 快速运行参考项目（ChineseChess）
