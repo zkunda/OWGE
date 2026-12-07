@@ -246,6 +246,79 @@ export class TextureStore {
     };
   }
 
+  /**
+   * 从浏览器图像源（HTMLCanvasElement / OffscreenCanvas / ImageBitmap / HTMLImageElement）创建受管 GPU 纹理。
+   * @param {HTMLCanvasElement | OffscreenCanvas | ImageBitmap | HTMLImageElement} source
+   * @param {{
+   *   key?: string | null,
+   *   label?: string,
+   *   colorSpace?: 'linear' | 'srgb',
+   *   mipmapped?: boolean,
+   *   persistent?: boolean,
+   * }} [options]
+   */
+  createTextureFromSource(
+    source,
+    { key = null, label = 'SourceTexture', colorSpace = 'srgb', mipmapped = true, persistent = false } = {}
+  ) {
+    const rm = this.rm;
+    const cacheKey = key ? this.makeTextureCacheKey(key, { colorSpace, mipmapped }) : null;
+    if (cacheKey) {
+      const existing = rm._textureCache.get(cacheKey);
+      if (existing && !existing.disposed) {
+        return existing;
+      }
+    }
+
+    const { device } = rm.gpu;
+    const width = source.width || source.naturalWidth || 1;
+    const height = source.height || source.naturalHeight || 1;
+    const format = colorSpace === 'srgb' ? 'rgba8unorm-srgb' : 'rgba8unorm';
+    const mipLevelCount = mipmapped ? (Math.floor(Math.log2(Math.max(width, height))) + 1) : 1;
+
+    const renderAttachmentFlag = typeof GPUTextureUsage !== 'undefined' && GPUTextureUsage.RENDER_ATTACHMENT
+      ? GPUTextureUsage.RENDER_ATTACHMENT
+      : 16;
+
+    const texture = device.createTexture({
+      label,
+      size: [width, height, 1],
+      mipLevelCount,
+      format,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | renderAttachmentFlag,
+    });
+
+    device.queue.copyExternalImageToTexture(
+      { source },
+      { texture, mipLevel: 0 },
+      [width, height]
+    );
+
+    if (mipLevelCount > 1) {
+      this._generateMipmaps(texture, format, mipLevelCount);
+    }
+
+    let totalBytes = 0;
+    let w = width;
+    let h = height;
+    for (let i = 0; i < mipLevelCount; i++) {
+      totalBytes += w * h * 4;
+      w = Math.max(1, w >> 1);
+      h = Math.max(1, h >> 1);
+    }
+
+    return this.registerTexture({
+      key: cacheKey,
+      label,
+      texture,
+      width,
+      height,
+      format,
+      byteSize: totalBytes,
+      persistent,
+    });
+  }
+
   _getMipmapBlitPipeline(format) {
     const rm = this.rm;
     let pipeline = rm._mipmapPipelines.get(format);

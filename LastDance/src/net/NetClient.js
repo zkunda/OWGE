@@ -12,7 +12,8 @@ import {
 /**
  * 解析默认 Battle Server WebSocket 地址：
  * 1. URL 参数 `?server=ws://...` 优先；
- * 2. Web 环境默认跟随当前页面的 hostname（端口 9001），Electron file:// 环境回退到 localhost:9001。
+ * 2. HTTPS 页面默认走同源 `/ws` 反向代理（`wss://<host>:<port>/ws`），避免局域网自签名证书跨端口被拒；
+ * 3. HTTP 页面跟随当前 hostname（端口 9001），Electron file:// 环境回退到 localhost:9001。
  * @param {string} [overrideUrl]
  * @returns {string}
  */
@@ -23,9 +24,11 @@ export function resolveBattleServerUrl(overrideUrl) {
       const params = new URLSearchParams(globalThis.location.search || '');
       const paramUrl = params.get('server');
       if (paramUrl) return paramUrl;
+      if (globalThis.location.protocol === 'https:' && globalThis.location.host) {
+        return `wss://${globalThis.location.host}/ws`;
+      }
       const host = globalThis.location.hostname || 'localhost';
-      const proto = globalThis.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      return `${proto}//${host}:9001`;
+      return `ws://${host}:9001`;
     } catch {
       // fall through
     }

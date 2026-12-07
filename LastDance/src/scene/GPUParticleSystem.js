@@ -216,6 +216,7 @@ export class ParticleEmitter {
     this.visible = options.visible ?? true;
     this.rate = options.rate ?? 120; // particles / sec
     this._emitAccumulator = 0;
+    this._pendingBurst = 0;
     this.pingPong = 0; // 0: read=A, write=B | 1: read=B, write=A
 
     this.params = {
@@ -343,6 +344,21 @@ export class ParticleEmitter {
     this.renderGroup3B = makeRenderGroup(this.aliveListA); // pingPong == 1 -> write = A
   }
 
+  /**
+   * 触发一次瞬时粒子爆发（下一帧 `encodeSimulate` 消费并自动清零，不受 `emitting` 开关限制）。
+   * @param {number} count 本次爆发的粒子数量
+   * @param {ArrayLike<number> | null} [localOffset=null] 可选更新发射偏移位置（未绑定 nodeId 时即世界坐标）
+   */
+  burst(count, localOffset = null) {
+    const n = Math.max(0, count | 0);
+    if (n <= 0) return;
+    if (localOffset) {
+      this.params.localOffset = [localOffset[0], localOffset[1], localOffset[2]];
+    }
+    this._pendingBurst = Math.min(this.maxParticles, this._pendingBurst + n);
+    this.params.rngSeed = ((this.params.rngSeed * 1664525 + 1013904223) >>> 0) || 1;
+  }
+
   _uploadUniforms(spawnCount) {
     const { f32, u32, buffer } = this.staging;
     const fOff = EmitterUniformSchema.f32Offsets;
@@ -431,8 +447,12 @@ export class GPUParticleSystem {
         em._emitAccumulator += em.rate * dt;
         spawnCount = Math.floor(em._emitAccumulator);
         em._emitAccumulator -= spawnCount;
-        spawnCount = Math.min(spawnCount, em.maxParticles);
       }
+      if (em._pendingBurst > 0) {
+        spawnCount += em._pendingBurst;
+        em._pendingBurst = 0;
+      }
+      spawnCount = Math.min(spawnCount, em.maxParticles);
 
       em._uploadUniforms(spawnCount);
 

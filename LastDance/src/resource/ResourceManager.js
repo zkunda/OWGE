@@ -9,7 +9,7 @@ import { VirtualFileSystem, MemoryFileSystem } from './VirtualFileSystem.js';
 import { ElectronLocalFileSystem } from './ElectronLocalFileSystem.js';
 import { ManifestManager } from './ManifestManager.js';
 import { TextureStore } from './TextureStore.js';
-import { MeshAndGLBLoader, createBoxMesh, createSphereMesh } from './MeshAndGLBLoader.js';
+import { MeshAndGLBLoader, createBoxMesh, createSphereMesh, createCylinderMesh } from './MeshAndGLBLoader.js';
 import { AnimationResourceStore, ClipPoseArenaAllocator } from './AnimationResourceStore.js';
 import {
   MaterialStore,
@@ -25,6 +25,7 @@ export {
   DefaultSkinnedPBRShader,
   createBoxMesh,
   createSphereMesh,
+  createCylinderMesh,
 };
 
 export class ResourceManager {
@@ -131,6 +132,7 @@ export class ResourceManager {
   makeTextureCacheKey(key, opts) { return this._textureStore.makeTextureCacheKey(key, opts); }
   getSampler(opts) { return this._textureStore.getSampler(opts); }
   registerTexture(opts) { return this._textureStore.registerTexture(opts); }
+  createTextureFromSource(source, opts) { return this._textureStore.createTextureFromSource(source, opts); }
   getSharedTexture(key, opts) { return this._textureStore.getSharedTexture(key, opts); }
   loadTexture(logicalPath, opts) { return this._textureStore.loadTexture(logicalPath, opts); }
   loadSharedTexture(key, opts, asyncLoader) { return this._textureStore.loadSharedTexture(key, opts, asyncLoader); }

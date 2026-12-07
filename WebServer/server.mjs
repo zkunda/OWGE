@@ -1,5 +1,6 @@
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -39,6 +40,8 @@ function parseArgs(argv) {
   const opts = {
     port: 8080,
     host: '0.0.0.0',
+    wsHost: '127.0.0.1',
+    wsPort: 9001,
     https: false,
     regenCert: false,
     pack: false,
@@ -62,6 +65,14 @@ function parseArgs(argv) {
         throw new Error(`Invalid port: ${argv[i]}`);
       }
       opts.port = val;
+    } else if (arg === '--ws-port') {
+      const val = Number(argv[++i]);
+      if (!Number.isInteger(val) || val < 1 || val > 65535) {
+        throw new Error(`Invalid ws-port: ${argv[i]}`);
+      }
+      opts.wsPort = val;
+    } else if (arg === '--ws-host') {
+      opts.wsHost = argv[++i] || '127.0.0.1';
     } else if (arg === '--host') {
       opts.host = argv[++i] || '0.0.0.0';
     } else if (arg === '--dir') {
@@ -197,6 +208,8 @@ function createRequestHandler(serveRoot) {
   const rootPrefix = rootResolved.endsWith(path.sep) ? rootResolved : rootResolved + path.sep;
   const sharedResolved = path.resolve(SHARED_DIR);
   const sharedPrefix = sharedResolved.endsWith(path.sep) ? sharedResolved : sharedResolved + path.sep;
+  const engineResolved = path.resolve(LIVE_DIR);
+  const enginePrefix = engineResolved.endsWith(path.sep) ? engineResolved : engineResolved + path.sep;
 
   return (req, res) => {
     const method = req.method || 'GET';
@@ -235,6 +248,17 @@ function createRequestHandler(serveRoot) {
         return;
       }
       filePath = sharedCandidate;
+    }
+
+    if (!fs.existsSync(filePath) && (reqPath === '/LastDance' || reqPath.startsWith('/LastDance/'))) {
+      const engineRel = reqPath.slice('/LastDance'.length).replace(/^\/+/, '');
+      const engineCandidate = path.resolve(engineResolved, engineRel);
+      if (engineCandidate !== engineResolved && !engineCandidate.startsWith(enginePrefix)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Forbidden');
+        return;
+      }
+      filePath = engineCandidate;
     }
 
     if (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) {
@@ -326,6 +350,44 @@ function main() {
     ? https.createServer(ensureSelfSignedCert(opts.regenCert), handler)
     : http.createServer(handler);
 
+  // 同源 WebSocket 反向代理（/ws -> 本地 BattleServer，解决 HTTPS 局域网跨设备自签名证书 WSS 互通）
+  server.on('upgrade', (req, clientSocket, head) => {
+    const reqUrl = req.url || '/';
+    if (reqUrl !== '/ws' && !reqUrl.startsWith('/ws?')) {
+      clientSocket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      clientSocket.destroy();
+      return;
+    }
+
+    const upstream = net.connect({ host: opts.wsHost, port: opts.wsPort }, () => {
+      upstream.setNoDelay(true);
+      clientSocket.setNoDelay(true);
+      let rawReq = `${req.method || 'GET'} ${reqUrl} HTTP/${req.httpVersion}\r\n`;
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        rawReq += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+      }
+      rawReq += '\r\n';
+      upstream.write(rawReq);
+      if (head && head.length > 0) upstream.write(head);
+      upstream.pipe(clientSocket);
+      clientSocket.pipe(upstream);
+    });
+
+    const cleanup = () => {
+      if (!upstream.destroyed) upstream.destroy();
+      if (!clientSocket.destroyed) clientSocket.destroy();
+    };
+    upstream.on('error', () => {
+      if (!clientSocket.destroyed) {
+        clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+      }
+      cleanup();
+    });
+    clientSocket.on('error', cleanup);
+    upstream.on('close', cleanup);
+    clientSocket.on('close', cleanup);
+  });
+
   server.on('error', (err) => {
     if (err.code === 'EADDRINUSE') {
       console.error(`[WebServer] Port ${opts.port} is already in use. Try --port ${opts.port + 1}`);
@@ -341,6 +403,7 @@ function main() {
 
     console.log('');
     console.log(`[WebServer] Serving: ${serveRoot}`);
+    console.log(`[WebServer] WSProxy: ${opts.https ? 'wss' : 'ws'}://<host>:${opts.port}/ws -> ws://${opts.wsHost}:${opts.wsPort}`);
     console.log(`[WebServer] Local:   ${proto}://localhost:${opts.port}/`);
     for (const ip of lanIps) {
       console.log(`[WebServer] LAN:     ${proto}://${ip}:${opts.port}/`);

@@ -177,6 +177,11 @@ Tick N (33.33ms):
 ### 6.3 传输层与 16 字节二进制快照协议
 
 - **传输层**：初期采用 **WebSocket**（开启 `socket.setNoDelay(true)` 禁用 Nagle 算法）；协议编解码与传输层解耦，后期可平滑升级至 **WebTransport** 或 **WebRTC DataChannel（不可靠无序通道）**。
+- **可插拔业务钩子（`createBattleServer` 扩展契约）**：[server/src/index.js](./src/index.js) 在完成基础 `HELLO / WELCOME / PING / PONG / PLAYER_EVENT` 隧道握手与心跳后，通过可选回调将业务生命周期开放给外部游戏服务端复用（零游戏业务侵入 `server/` 核心）：
+  - `onPlayerJoin(session, conn, ctx)`：玩家完成 `HELLO` 握手后触发；
+  - `onPlayerLeave(session, conn, ctx)`：连接断开清理会话后触发；
+  - `onMessage(session, conn, msgType, payload, ctx)`：收到非核心 `MsgType`（如业务自定义 `MsgType >= 100`）的二进制包时透传；
+  - `ctx` 提供 `{ sessions, broadcast, getServerTimeMs, getServerTick, log }`，外部独立项目（如 `projects/ChineseChess/server/index.js`）可直接组合搭建权威房间服。
 - **二进制快照布局（`ArrayBuffer` + `DataView`，单实体固定 16 Bytes）**：
 
 | 字段 | 类型 | 字节 | 说明 |

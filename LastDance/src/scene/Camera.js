@@ -56,4 +56,55 @@ export class Camera {
     Mat4.invert(this.invViewProjMat, this.viewProjMat);
     Mat4.invert(this.invProjMat, this.projMat);
   }
+
+  /**
+   * 将屏幕归一化设备坐标（NDC：x ∈ [-1, 1] 左到右，y ∈ [-1, 1] 下到上）反投影为世界空间射线。
+   * 适配 Reversed-Z（近平面 z=1.0，中远平面 z=0.5，兼容 far=Infinity）。
+   * @param {number} ndcX
+   * @param {number} ndcY
+   * @returns {{ origin: Float32Array, dir: Float32Array }}
+   */
+  screenPointToRay(ndcX, ndcY) {
+    const nearClip = new Float32Array([ndcX, ndcY, 1.0, 1.0]);
+    const midClip = new Float32Array([ndcX, ndcY, 0.5, 1.0]);
+    const nearWorld = new Float32Array(4);
+    const midWorld = new Float32Array(4);
+    Mat4.transformVec4(nearWorld, this.invViewProjMat, nearClip);
+    Mat4.transformVec4(midWorld, this.invViewProjMat, midClip);
+
+    const invW0 = Math.abs(nearWorld[3]) > 1e-8 ? 1.0 / nearWorld[3] : 1.0;
+    const invW1 = Math.abs(midWorld[3]) > 1e-8 ? 1.0 / midWorld[3] : 1.0;
+
+    const ox = nearWorld[0] * invW0;
+    const oy = nearWorld[1] * invW0;
+    const oz = nearWorld[2] * invW0;
+    const fx = midWorld[0] * invW1;
+    const fy = midWorld[1] * invW1;
+    const fz = midWorld[2] * invW1;
+
+    const dir = Vec3.create(fx - ox, fy - oy, fz - oz);
+    Vec3.normalize(dir, dir);
+    return {
+      origin: Vec3.create(ox, oy, oz),
+      dir,
+    };
+  }
+
+  /**
+   * 计算射线与水平面 y = planeY 的交点；平行或背向时返回 null。
+   * @param {{ origin: ArrayLike<number>, dir: ArrayLike<number> }} ray
+   * @param {number} [planeY=0]
+   * @returns {[number, number, number] | null}
+   */
+  static rayIntersectPlaneY(ray, planeY = 0) {
+    const dy = ray.dir[1];
+    if (Math.abs(dy) < 1e-6) return null;
+    const t = (planeY - ray.origin[1]) / dy;
+    if (t < 0) return null;
+    return [
+      ray.origin[0] + ray.dir[0] * t,
+      planeY,
+      ray.origin[2] + ray.dir[2] * t,
+    ];
+  }
 }

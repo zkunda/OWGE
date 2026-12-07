@@ -186,6 +186,7 @@
   1. `PrepareDispatchCS`（1 线程）：读 `aliveCountRead` 写入 `simIndirectArgs`；单线程夹紧 `actualSpawn = min(spawnCount, deadCount)` 并推进环形 `deadHead`（杜绝 `u32` 原子减法下溢）；清零 `aliveCountWrite`。
   2. `EmitParticlesCS`：从环形 `DeadList` 取槽位，调用 `user_particle_spawn`（可读取 `@group(0) uEngine` 与 `@group(1) uScene / nodes[]`），写入 `particles[]` 并压入 `aliveListWrite`。
   3. `SimulateParticlesCS`（`dispatchWorkgroupsIndirect`）：遍历上一帧 `aliveListRead`（钳制 `dt = min(sceneDeltaTime, 0.05)`）；死亡粒子回收至环形 `DeadList`；存活粒子调用 `user_particle_update` 写回并压入 `aliveListWrite`，末尾将 `aliveCountWrite` 拷贝至 `drawIndirectBuffer.instanceCount`。帧末交换 `aliveListRead` ↔ `aliveListWrite`。
+- **持续发射与瞬时爆发（`burst`）**：`ParticleEmitter` 既支持按 `rate * dt` 持续发射，也提供 `emitter.burst(count, localOffset)` 接口在单帧内触发瞬时爆发（不受 `emitting` 开关限制，自动合并至下一帧 `spawnCount` 并推进 `rngSeed`，适合吃子/受击/爆炸等单次事件特效）。
 
 ### 8.3 Hook 扩展与多相机 `Forward Transparent Pass`
 - **Particle Hook 契约**：复用 `ShaderAssembler` 约束，用户/AI 只允许实现 `user_particle_spawn`、`user_particle_update` 与 `user_particle_fragment`（内置 PCG 随机数 `engine_rand`、无散度 `engine_curlNoise` 与 `engine_getNodeWorldPos`）。
@@ -193,6 +194,8 @@
   - Billboard 模式：在 VS 内通过 `@builtin(vertex_index)`（6 顶点 Quad，无需 VB/IB）从 `@group(1) uCamera.view` 实时提取当前相机的 `camRight` / `camUp` 展开，调 `drawIndirect`，多相机共享同一份粒子显存且各自朝向正确。
   - **Soft Particles（软粒子）**：在 Reversed-Z 下须通过 `uView.invProj` 将场景与粒子深度统一转至线性 View-Space 再做 `smoothstep` 边缘淡出。
 - **Culling 边界**：物理存活列表 `aliveList` 与渲染可见列表严格解耦（不在 `Simulate` 内按单相机可见性丢弃粒子）。起步阶段粒子系统依赖 `Simulate` 死活剔除 + VS 视锥退化，不进 `SceneNode` Culling。
+
+- **相机拾取射线（Reversed-Z）**：`Camera` 提供 `screenPointToRay(ndcX, ndcY)`（在 Reversed-Z 下取 `z = 1.0` 与 `z = 0.5` 经 `invViewProjMat` 反投影，兼容 `far = Infinity`）以及静态辅助 `Camera.rayIntersectPlaneY(ray, planeY)`，便于桌面/棋盘/RTS 场景直接做 O(1) 平面拾取或对接 Crashcat 3D 射线检测。
 
 ---
 

@@ -59,6 +59,7 @@
 
 ### 3.2 `NetClientFramework`（权威联机框架）
 - **连接与会话**：持有 [NetClient.js](./src/net/NetClient.js)，维护二进制 WebSocket 隧道、RTT 与 `serverTimeOffset` 估算；内置弱网模拟器（NetEm，可配置延迟/抖动/丢包）。
+  - `resolveBattleServerUrl()` 地址解析优先级：`?server=...` 参数 > HTTPS 页面默认走同源 `wss://${location.host}/ws`（配合 `WebServer` 内置反向代理，解决局域网自签名证书跨端口被拒问题）> HTTP 页面默认 `ws://${location.hostname}:9001` > `file://` 回退 `ws://localhost:9001`。
 - **实体控制权**：
   - **地图自带动态物（防御塔、水晶等）**：`attachScene(loaded)` 时扫描 `loaded.netSyncNodes`，将 `{ id, nodeId, config }` 登记进 `entityMap`（零重建开销），交由服务器快照接管状态。
   - **动态战斗实体（英雄、小兵、弹道）**：由服务端快照动态 `spawn / despawn` 对应 `SceneNode`（无模型阶段用空 `SceneNode` + `Lines3D` 胶囊线框表示）。

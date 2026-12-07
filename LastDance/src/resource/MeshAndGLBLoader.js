@@ -686,3 +686,169 @@ export function createSphereMesh(resourceMgr, label = 'UnitSphere', rings = 12, 
     persistent: true,
   });
 }
+
+/**
+ * 创建沿 Y 轴的圆柱体网格（支持双 SubMesh：SubMesh 0 为侧面与底面，SubMesh 1 为顶面）。
+ * - 传入单个材质时整体统一着色；传入 `[bodyMat, topCapMat]` 时可为顶面独立贴图（如棋子/硬币/桌面印记）。
+ * - 顶面 UV 采用平面圆盘映射（+X 为 u 增方向，-Z 为 v=0 上方，+Z 为 v=1 下方）。
+ *
+ * @param {import('./ResourceManager.js').ResourceManager} resourceMgr
+ * @param {string} [label='UnitCylinder']
+ * @param {{
+ *   radiusTop?: number,
+ *   radiusBottom?: number,
+ *   height?: number,
+ *   segments?: number,
+ *   splitTopCap?: boolean,
+ * }} [options]
+ */
+export function createCylinderMesh(
+  resourceMgr,
+  label = 'UnitCylinder',
+  {
+    radiusTop = 0.5,
+    radiusBottom = 0.5,
+    height = 1.0,
+    segments = 32,
+    splitTopCap = true,
+  } = {}
+) {
+  const seg = Math.max(3, segments | 0);
+  const halfH = height * 0.5;
+  const slope = (radiusBottom - radiusTop) / Math.max(height, 1e-6);
+  const slopeLen = Math.hypot(1, slope);
+  const nySlope = slope / slopeLen;
+  const nrSlope = 1 / slopeLen;
+
+  // SubMesh 0: 侧面 + 底面
+  const bodyPos = [];
+  const bodyNorm = [];
+  const bodyUv = [];
+  const bodyTan = [];
+  const bodyIdx = [];
+
+  for (let i = 0; i <= seg; i++) {
+    const u = i / seg;
+    const theta = u * Math.PI * 2;
+    const ca = Math.cos(theta);
+    const sa = Math.sin(theta);
+    const nx = ca * nrSlope;
+    const nz = sa * nrSlope;
+    const tx = -sa;
+    const tz = ca;
+
+    // bottom ring vertex
+    bodyPos.push(ca * radiusBottom, -halfH, sa * radiusBottom);
+    bodyNorm.push(nx, nySlope, nz);
+    bodyUv.push(u, 1);
+    bodyTan.push(tx, 0, tz, 1);
+
+    // top ring vertex
+    bodyPos.push(ca * radiusTop, halfH, sa * radiusTop);
+    bodyNorm.push(nx, nySlope, nz);
+    bodyUv.push(u, 0);
+    bodyTan.push(tx, 0, tz, 1);
+  }
+
+  for (let i = 0; i < seg; i++) {
+    const b0 = i * 2;
+    const t0 = b0 + 1;
+    const b1 = b0 + 2;
+    const t1 = b0 + 3;
+    bodyIdx.push(b0, t0, t1, b0, t1, b1);
+  }
+
+  // 底面 (-Y)
+  if (radiusBottom > 0) {
+    const bottomCenterIdx = bodyPos.length / 3;
+    bodyPos.push(0, -halfH, 0);
+    bodyNorm.push(0, -1, 0);
+    bodyUv.push(0.5, 0.5);
+    bodyTan.push(1, 0, 0, 1);
+
+    const ringStart = bodyPos.length / 3;
+    for (let i = 0; i <= seg; i++) {
+      const theta = (i / seg) * Math.PI * 2;
+      const ca = Math.cos(theta);
+      const sa = Math.sin(theta);
+      bodyPos.push(ca * radiusBottom, -halfH, sa * radiusBottom);
+      bodyNorm.push(0, -1, 0);
+      bodyUv.push(0.5 + 0.5 * ca, 0.5 - 0.5 * sa);
+      bodyTan.push(1, 0, 0, 1);
+    }
+    for (let i = 0; i < seg; i++) {
+      bodyIdx.push(bottomCenterIdx, ringStart + i, ringStart + i + 1);
+    }
+  }
+
+  // SubMesh 1 (或合并进 body): 顶面 (+Y)
+  const topPos = splitTopCap ? [] : bodyPos;
+  const topNorm = splitTopCap ? [] : bodyNorm;
+  const topUv = splitTopCap ? [] : bodyUv;
+  const topTan = splitTopCap ? [] : bodyTan;
+  const topIdx = splitTopCap ? [] : bodyIdx;
+
+  if (radiusTop > 0) {
+    const topCenterIdx = topPos.length / 3;
+    topPos.push(0, halfH, 0);
+    topNorm.push(0, 1, 0);
+    topUv.push(0.5, 0.5);
+    topTan.push(1, 0, 0, 1);
+
+    const ringStart = topPos.length / 3;
+    for (let i = 0; i <= seg; i++) {
+      const theta = (i / seg) * Math.PI * 2;
+      const ca = Math.cos(theta);
+      const sa = Math.sin(theta);
+      topPos.push(ca * radiusTop, halfH, sa * radiusTop);
+      topNorm.push(0, 1, 0);
+      topUv.push(0.5 + 0.5 * ca, 0.5 + 0.5 * sa);
+      topTan.push(1, 0, 0, 1);
+    }
+    for (let i = 0; i < seg; i++) {
+      topIdx.push(topCenterIdx, ringStart + i + 1, ringStart + i);
+    }
+  }
+
+  const maxR = Math.max(radiusTop, radiusBottom);
+  const boundRadius = Math.hypot(maxR, halfH);
+
+  if (splitTopCap && topIdx.length > 0) {
+    return resourceMgr.registerMesh({
+      label,
+      primitives: [
+        {
+          name: `${label}_Body`,
+          positions: bodyPos,
+          normals: bodyNorm,
+          uvs: bodyUv,
+          tangents: bodyTan,
+          indices: bodyIdx,
+          materialIndex: 0,
+        },
+        {
+          name: `${label}_TopCap`,
+          positions: topPos,
+          normals: topNorm,
+          uvs: topUv,
+          tangents: topTan,
+          indices: topIdx,
+          materialIndex: 1,
+        },
+      ],
+      bounds: [0, 0, 0, boundRadius],
+      persistent: true,
+    });
+  }
+
+  return resourceMgr.registerMesh({
+    label,
+    positions: bodyPos,
+    normals: bodyNorm,
+    uvs: bodyUv,
+    tangents: bodyTan,
+    indices: bodyIdx,
+    bounds: [0, 0, 0, boundRadius],
+    persistent: true,
+  });
+}

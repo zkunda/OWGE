@@ -125,6 +125,11 @@
   - WebGPU 无内置 `generateMipmap()`，且 `rgba8unorm-srgb` **不允许作为 Compute `STORAGE_BINDING`**；
   - 因此由 `ResourceManager` 预编译一套基于 **Render Pass 全屏三角形双线性降采样（Blit RenderPipeline）** 的 Mipmap 生成器，在 `Mip 0` 上传后自动生成 `Mip 1 .. N`。
 
+- **动态图像源纹理创建（`createTextureFromSource`）**：
+  - 除 VFS 路径加载（`loadTexture`）外，`ResourceManager` / `TextureStore` 提供 `createTextureFromSource(source, { key, label, colorSpace, mipmapped, persistent })`，支持直接将 `HTMLCanvasElement`、`OffscreenCanvas`、`ImageBitmap` 或 `HTMLImageElement` 上传为受管 `GPUTexture` 并自动走相同的 Blit Mipmap 与缓存/引用计数体系。
+- **内置程序化网格（`MeshAndGLBLoader`）**：
+  - 提供 `createBoxMesh`、`createSphereMesh` 与 `createCylinderMesh(resourceMgr, label, { radiusTop, radiusBottom, height, segments, splitTopCap })`。其中 `createCylinderMesh` 默认以 `splitTopCap: true` 输出双 SubMesh（SubMesh 0 为侧面与底面，SubMesh 1 为平面圆盘 UV 顶面），传单材质时整体着色，传 `[bodyMat, topMat]` 时可为顶面独立贴图或套用自定义 Shader。
+
 ### 5.2 占位图 → 异步就绪热替换（逐级 Dirty 传播 + 联动 `GPURenderBundle`）
 1. 材质创建时，缺失或加载中的贴图槽位立刻绑定内置 `1×1` 默认纹理，保证首帧零等待、立即可进 `DrawBucket` 和 `GPURenderBundle`；
 2. 真实纹理上传 GPU（或 Mip 升级新建更大 `GPUTexture` 并 `copyTextureToTexture` 复用旧低级 Mip）完成后，执行**逐级 Dirty 传播**：

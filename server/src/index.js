@@ -22,14 +22,25 @@ const CLIENT_TYPE_LABEL = {
 };
 
 /**
- * 创建 OWGE 权威战斗服务器实例（Milestone 1：连接握手、心跳 RTT、在线状态广播）。
- * @param {{ host?: string, port?: number, tickRate?: number, quiet?: boolean }} [options]
+ * 创建 OWGE 权威战斗服务器实例（Milestone 1：连接握手、心跳 RTT、在线状态广播 + 可插拔业务消息钩子）。
+ * @param {{
+ *   host?: string,
+ *   port?: number,
+ *   tickRate?: number,
+ *   quiet?: boolean,
+ *   onPlayerJoin?: (session: { playerId: number, clientType: number }, conn: import('./net/WsServer.js').WsConnection, ctx: object) => void,
+ *   onPlayerLeave?: (session: { playerId: number, clientType: number }, conn: import('./net/WsServer.js').WsConnection, ctx: object) => void,
+ *   onMessage?: (session: { playerId: number, clientType: number }, conn: import('./net/WsServer.js').WsConnection, msgType: number, payload: Buffer, ctx: object) => void,
+ * }} [options]
  */
 export function createBattleServer(options = {}) {
   const host = options.host ?? process.env.HOST ?? '0.0.0.0';
   const port = options.port ?? Number(process.env.PORT || 9001);
   const tickRate = options.tickRate ?? 30;
   const quiet = options.quiet ?? false;
+  const onPlayerJoin = options.onPlayerJoin ?? null;
+  const onPlayerLeave = options.onPlayerLeave ?? null;
+  const onMessage = options.onMessage ?? null;
 
   const startMs = performance.now();
   let nextPlayerId = 1;
@@ -49,6 +60,14 @@ export function createBattleServer(options = {}) {
         conn.sendBinary(buf);
       }
     }
+  };
+
+  const serverCtx = {
+    sessions,
+    broadcast,
+    getServerTimeMs,
+    getServerTick,
+    log,
   };
 
   const wsServer = new WsServer({
@@ -106,6 +125,7 @@ export function createBattleServer(options = {}) {
 
         const label = CLIENT_TYPE_LABEL[hello.clientType] || `Type(${hello.clientType})`;
         log(`Player #${playerId} (${label}) joined. Online: ${sessions.size}`);
+        onPlayerJoin?.(sessions.get(conn), conn, serverCtx);
         return;
       }
 
@@ -125,6 +145,12 @@ export function createBattleServer(options = {}) {
             serverTick: getServerTick(),
           })
         );
+        return;
+      }
+
+      const session = sessions.get(conn);
+      if (session && onMessage) {
+        onMessage(session, conn, type, payload, serverCtx);
       }
     });
 
@@ -140,6 +166,7 @@ export function createBattleServer(options = {}) {
         })
       );
       log(`Player #${session.playerId} left. Online: ${sessions.size}`);
+      onPlayerLeave?.(session, conn, serverCtx);
     });
   });
 
