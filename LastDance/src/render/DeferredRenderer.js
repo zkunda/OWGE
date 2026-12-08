@@ -899,7 +899,9 @@ export class DeferredRenderer {
     });
 
     encodeResetAndCullingPasses(this, encoder, scene, cache, viewCount, shadowViewId, track);
-    encodeShadowPass(this, encoder, scene, cache, shadowViewId, track);
+    if ((scene.dirLight?.shadowLayer ?? 0) >= 0) {
+      encodeShadowPass(this, encoder, scene, cache, shadowViewId, track);
+    }
 
     const swapView = this.gpu.context.getCurrentTexture().createView();
     for (let camIdx = 0; camIdx < cameras.length; camIdx++) {

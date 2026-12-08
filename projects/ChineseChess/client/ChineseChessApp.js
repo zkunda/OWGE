@@ -243,7 +243,7 @@ export class ChineseChessApp {
     this.scene.dirLight.direction = [-0.42, -0.86, -0.35];
     this.scene.dirLight.color = [1.0, 0.97, 0.92];
     this.scene.dirLight.intensity = 2.9;
-    this.scene.dirLight.shadowExtent = 10.5;
+    this.scene.dirLight.shadowLayer = -1;
     this.scene.ambient = { color: [0.28, 0.30, 0.36], intensity: 0.78 };
 
     this.boardRenderer = new BoardRenderer(gpu, resources, this.scene);
