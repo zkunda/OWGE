@@ -159,10 +159,10 @@ function renderObjectPropertyTab(container, workspace) {
     container.appendChild(el('div', { className: 'ed-kv', text: `Asset: ${obj.vfsPath || obj.name}` }));
     container.appendChild(el('div', { className: 'ed-kv', text: `Bones: ${boneCount} | Animations: ${animCount}` }));
     container.appendChild(el('div', { className: 'ed-hint', text: '进入原地编辑将临时隐藏场景中的该对象，并用独立预览体编辑 Root Motion，不污染场景数据。' }));
-    container.appendChild(createButton('Edit Animation & Root Motion', () => {
+    container.appendChild(createButton('Edit Animations', () => {
       workspace.app.openResourceEditor('animation', { targetObject: obj });
     }, { variant: 'accent' }));
-    container.appendChild(createButton('Debug AnimSM (Callstack)', () => {
+    container.appendChild(createButton('Debug StateMachine', () => {
       workspace.app.openResourceEditor('animsm', { targetObject: obj });
     }));
   }
@@ -171,7 +171,7 @@ function renderObjectPropertyTab(container, workspace) {
     container.appendChild(el('div', { className: 'ed-prop-divider' }));
     container.appendChild(el('div', { className: 'ed-prop-label', text: 'Prefab' }));
     container.appendChild(el('div', { className: 'ed-kv', text: `Asset: ${obj.prefabPath || obj.name}` }));
-    container.appendChild(createButton('Edit Prefab (Structure & Bindings)', () => {
+    container.appendChild(createButton('Edit Prefab', () => {
       workspace.app.openResourceEditor('prefab', { targetObject: obj });
     }, { variant: 'accent' }));
 
@@ -215,19 +215,19 @@ function renderObjectPropertyTab(container, workspace) {
 
             const btnRow = el('div', { className: 'ed-toolbar-row' });
             if (nodeEntry.glbAsset?.skeletons?.length > 0) {
-              btnRow.appendChild(createButton('Edit Animation', () => {
+              btnRow.appendChild(createButton('Edit Animations', () => {
                 workspace.app.openResourceEditor('animation', {
                   targetObject: obj,
                   glbAsset: nodeEntry.glbAsset,
                 });
-              }));
-              btnRow.appendChild(createButton('Debug AnimSM', () => {
+              }, { variant: 'accent' }));
+              btnRow.appendChild(createButton('Debug StateMachine', () => {
                 workspace.app.openResourceEditor('animsm', {
                   targetObject: obj,
                   glbAsset: nodeEntry.glbAsset,
                   animSMPath: compVal.animSM || null,
                 });
-              }, { variant: 'accent' }));
+              }));
               card.appendChild(btnRow);
             }
           } else if (compName === 'kcc') {
