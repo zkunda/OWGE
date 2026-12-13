@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "type": "prefab",
+  "name": "PlayerChild",
+  "rootId": "root",
+  "assets": {
+    "models": [
+      "/Player_Child/Player_Child.glb"
+    ],
+    "animSMs": [
+      "/Player_Child/PlayerChild.animSM.js"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "root",
+      "name": "PlayerChild",
+      "scale": 1.35,
+      "components": {
+        "mesh": {
+          "model": 0
+        },
+        "animation": {
+          "animSM": 0
+        },
+        "kcc": {
+          "radius": 0.35,
+          "halfHeightOfCylinder": 0.45
+        }
+      }
+    }
+  ]
+}

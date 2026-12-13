@@ -8,6 +8,7 @@
 import { Camera } from '../scene/Camera.js';
 import { INVALID_ID } from '../scene/LevelPageAllocator.js';
 import { Lines3D } from '../scene/Lines3D.js';
+import { RenderSyncSystem } from '../scene/RenderSyncSystem.js';
 import { Quat } from '../math/Math.js';
 
 export class StandaloneFramework {
@@ -38,6 +39,7 @@ export class StandaloneFramework {
     this.facingYaw = 0.0;
     this.velY = 0.0;
     this.jumpRequested = false;
+    this.attackRequested = false;
     this.showStaticWireframe = false;
 
     this._keys = new Set();
@@ -52,6 +54,12 @@ export class StandaloneFramework {
     this.playerNodeId = INVALID_ID;
     /** @type {any} */
     this.playerAnim = null;
+    /** @type {import('../anim/AnimSM.js').AnimSM | null} */
+    this.playerAnimSM = null;
+    /** @type {import('../scene/EntityBlackboard.js').EntityBlackboard | null} */
+    this.playerBlackboard = null;
+    /** @type {RenderSyncSystem | null} */
+    this.renderSync = null;
     this.idleClip = null;
     this.runClip = null;
     this.animState = 'idle';
@@ -94,9 +102,13 @@ export class StandaloneFramework {
     this.facingYaw = 0;
     this.velY = 0;
     this.jumpRequested = false;
+    this.attackRequested = false;
 
     const { scene, gpu, physics } = loaded;
     this.playerAnim = loaded.playerAnim ?? null;
+    this.playerAnimSM = loaded.playerAnimSM ?? null;
+    this.playerBlackboard = loaded.playerBlackboard ?? null;
+    this.renderSync = new RenderSyncSystem(scene);
     this.idleClip = loaded.idleClip ?? null;
     this.runClip = loaded.runClip ?? null;
     this.animState = 'idle';
@@ -106,6 +118,9 @@ export class StandaloneFramework {
       loaded.playerNodeId !== undefined && loaded.playerNodeId !== INVALID_ID
         ? loaded.playerNodeId
         : scene.createNode({ pos: this.spawnPos });
+    if (this.playerBlackboard && this.playerNodeId !== INVALID_ID) {
+      this.renderSync.bind(this.playerNodeId, this.playerBlackboard);
+    }
 
     if (physics?.crashcat && physics?.world && physics?.sync) {
       const { crashcat, world, sync, objMoving } = physics;
@@ -165,6 +180,10 @@ export class StandaloneFramework {
     this.kccSettings = null;
     this.kccFilter = null;
     this.playerAnim = null;
+    this.playerAnimSM = null;
+    this.playerBlackboard = null;
+    this.renderSync?.clear();
+    this.renderSync = null;
     this.playerNodeId = INVALID_ID;
     this.loaded = null;
   }
@@ -190,7 +209,7 @@ export class StandaloneFramework {
       right /= len;
     }
 
-    if (this.playerAnim && this.idleClip && this.runClip && this.idleClip !== this.runClip) {
+    if (!this.playerAnimSM && this.playerAnim && this.idleClip && this.runClip && this.idleClip !== this.runClip) {
       const nextState = len > 0.01 ? 'run' : 'idle';
       if (nextState !== this.animState) {
         this.animState = nextState;
@@ -222,16 +241,46 @@ export class StandaloneFramework {
     let pos = this.spawnPos;
     if (physics?.crashcat && this.character) {
       const { crashcat, world, sync } = physics;
+      const speed = this._keys.has('ShiftLeft') || this._keys.has('ShiftRight') ? 8.5 : 5.5;
+      const onGroundBefore = this.character.ground.state === crashcat.kcc.GroundState.ON_GROUND;
+
       let useRm = false;
       let rmGravity = true;
       let rmMode = 'NONE';
-      if (this.playerAnim) {
-        const rm = this.playerAnim.advance(dt, {
-          nodeScale: [1.35, 1.35, 1.35],
-          facingYaw: this.facingYaw,
-          outWorldVelocity: this._tmpRmVel,
-        });
-        if (rm.hasRootMotion) {
+      if (this.playerAnimSM && this.playerBlackboard) {
+        // 写入 EntityBlackboard locomotion 切片，由 AnimSM 消费并输出 Root Motion
+        const loco = this.playerBlackboard.locomotion;
+        loco.speed = len > 0.01 ? speed : 0;
+        loco.isGrounded = onGroundBefore;
+        loco.moveDir[0] = dirX;
+        loco.moveDir[1] = dirZ;
+        if (this.jumpRequested && onGroundBefore) loco.jumpRequested = true;
+        if (this.attackRequested) {
+          loco.attackRequested = true;
+          this.attackRequested = false;
+        }
+
+        const rm = this.playerAnimSM.update(dt);
+        this.playerBlackboard.anim.activeState = this.playerAnimSM.activeStateName || '';
+        if (rm?.active && this.playerAnim?.computeRootMotionVelocity(this._tmpRmVel, { dt })) {
+          useRm = true;
+          rmGravity = rm.useGravity;
+          rmMode = rm.mode;
+          this.playerBlackboard.anim.rootMotionVel[0] = this._tmpRmVel[0];
+          this.playerBlackboard.anim.rootMotionVel[1] = this._tmpRmVel[1];
+          this.playerBlackboard.anim.rootMotionVel[2] = this._tmpRmVel[2];
+          this.playerBlackboard.anim.useGravity = rmGravity;
+          this.playerBlackboard.anim.mode = rmMode;
+          if (Math.abs(rm.yaw) > 1e-6) {
+            this.facingYaw += rm.yaw;
+            scene.setLocalTransform(this.playerNodeId, {
+              rot: Quat.fromEulerXYZ(this._qTmp, 0, this.facingYaw, 0),
+            });
+          }
+        }
+      } else if (this.playerAnim) {
+        const rm = this.playerAnim.advance(dt);
+        if (rm?.active && this.playerAnim.computeRootMotionVelocity(this._tmpRmVel, { dt })) {
           useRm = true;
           rmGravity = rm.useGravity;
           rmMode = rm.mode;
@@ -244,10 +293,9 @@ export class StandaloneFramework {
         }
       }
 
-      const speed = this._keys.has('ShiftLeft') || this._keys.has('ShiftRight') ? 8.5 : 5.5;
       const moveX = useRm ? this._tmpRmVel[0] : dirX * speed;
       const moveZ = useRm ? this._tmpRmVel[2] : dirZ * speed;
-      const onGround = this.character.ground.state === crashcat.kcc.GroundState.ON_GROUND;
+      const onGround = onGroundBefore;
 
       if (useRm && rmMode === 'FULL_3D' && !rmGravity) {
         this.velY = this._tmpRmVel[1];
@@ -266,6 +314,8 @@ export class StandaloneFramework {
       pos = this.character.position;
       this._updateKccDebugLines(crashcat, onGround, pos);
     }
+
+    this.renderSync?.update();
 
     const cosP = Math.cos(this.camPitch);
     const ty = pos[1] + 1.1;
@@ -354,6 +404,8 @@ export class StandaloneFramework {
       if (e.code === 'Space') {
         e.preventDefault();
         this.jumpRequested = true;
+      } else if (e.code === 'KeyJ') {
+        this.attackRequested = true;
       } else if (e.code === 'KeyV') {
         this.showStaticWireframe = !this.showStaticWireframe;
         if (this.staticLines) this.staticLines.visible = this.showStaticWireframe;

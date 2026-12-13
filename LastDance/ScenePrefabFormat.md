@@ -1,6 +1,6 @@
 # LastDance 场景与预制体文件格式规范（`*.scene.json` & `*.prefab.json` v1）
 
-> **定位**：为 `LastDance`（WebGPU GPU-Driven 引擎）定义统一、扁平、组件化、AI 友好的原生场景与预制体文本格式。与 [ARCHITECTURE.md](./ARCHITECTURE.md)、[MaterialFormat.md](./MaterialFormat.md)、[ResourceManager.md](./ResourceManager.md)、[AnimationSystem.md](./AnimationSystem.md)、[PhysicsEngine.md](./PhysicsEngine.md) 及 [Editor/Editor.md](./Editor/Editor.md) 保持一致。
+> **定位**：为 `LastDance`（WebGPU GPU-Driven 引擎）定义统一、扁平、组件化、AI 友好的原生场景与预制体文本格式。与 [ARCHITECTURE.md](./ARCHITECTURE.md)、[MaterialFormat.md](./MaterialFormat.md)、[ResourceManager.md](./ResourceManager.md)、[AnimationSystem.md](./AnimationSystem.md)、[AnimSM.md](./AnimSM.md)、[EntityBlackboard.md](./EntityBlackboard.md)、[PhysicsEngine.md](./PhysicsEngine.md) 及 [Editor/Editor.md](./Editor/Editor.md) 保持一致。
 
 ---
 
@@ -18,8 +18,8 @@
    - `*.scene.json` = 场景全局环境（光照、物理世界、重力/风场）+ `nodes[]`。
    - `*.prefab.json` = 单个可复用子树模板（`rootId` + `nodes[]`），无全局环境配置。
 4. **顶层集中 `assets` 资源表 + 数字下标引用（glTF 2.0 风格）**：
-   - 每个 `*.scene.json` / `*.prefab.json` 在顶层维护去重后的分类资源表 `assets: { models, materials, prefabs, particles }`，所有路径均为以 `/` 开头的 VFS 逻辑路径。
-   - 节点组件内**只存数字下标**（如 `"model": 0`、`"material": 1`、`"ref": 0`），彻底消灭重复长路径，同时让加载器与打包工具 `O(1)` 获取全部依赖；Prefab 持有自己独立的局部 `assets` 表，保证 100% 自包含可移植。
+   - 每个 `*.scene.json` / `*.prefab.json` 在顶层维护去重后的分类资源表 `assets: { models, materials, animSMs, prefabs, particles }`，所有路径均为以 `/` 开头的 VFS 逻辑路径。
+   - 节点组件内**只存数字下标**（如 `"model": 0`、`"material": 1`、`"animSM": 0`、`"ref": 0`），彻底消灭重复长路径，同时让加载器与打包工具 `O(1)` 获取全部依赖；Prefab 持有自己独立的局部 `assets` 表，保证 100% 自包含可移植。
    - *兼容约定*：加载器同时兼容数字下标与直接以 `/` 开头的路径字符串（便于手写极简测试文件），而序列化器落盘时统一规整为紧凑数字下标。
 5. **变换与稀疏省略规范**：
    - 坐标系：右手坐标系，`+Y` 向上，默认前向 `-Z`。
@@ -231,13 +231,38 @@
   - `castShadow` (`boolean`, 默认 `true`)：是否投射阴影。
   - `materialOverrides` (`Record<string | number, string>`)：按材质名或下标替换为自定义 `*.material.json` 路径。
 
-#### 2. `animation`（GPU 骨骼动画）
-配合带骨架的 `mesh.src` 使用，驱动 `scene.animations.instantiateGLB`：
-- `clip` (`string | number | null`, 默认 `null`)：初始动作名或索引（支持自动寻址 `extras.externalAnimations`）。
+#### 2. `animation`（GPU 骨骼动画与 `AnimSM` 状态机）
+配合带骨架的 `mesh.src` 使用，驱动 `scene.animations.instantiateGLB`（以及可选的 `AnimSM` 状态机）：
+- `animSM` (`number | string | null`, 默认 `null`)：指向 `*.animSM.js` 的资源表下标（`assets.animSMs`）或 VFS 逻辑路径（如 `"/Player_Child/PlayerChild.animSM.js"`）。指定后加载器会通过 VFS 零改码加载状态机类并自动实例化 `AnimSM` 绑定至该角色（详见 [AnimSM.md](./AnimSM.md)）；**未指定时**回退至 `clip` 单动作播放模式。
+- `clip` (`string | number | null`, 默认 `null`)：单动作模式下的初始动作名或索引（支持自动寻址 `extras.externalAnimations`）。
 - `loop` (`boolean`, 默认 `true`)、`speed` (`number`, 默认 `1.0`)、`playing` (`boolean`, 默认 `true`)、`sampleRate` (`number`, 默认 `30`)。
 - `rootMotionMode` (`"NONE" | "XZ_ONLY" | "XZ_YAW" | "FULL_3D" | null`, 默认 `null` 表示读取 `.glb` 内置 `extras.rootMotion`)。
 - `rootBone` (`string | number | null`, 默认 `null`)。
 - `sockets` (`Array<{ bone: string | number, targetNode: string, localPos?: number[], localRot?: number[] }>`)：骨骼挂点绑定到同作用域内其他节点。
+
+> **`.glb` + `*.animSM.js` 组合复用约定**：引擎不另设 `*.model.json` 格式，**`*.prefab.json` 就是 `.glb` 与 `*.animSM.js` 的标准组合装配层**。
+> - **极简角色组合 Prefab**（1 个节点即可完成 `.glb` + `AnimSM` 绑定）：
+>   ```json
+>   {
+>     "version": 1,
+>     "type": "prefab",
+>     "name": "PlayerChild",
+>     "assets": {
+>       "models": ["/Player_Child/Player_Child.glb"],
+>       "animSMs": ["/Player_Child/PlayerChild.animSM.js"]
+>     },
+>     "nodes": [
+>       {
+>         "id": "root",
+>         "components": {
+>           "mesh": { "model": 0 },
+>           "animation": { "animSM": 0 }
+>         }
+>       }
+>     ]
+>   }
+>   ```
+> - **跨模型重用与换皮 / 换状态机**：多个不同 `.glb` 的 Prefab 可共享同一份 `*.animSM.js`；在场景里引用同一基础 Prefab 时，也可通过 `overrides` 仅覆盖 `animation.animSM` 或 `mesh.materialOverrides` 实现变体复用。
 
 #### 3. `pointLight`（点光源）
 映射到 `scene.addPointLight({ nodeId, ... })`：
@@ -301,14 +326,14 @@
 1. **阶段 1 — 解析与展开（纯 CPU / JSON）**：
    - 通过 `vfs.readJSON(path)` 读取 `.scene.json`（或 `.prefab.json`），递归加载并展开所有 `components.prefab`，应用 `overrides`，产出扁平化后的 `ExpandedNode[]`。
 2. **阶段 2 — 资产并行预热（I/O 与 GPU 上传）**：
-   - 扫描全部 `ExpandedNode[]` 提取去重后的 VFS 路径集合（`.glb`、`.material.json`、`.wgsl`、粒子效果），使用 `Promise.all` 并行调用 `resources.loadGLB / loadMaterial / loadShader`，避免串行等待与重复解码。
+   - 扫描全部 `ExpandedNode[]` 提取去重后的 VFS 路径集合（`.glb`、`.material.json`、`.animSM.js`、`.wgsl`、粒子效果），使用 `Promise.all` 并行调用 `resources.loadGLB / loadMaterial / loadAnimSM / loadShader`，避免串行等待与重复解码。
 3. **阶段 3 — 拓扑排序与 `SceneNode` 批量创建**：
    - 对 `ExpandedNode[]` 按 `parent` 依赖做拓扑排序（若存在环则报错），保证父节点永远先于子节点调用 `scene.createNode / createMeshNode`，天然满足 `LevelPageAllocator` 的层级不变量（`level(child) == level(parent) + 1`）。
    - 建立双向映射：`idToNodeId: Map<string, number>` 与 `nodeIdToId: Map<number, string>`。
 4. **阶段 4 — 组件装配与跨节点引用解析**：
-   - 按 `idToNodeId` 装配 `animation`（含 `sockets`）、`pointLight`、`particle`（解析 `targetNode`）、`rigidBody`、`kcc`、`camera`。
+   - 按 `idToNodeId` 装配 `animation`（含 `animSM` 实例化与 `sockets`）、`pointLight`、`particle`（解析 `targetNode`）、`rigidBody`、`kcc`、`camera`。
 5. **阶段 5 — 返回 `LoadedSceneHandle`**：
-   - 返回统一句柄 `{ scene, physics, cameras, animations, idToNodeId, getNodeId(id), getAnim(id), dispose() }`，并由编辑器直接映射为 Hierarchy 列表，实现**加载 → 编辑 → 无损序列化写回 → PIE 复用显存启动**闭环。
+   - 返回统一句柄 `{ scene, physics, cameras, animations, animSMs, idToNodeId, getNodeId(id), getAnim(id), getAnimSM(id), dispose() }`，并由编辑器直接映射为 Hierarchy 列表，实现**加载 → 编辑 → 无损序列化写回 → PIE 复用显存启动**闭环。
 
 ---
 

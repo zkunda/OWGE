@@ -16,6 +16,7 @@ import {
   expandNodesWithPrefabs,
   topoSortNodes,
 } from '../../src/scene/SceneSerializer.js';
+import { createBlackboard } from '../../src/scene/EntityBlackboard.js';
 import { Quat } from '../../src/math/Math.js';
 import { Lines3D } from '../../src/scene/Lines3D.js';
 import { Primitives3D } from '../../src/scene/Primitives3D.js';
@@ -140,9 +141,17 @@ export class SceneWorkspace {
       this.addBox({ name: 'Ref_Step_0.3m', pos: [2.8, 0.15, 0], scale: [1.2, 0.3, 2.6] });
       this.addBox({ name: 'Ref_Step_0.6m', pos: [4.0, 0.30, 0], scale: [1.2, 0.6, 2.6] });
 
-      // 若 VFS 中存在 Player_Child.glb，自动放进场景作为默认角色
+      // 若 VFS 中存在 PlayerChild.prefab.json，优先通过 Prefab（显式组合 .glb + AnimSM + Blackboard）装配默认角色
+      const defaultPrefab = '/Player_Child/PlayerChild.prefab.json';
       const defaultGlb = '/Player_Child/Player_Child.glb';
-      if (resources.vfs.exists(defaultGlb)) {
+      if (resources.vfs.exists(defaultPrefab)) {
+        try {
+          this.app.setStatus(`Loading ${defaultPrefab}...`);
+          await this.spawnPrefab(defaultPrefab, { pos: [0, 0, 0], scale: [1.35, 1.35, 1.35] });
+        } catch (err) {
+          console.warn('[SceneWorkspace] Failed to auto-load default Prefab:', err);
+        }
+      } else if (resources.vfs.exists(defaultGlb)) {
         try {
           this.app.setStatus(`Loading ${defaultGlb}...`);
           await this.spawnGLBFromVFS(defaultGlb, { pos: [0, 0, 0], scale: [1.35, 1.35, 1.35] });
@@ -445,18 +454,42 @@ export class SceneWorkspace {
     const idToNode = new Map();
     const childNodeIds = [];
     const childAnims = [];
+    const editableResources = [];
+    const componentEntries = [];
+    let primaryGlbAsset = null;
+    let primaryAnimSMPath = null;
 
     for (const n of sorted) {
       const isRoot = n.id === '__root__';
       const parentId = isRoot ? INVALID_ID : (idToNode.get(n.parent) ?? rootNodeId);
       let nid;
       const m = n.components.mesh;
+      let nodeGlbAsset = null;
 
       if (isRoot) {
         nid = rootNodeId;
         if (m?.src) {
           const glb = await this.app.resources.loadGLB(m.src, { persistent: true, lazyAnimations: true, mergeSubMeshes: true });
+          nodeGlbAsset = glb;
+          if (!primaryGlbAsset) primaryGlbAsset = glb;
+          const animSMPath = typeof n.components.animation?.animSM === 'string' ? n.components.animation.animSM : null;
+          if (!primaryAnimSMPath && animSMPath) primaryAnimSMPath = animSMPath;
           if (glb.skeletons?.length > 0) {
+            editableResources.push({
+              kind: 'animation',
+              nodeName: n.name || n.id,
+              path: m.src,
+              glbAsset: glb,
+            });
+            if (animSMPath) {
+              editableResources.push({
+                kind: 'animsm',
+                nodeName: n.name || n.id,
+                path: animSMPath,
+                glbAsset: glb,
+                animSMPath,
+              });
+            }
             const anim = this.scene.animations.instantiateGLB(glb, {
               pos: [0, 0, 0],
               scale: [1, 1, 1],
@@ -468,6 +501,9 @@ export class SceneWorkspace {
             this.scene.reparent(anim.rootNodeId, rootNodeId);
             if (typeof n.components.animation?.clip === 'string') {
               anim.setClipAsync(n.components.animation.clip, { loop: n.components.animation.loop !== false });
+            } else if (glb.allAnimationNames?.length > 0) {
+              const previewClip = glb.allAnimationNames.find((cn) => cn === 'Wait' || cn === 'Wait_Normal') || glb.allAnimationNames[0];
+              if (previewClip) anim.setClipAsync(previewClip, { loop: true });
             }
             childNodeIds.push(anim.rootNodeId);
             childAnims.push(anim);
@@ -514,17 +550,42 @@ export class SceneWorkspace {
         childNodeIds.push(nid);
       }
 
+      if (n.components && Object.keys(n.components).length > 0) {
+        componentEntries.push({
+          nodeId: n.id,
+          nodeName: n.name || n.id,
+          isRoot,
+          components: n.components,
+          glbAsset: nodeGlbAsset,
+        });
+      }
+      if (n.components.particle?.effect) {
+        editableResources.push({
+          kind: 'particle',
+          nodeName: n.name || n.id,
+          path: String(n.components.particle.effect),
+        });
+      }
       idToNode.set(n.id, nid);
     }
 
-    return { prefabDoc, childNodeIds, childAnims };
+    return {
+      prefabDoc,
+      childNodeIds,
+      childAnims,
+      glbAsset: primaryGlbAsset,
+      animSMPath: primaryAnimSMPath,
+      editableResources,
+      componentEntries,
+    };
   }
 
   async spawnPrefab(logicalPath, { name = null, pos = [0, 0, 0], rot = [0, 0, 0, 1], scale = [1, 1, 1], overrides = {} } = {}) {
     const normPath = normalizeLogicalPath(logicalPath);
     const id = `obj_${this._idCounter++}`;
     const rootNodeId = this.scene.createNode({ pos, rot, scale });
-    const { prefabDoc, childNodeIds, childAnims } = await this._buildPrefabInstanceNodes(rootNodeId, normPath, overrides);
+    const { prefabDoc, childNodeIds, childAnims, glbAsset, animSMPath, editableResources, componentEntries } =
+      await this._buildPrefabInstanceNodes(rootNodeId, normPath, overrides);
 
     const entryName = name || prefabDoc.name || normPath.split('/').pop().replace(/\.prefab\.json$/i, '');
     const entry = {
@@ -538,6 +599,11 @@ export class SceneWorkspace {
       prefabOverrides: overrides || {},
       prefabChildNodeIds: childNodeIds,
       prefabChildAnims: childAnims,
+      glbAsset,
+      animSMPath,
+      editableResources,
+      componentEntries,
+      blackboard: createBlackboard({ entityId: id }),
       eulerDeg: [0, 0, 0],
     };
     this.objects.push(entry);
@@ -622,6 +688,10 @@ export class SceneWorkspace {
       obj.prefabDoc = compact;
       obj.prefabChildNodeIds = built.childNodeIds;
       obj.prefabChildAnims = built.childAnims;
+      obj.glbAsset = built.glbAsset;
+      obj.animSMPath = built.animSMPath;
+      obj.editableResources = built.editableResources;
+      obj.componentEntries = built.componentEntries;
       refreshed++;
     }
 

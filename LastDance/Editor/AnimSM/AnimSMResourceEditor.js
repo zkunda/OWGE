@@ -11,6 +11,7 @@ import { FileIO } from '../Core/FileIO.js';
 import { AnimSM } from '../../src/anim/AnimSM.js';
 import { importAnimSMFromSource } from '../../src/anim/AnimSMLoader.js';
 import { exportClipCatalog } from '../../src/anim/ClipCatalog.js';
+import { createBlackboard } from '../../src/scene/EntityBlackboard.js';
 import {
   renderAnimSMLeftPanel,
   renderAnimSMRightPanel,
@@ -41,6 +42,7 @@ export class AnimSMResourceEditor extends ResourceEditor {
     this.glbAsset = null;
     this.previewAnim = null;
     this.animSM = null;
+    this.blackboard = null;
     this.animSMPath = null;
     this.allClipNames = [];
     this.lastBreakpointEntry = null;
@@ -60,11 +62,9 @@ export class AnimSMResourceEditor extends ResourceEditor {
       return;
     }
 
+    // 严格从显式配置（Prefab components.animation.animSM 或外部 context）读取，不再使用同目录同名潜规则
     let animSMPath = context.animSMPath || obj?.animSMPath || null;
     let inlineSource = null;
-    if (!animSMPath && this.glbAsset.path?.includes('Player_Child')) {
-      animSMPath = '/Player_Child/PlayerChild.animSM.js';
-    }
     if (!animSMPath) {
       const picked = await FileIO.pickLocalTextFile({ accept: '.js' });
       if (!picked) {
@@ -132,15 +132,18 @@ export class AnimSMResourceEditor extends ResourceEditor {
     );
 
     this.lastBreakpointEntry = null;
+    this.blackboard = createBlackboard({ entityId: obj?.id || 'animsm_preview' });
     this.animSM = new AnimSM(BlueprintClass, this.previewAnim, {
       validate: true,
       debugEnabled: true,
       captureOrigin: true,
+      onEvent: (ev, payload) => this.blackboard?.events.emit(ev, payload),
       onBreakpointHit: (entry) => {
         this.lastBreakpointEntry = entry;
         this.refreshDynamicPanels();
       },
     });
+    this.animSM.bindSource(this.blackboard);
     this.animSM.setManualOverride(true);
 
     this.app.cameraCtrl.focusOn([anchor.pos[0], anchor.pos[1] + 0.9, anchor.pos[2]], 5.5);
@@ -232,6 +235,8 @@ export class AnimSMResourceEditor extends ResourceEditor {
       this.previewAnim.dispose();
       this.previewAnim = null;
     }
+    this.blackboard?.dispose?.();
+    this.blackboard = null;
     this.animSM = null;
     this.glbAsset = null;
   }

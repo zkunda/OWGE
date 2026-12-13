@@ -398,10 +398,16 @@ html, body {
   grid-template-columns: 52px 1fr;
 }
 
+.ed-row:has(input[type="checkbox"]) {
+  grid-template-columns: 1fr auto;
+}
+
 .ed-label {
   color: #9e9e9e;
   font-size: 11px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .ed-control {
@@ -537,10 +543,53 @@ input[type="number"].ed-input {
   padding: 5px 8px;
   border-radius: 4px;
   cursor: pointer;
+  user-select: none;
   color: #cccccc;
 }
 .ed-list-item:hover { background: #181818; }
 .ed-list-item.selected { background: #242424; color: #ffffff; }
+
+.ed-list-row {
+  display: flex;
+  align-items: center;
+  padding: 5px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  user-select: none;
+  color: #cccccc;
+  font-size: 12px;
+  white-space: pre;
+}
+.ed-list-row:hover { background: #181818; }
+.ed-list-row.is-selected {
+  background: #1a2d44;
+  color: #ffffff;
+  box-shadow: inset 2px 0 0 #5ea3f5;
+}
+
+.ed-comp-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  background: #141414;
+  border: 1px solid #242424;
+  border-radius: 4px;
+}
+.ed-comp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: #dcdcdc;
+}
+.ed-comp-node-tag {
+  font-weight: 400;
+  font-size: 10px;
+  color: #7e97b8;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
 
 .ed-list-name {
   overflow: hidden;

@@ -8,6 +8,8 @@
 import { Scene } from '../../src/scene/Scene.js';
 import { INVALID_ID } from '../../src/scene/LevelPageAllocator.js';
 import { PhysicsSync } from '../../src/scene/PhysicsSync.js';
+import { AnimSM } from '../../src/anim/AnimSM.js';
+import { createBlackboard } from '../../src/scene/EntityBlackboard.js';
 import { FrameworkMode, createFramework } from '../../src/framework/FrameworkFactory.js';
 import { ClientType } from '../../../shared/protocol/Codec.js';
 
@@ -70,15 +72,17 @@ export async function createEditorPieSession(host) {
     }
   }
 
-  // 查找要试跑的带骨架角色（无模型时由 Framework 自动创建空 SceneNode）
+  // 查找要试跑的带骨架角色（支持 Prefab 显式装配 .glb + AnimSM，也兼容纯 skinned_glb）
   const charObj =
     activeResourceEditor?.targetObject ||
-    sceneWorkspace.objects.find((o) => o.type === 'skinned_glb') ||
+    sceneWorkspace.objects.find((o) => o.glbAsset?.skeletons?.length > 0) ||
     null;
 
   const spawnPos = [0, 0.05, 6];
   let playerNodeId = INVALID_ID;
   let playerAnim = null;
+  let playerAnimSM = null;
+  let playerBlackboard = null;
   let idleClip = null;
   let runClip = null;
 
@@ -99,8 +103,38 @@ export async function createEditorPieSession(host) {
       castShadow: true,
       fallbackMaterial: sceneWorkspace.defaultMat,
     });
-    if (idleClip) playerAnim.setClipAsync(idleClip, { loop: true });
     playerNodeId = playerAnim.rootNodeId;
+
+    if (charObj.animSMPath) {
+      const BlueprintClass = await resources.loadAnimSM(charObj.animSMPath);
+      const probe = new AnimSM(BlueprintClass, null, { validate: false });
+      const clipNames = new Set();
+      for (const sDef of Object.values(probe.script?.states || {})) {
+        if (sDef?.clip) clipNames.add(sDef.clip);
+        for (const s of sDef?.samples || []) {
+          const c = Array.isArray(s) ? s[1] : s?.clip;
+          if (c) clipNames.add(c);
+        }
+      }
+      for (const ly of probe.script?.layers || []) {
+        if (ly?.clip) clipNames.add(ly.clip);
+      }
+      await Promise.all(
+        Array.from(clipNames).map((cn) =>
+          resources.ensureGLBAnimationClipAsync(charObj.glbAsset, cn, { sampleRate: playerAnim.sampleRate }).catch(() => null)
+        )
+      );
+
+      playerBlackboard = createBlackboard({ entityId: charObj.id || 'pie_player' });
+      playerAnimSM = new AnimSM(BlueprintClass, playerAnim, {
+        validate: true,
+        debugEnabled: false,
+        onEvent: (ev, payload) => playerBlackboard.events.emit(ev, payload),
+      });
+      playerAnimSM.bindSource(playerBlackboard);
+    } else if (idleClip) {
+      playerAnim.setClipAsync(idleClip, { loop: true });
+    }
   }
 
   await renderer.warmUpScene(pieScene);
@@ -137,6 +171,8 @@ export async function createEditorPieSession(host) {
       staticBodies,
       playerNodeId,
       playerAnim,
+      playerAnimSM,
+      playerBlackboard,
       idleClip,
       runClip,
       spawnPos,
@@ -144,6 +180,7 @@ export async function createEditorPieSession(host) {
     });
   } catch (err) {
     framework?.dispose?.();
+    playerBlackboard?.dispose?.();
     playerAnim?.dispose();
     sync.clear();
     pieScene.dispose();
@@ -163,6 +200,7 @@ export async function createEditorPieSession(host) {
     },
     async dispose() {
       framework.dispose();
+      playerBlackboard?.dispose?.();
       playerAnim?.dispose();
       sync.clear();
       pieScene.dispose();

@@ -44,6 +44,8 @@ export class PrefabResourceEditor extends ResourceEditor {
     this.previewRootNodeId = INVALID_ID;
     /** @type {Map<string, number>} localId -> preview scene nodeId */
     this.localIdToNodeId = new Map();
+    /** @type {Map<string, object>} localId -> loaded glbAsset */
+    this._localIdToGlbAsset = new Map();
     /** @type {number[]} */
     this._previewChildNodeIds = [];
     /** @type {object[]} */
@@ -109,6 +111,8 @@ export class PrefabResourceEditor extends ResourceEditor {
           if (copy.material !== undefined) {
             copy.material = resolveAssetRef(assets, 'materials', copy.material);
           }
+        } else if (k === 'animation' && copy.animSM !== undefined && copy.animSM !== null) {
+          copy.animSM = resolveAssetRef(assets, 'animSMs', copy.animSM);
         }
         comps[k] = copy;
       }
@@ -145,6 +149,7 @@ export class PrefabResourceEditor extends ResourceEditor {
 
   async _rebuildPreviewTree() {
     this._clearPreviewChildren();
+    this._localIdToGlbAsset.clear();
     if (this.previewRootNodeId === INVALID_ID) return;
 
     const ws = this.app.sceneWorkspace;
@@ -167,6 +172,7 @@ export class PrefabResourceEditor extends ResourceEditor {
             lazyAnimations: true,
             mergeSubMeshes: true,
           });
+          this._localIdToGlbAsset.set(n.id, glb);
           if (glb.skeletons?.length > 0) {
             const anim = this.scene.animations.instantiateGLB(glb, {
               pos: [0, 0, 0],
@@ -357,6 +363,51 @@ export class PrefabResourceEditor extends ResourceEditor {
     return doc;
   }
 
+  setNodeAnimSMPath(localId, nextPath) {
+    const node = this.workingNodes.find((n) => n.id === localId);
+    if (!node) return;
+    const trimmed = String(nextPath || '').trim();
+    if (!node.components) node.components = {};
+    if (trimmed) {
+      node.components.animation = {
+        ...(node.components.animation || {}),
+        animSM: trimmed,
+      };
+    } else if (node.components.animation) {
+      delete node.components.animation.animSM;
+    }
+    this.dirty = true;
+    this._renderPanels();
+    this.app._updateHeaderUI?.();
+  }
+
+  async pickAnimSMForNode(localId) {
+    const picked = await FileIO.pickLocalTextFile({ accept: '.js' });
+    if (!picked) return;
+    let resolvedPath = null;
+    if (picked.diskPath && typeof window !== 'undefined' && window.lastdanceFS?.getRoot) {
+      try {
+        const root = String(await window.lastdanceFS.getRoot()).replace(/\\/g, '/').replace(/\/+$/, '');
+        const normDisk = String(picked.diskPath).replace(/\\/g, '/');
+        if (root && normDisk.startsWith(root + '/')) {
+          resolvedPath = normDisk.slice(root.length);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (!resolvedPath && this.app.resources?.electronLocalFS?._index) {
+      const suffix = `/${picked.name}`;
+      for (const vfsPath of this.app.resources.electronLocalFS._index.keys()) {
+        if (vfsPath.endsWith(suffix)) {
+          resolvedPath = vfsPath;
+          break;
+        }
+      }
+    }
+    this.setNodeAnimSMPath(localId, resolvedPath || picked.name);
+  }
+
   async onExit() {
     this._clearPreviewChildren();
     if (this.previewRootNodeId !== INVALID_ID) {
@@ -420,6 +471,33 @@ export class PrefabResourceEditor extends ResourceEditor {
       createVec3Row('Rotation', sel.eulerDeg || [0, 0, 0], (v) => this.setNodeTransform(sel.id, { eulerDeg: v }), { step: 5 }),
       createVec3Row('Scale', sel.scale, (v) => this.setNodeTransform(sel.id, { scale: v }), { step: 0.05 })
     ));
+
+    const glbAsset = this._localIdToGlbAsset.get(sel.id) || null;
+    const hasMeshOrAnim = Boolean(sel.components?.mesh?.src || sel.components?.animation || glbAsset);
+    if (hasMeshOrAnim) {
+      const animSMVal = sel.components?.animation?.animSM || '';
+      const smInput = el('input', {
+        type: 'text',
+        className: 'ed-input',
+        placeholder: '/path/to/MyChar.animSM.js',
+        value: animSMVal,
+      });
+      smInput.addEventListener('change', () => this.setNodeAnimSMPath(sel.id, smInput.value));
+
+      const animSecChildren = [
+        el('div', { className: 'ed-kv', text: `Model: ${sel.components?.mesh?.src || '(none)'}` }),
+        el('div', { className: 'ed-row' },
+          el('label', { className: 'ed-label', text: 'AnimSM' }),
+          el('div', { className: 'ed-control' }, smInput)
+        ),
+        el('div', { className: 'ed-toolbar-row' },
+          createButton('Browse...', () => this.pickAnimSMForNode(sel.id)),
+          createButton('Clear', () => this.setNodeAnimSMPath(sel.id, ''))
+        ),
+      ];
+
+      right.appendChild(createSection('Animation & AnimSM', ...animSecChildren));
+    }
 
     if (sel.id !== this.rootId) {
       right.appendChild(createSection('Node Actions',

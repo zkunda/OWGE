@@ -13,6 +13,8 @@ import { INVALID_ID } from './LevelPageAllocator.js';
 import { Scene } from './Scene.js';
 import { Camera } from './Camera.js';
 import { AnimSM } from '../anim/AnimSM.js';
+import { createBlackboard } from './EntityBlackboard.js';
+import { RenderSyncSystem } from './RenderSyncSystem.js';
 import { DefaultPBRShader, createBoxMesh, createSphereMesh } from '../resource/ResourceManager.js';
 import { normalizeLogicalPath } from '../resource/VirtualFileSystem.js';
 
@@ -77,6 +79,7 @@ export class AssetTableBuilder {
       materials: [],
       prefabs: [],
       particles: [],
+      animSMs: [],
     };
     /** @type {Record<string, Map<string, number>>} */
     this._maps = {
@@ -84,11 +87,12 @@ export class AssetTableBuilder {
       materials: new Map(),
       prefabs: new Map(),
       particles: new Map(),
+      animSMs: new Map(),
     };
   }
 
   /**
-   * @param {'models' | 'materials' | 'prefabs' | 'particles'} category
+   * @param {'models' | 'materials' | 'prefabs' | 'particles' | 'animSMs'} category
    * @param {string} logicalPath
    * @returns {number}
    */
@@ -106,7 +110,7 @@ export class AssetTableBuilder {
   build() {
     /** @type {Record<string, string[]>} */
     const out = {};
-    for (const cat of /** @type {const} */ (['models', 'materials', 'prefabs', 'particles'])) {
+    for (const cat of /** @type {const} */ (['models', 'materials', 'animSMs', 'prefabs', 'particles'])) {
       if (this.tables[cat].length > 0) {
         out[cat] = [...this.tables[cat]];
       }
@@ -709,6 +713,9 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
   const animInstances = new Map();
   /** @type {Map<string, AnimSM>} */
   const animSMs = new Map();
+  /** @type {Map<string, import('./EntityBlackboard.js').EntityBlackboard>} */
+  const blackboards = new Map();
+  const renderSync = new RenderSyncSystem(scene);
   /** @type {Array<{ id: string, camera: Camera, isMain: boolean }>} */
   const cameras = [];
 
@@ -740,7 +747,14 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
         if (animComp.playing === false) animInst.playing = false;
         if (animComp.animSM && loadedAnimSMs.has(animComp.animSM)) {
           const SMClass = loadedAnimSMs.get(animComp.animSM);
-          const sm = new AnimSM(SMClass, animInst, { validate: false });
+          const bb = createBlackboard({ entityId: n.id });
+          const sm = new AnimSM(SMClass, animInst, {
+            validate: false,
+            onEvent: (ev, payload) => bb.events.emit(ev, payload),
+          });
+          sm.bindSource(bb);
+          blackboards.set(n.id, bb);
+          renderSync.bind(animInst.rootNodeId, bb);
           animSMs.set(n.id, sm);
         } else if (typeof animComp.clip === 'string') {
           animInst.setClipAsync(animComp.clip, { loop: animComp.loop !== false });
@@ -935,13 +949,19 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
     cameras,
     animations: animInstances,
     animSMs,
+    blackboards,
+    renderSync,
     idToNodeId,
     nodeIdToId,
     netSyncNodes,
     getNodeId: (id) => idToNodeId.get(id) ?? INVALID_ID,
     getAnim: (id) => animInstances.get(id) ?? null,
     getAnimSM: (id) => animSMs.get(id) ?? null,
+    getBlackboard: (id) => blackboards.get(id) ?? null,
     dispose() {
+      for (const bb of blackboards.values()) bb.dispose();
+      blackboards.clear();
+      renderSync.clear();
       for (const anim of animInstances.values()) {
         anim.dispose();
       }

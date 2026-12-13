@@ -358,7 +358,7 @@ export class EditorApp {
       } else if (resEd) {
         const tgtName = resEd.targetObject?.name || 'Standalone Asset';
         const dirtyMark = resEd.dirty ? ' *' : '';
-        this.dom.breadcrumbEl.textContent = `Scene  ▸  Resource Edit [${resEd.title}]: ${tgtName}${dirtyMark}`;
+        this.dom.breadcrumbEl.textContent = `Scene  ▸  ${resEd.title}: ${tgtName}${dirtyMark}`;
       } else {
         this.dom.breadcrumbEl.textContent = 'Scene Workspace';
       }

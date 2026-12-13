@@ -564,6 +564,21 @@ export class Scene {
   }
 
   /**
+   * 写入节点逐实例自定义打包数据（custom0 / custom1，用于 RenderSyncSystem 零合批打断视觉参数同步）
+   * @param {number} nodeId
+   * @param {number} custom0
+   * @param {number} [custom1]
+   */
+  setNodeCustom(nodeId, custom0, custom1 = undefined) {
+    if (nodeId === INVALID_ID || !this.allocator.active[nodeId]) return;
+    this.nodeCustom0[nodeId] = custom0 >>> 0;
+    if (custom1 !== undefined) {
+      this.nodeCustom1[nodeId] = custom1 >>> 0;
+    }
+    this.dirtyNodes.add(nodeId);
+  }
+
+  /**
    * 切换节点（及可选子树）的可见性（直接更新 NODE_FLAG_VISIBLE 并标脏同步至 GPU）。
    * @param {number} nodeId
    * @param {boolean} visible
@@ -580,16 +595,22 @@ export class Scene {
       this.dirtyNodes.add(id);
     };
     applyOne(nodeId);
-    const alloc = /** @type {any} */ (this.allocator);
-    if (recursive && alloc.childrenOf) {
-      const stack = [...(alloc.childrenOf[nodeId] || [])];
+    const alloc = this.allocator;
+    if (recursive && alloc.firstChild && alloc.nextSibling) {
+      const stack = [];
+      let child = alloc.firstChild[nodeId];
+      while (child !== INVALID_ID) {
+        stack.push(child);
+        child = alloc.nextSibling[child];
+      }
       while (stack.length > 0) {
-        const child = stack.pop();
-        if (!alloc.active[child]) continue;
-        applyOne(child);
-        const kids = alloc.childrenOf[child];
-        if (kids && kids.length > 0) {
-          for (let i = 0; i < kids.length; i++) stack.push(kids[i]);
+        const cur = stack.pop();
+        if (!alloc.active[cur]) continue;
+        applyOne(cur);
+        let c = alloc.firstChild[cur];
+        while (c !== INVALID_ID) {
+          stack.push(c);
+          c = alloc.nextSibling[c];
         }
       }
     }

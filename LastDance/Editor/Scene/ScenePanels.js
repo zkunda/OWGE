@@ -169,12 +169,92 @@ function renderObjectPropertyTab(container, workspace) {
 
   if (obj.type === 'prefab') {
     container.appendChild(el('div', { className: 'ed-prop-divider' }));
-    container.appendChild(el('div', { className: 'ed-prop-label', text: 'Prefab Asset' }));
-    container.appendChild(el('div', { className: 'ed-kv', text: `Prefab: ${obj.prefabPath || obj.name}` }));
-    container.appendChild(el('div', { className: 'ed-hint', text: '进入原地编辑将隐藏原实例，新增对象强制挂接在 Prefab Root 下，不污染外部场景。' }));
-    container.appendChild(createButton('Edit Prefab (In-Place)', () => {
+    container.appendChild(el('div', { className: 'ed-prop-label', text: 'Prefab' }));
+    container.appendChild(el('div', { className: 'ed-kv', text: `Asset: ${obj.prefabPath || obj.name}` }));
+    container.appendChild(createButton('Edit Prefab (Structure & Bindings)', () => {
       workspace.app.openResourceEditor('prefab', { targetObject: obj });
     }, { variant: 'accent' }));
+
+    const compEntries = Array.isArray(obj.componentEntries) ? obj.componentEntries : [];
+    if (compEntries.length > 0) {
+      container.appendChild(el('div', { className: 'ed-prop-divider' }));
+      container.appendChild(el('div', { className: 'ed-prop-label', text: 'Components' }));
+
+      for (const nodeEntry of compEntries) {
+        const nodeLabel = nodeEntry.isRoot ? 'root' : nodeEntry.nodeName;
+        for (const [compName, compVal] of Object.entries(nodeEntry.components || {})) {
+          if (!compVal || typeof compVal !== 'object') continue;
+          const card = el('div', { className: 'ed-comp-card' },
+            el('div', { className: 'ed-comp-head' },
+              el('span', { text: compName }),
+              el('span', { className: 'ed-comp-node-tag', text: `@${nodeLabel}` })
+            )
+          );
+
+          if (compName === 'mesh') {
+            if (compVal.src) {
+              card.appendChild(el('div', { className: 'ed-kv', text: `model: ${compVal.src}` }));
+            } else if (compVal.primitive) {
+              card.appendChild(el('div', { className: 'ed-kv', text: `primitive: ${compVal.primitive}` }));
+            }
+            if (nodeEntry.glbAsset?.skeletons?.length > 0) {
+              const bones = nodeEntry.glbAsset.skeletons[0].boneCount || 0;
+              const anims = nodeEntry.glbAsset.allAnimationNames?.length || nodeEntry.glbAsset.animations?.length || 0;
+              card.appendChild(el('div', { className: 'ed-kv', text: `bones: ${bones} | clips: ${anims}` }));
+            }
+          } else if (compName === 'animation') {
+            if (compVal.animSM) {
+              card.appendChild(el('div', { className: 'ed-kv', text: `animSM: ${compVal.animSM}` }));
+            }
+            if (compVal.clip !== undefined && compVal.clip !== null) {
+              card.appendChild(el('div', { className: 'ed-kv', text: `clip: ${compVal.clip}` }));
+            }
+            if (Array.isArray(compVal.sockets) && compVal.sockets.length > 0) {
+              card.appendChild(el('div', { className: 'ed-kv', text: `sockets: ${compVal.sockets.length}` }));
+            }
+
+            const btnRow = el('div', { className: 'ed-toolbar-row' });
+            if (nodeEntry.glbAsset?.skeletons?.length > 0) {
+              btnRow.appendChild(createButton('Edit Animation', () => {
+                workspace.app.openResourceEditor('animation', {
+                  targetObject: obj,
+                  glbAsset: nodeEntry.glbAsset,
+                });
+              }));
+              btnRow.appendChild(createButton('Debug AnimSM', () => {
+                workspace.app.openResourceEditor('animsm', {
+                  targetObject: obj,
+                  glbAsset: nodeEntry.glbAsset,
+                  animSMPath: compVal.animSM || null,
+                });
+              }, { variant: 'accent' }));
+              card.appendChild(btnRow);
+            }
+          } else if (compName === 'kcc') {
+            card.appendChild(el('div', {
+              className: 'ed-kv',
+              text: `radius: ${compVal.radius ?? 0.35} | halfHeight: ${compVal.halfHeightOfCylinder ?? 0.45}`,
+            }));
+          } else if (compName === 'particle') {
+            card.appendChild(el('div', { className: 'ed-kv', text: `effect: ${compVal.effect ?? '-'}` }));
+          } else if (compName === 'pointLight') {
+            card.appendChild(el('div', {
+              className: 'ed-kv',
+              text: `intensity: ${compVal.intensity ?? 10} | radius: ${compVal.radius ?? 8}`,
+            }));
+          } else if (compName === 'rigidBody') {
+            card.appendChild(el('div', {
+              className: 'ed-kv',
+              text: `motion: ${compVal.motionType ?? 'static'} | shape: ${compVal.shape?.type ?? 'box'}`,
+            }));
+          } else {
+            card.appendChild(el('div', { className: 'ed-kv', text: JSON.stringify(compVal) }));
+          }
+
+          container.appendChild(card);
+        }
+      }
+    }
   }
 
   container.appendChild(el('div', { className: 'ed-prop-divider' }));
