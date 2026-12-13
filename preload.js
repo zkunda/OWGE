@@ -22,6 +22,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.on('menu:action', handler);
     return () => ipcRenderer.removeListener('menu:action', handler);
   },
+  startBattleServer: (options) => ipcRenderer.invoke('battleServer:start', options),
+  stopBattleServer: () => ipcRenderer.invoke('battleServer:stop'),
 });
 
 contextBridge.exposeInMainWorld('lastdanceFS', {

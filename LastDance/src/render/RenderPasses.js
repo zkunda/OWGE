@@ -41,7 +41,7 @@ export function encodeResetAndCullingPasses(renderer, encoder, scene, cache, vie
   }
 
   track('ResetIndirectPass', () => {
-    const resetPass = encoder.beginComputePass({ label: 'ResetIndirectPass' });
+    const resetPass = encoder.beginComputePass({ timestampWrites: renderer.profiler?.timestamp('Reset indirect'), label: 'ResetIndirectPass' });
     resetPass.setPipeline(renderer.resetPipeline);
     resetPass.setBindGroup(0, cache.resetBindGroup);
     resetPass.dispatchWorkgroups(Math.ceil(totalArgs / 64));
@@ -49,7 +49,7 @@ export function encodeResetAndCullingPasses(renderer, encoder, scene, cache, vie
   });
 
   track('MultiFrustumCullingPass', () => {
-    const cullPass = encoder.beginComputePass({ label: 'MultiFrustumCullingPass' });
+    const cullPass = encoder.beginComputePass({ timestampWrites: renderer.profiler?.timestamp('Culling'), label: 'MultiFrustumCullingPass' });
     cullPass.setPipeline(renderer.cullingPipeline);
     cullPass.setBindGroup(0, renderer.engineGroup0);
     cullPass.setBindGroup(1, scene.sharedReadGroup1);
@@ -65,6 +65,7 @@ export function encodeShadowPass(renderer, encoder, scene, cache, shadowViewId, 
     : null;
   track('ShadowPass', () => {
     const shadowPass = encoder.beginRenderPass({
+      timestampWrites: renderer.profiler?.timestamp('Shadow'),
       label: 'ShadowPass_Layer0',
       colorAttachments: [],
       depthStencilAttachment: {
@@ -90,6 +91,7 @@ export function encodeGBufferPass(renderer, encoder, scene, cache, gbuf, camIdx,
     : null;
   track(`ThinGBufferPass_Cam${camIdx}`, () => {
     const gbufferPass = encoder.beginRenderPass({
+      timestampWrites: renderer.profiler?.timestamp(`GBuffer C${camIdx}`),
       label: `ThinGBufferPass_Cam${camIdx}`,
       colorAttachments: [
         { view: v.rt0, clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store' },
@@ -117,6 +119,7 @@ export function encodeLightingPass(renderer, encoder, scene, cache, gbuf, camIdx
   const v = gbuf.views;
   track(`DeferredLightingPass_Cam${camIdx}`, () => {
     const lightPass = encoder.beginRenderPass({
+      timestampWrites: renderer.profiler?.timestamp(`Lighting C${camIdx}`),
       label: `DeferredLightingPass_Cam${camIdx}`,
       colorAttachments: [{
         view: v.hdr,
@@ -157,6 +160,7 @@ export function encodeForwardTransparentPass(renderer, encoder, scene, cache, gb
   const forwardViewGroup1 = renderer._getForwardViewGroup1(scene, cache, gbuf);
   track(`ForwardTransparentPass_Cam${camIdx}`, () => {
     const forwardPass = encoder.beginRenderPass({
+      timestampWrites: renderer.profiler?.timestamp(`Forward C${camIdx}`),
       label: `ForwardTransparentPass_Cam${camIdx}`,
       colorAttachments: [{
         view: v.hdr,
@@ -196,6 +200,7 @@ export function encodePostProcessPass(renderer, encoder, gbuf, cam, camIdx, swap
   const targetView = cam.renderTarget ? cam.renderTarget.view : swapView;
   track(`PostProcessPass_Cam${camIdx}`, () => {
     const postPass = encoder.beginRenderPass({
+      timestampWrites: renderer.profiler?.timestamp(`Post C${camIdx}`),
       label: `PostProcessPass_Cam${camIdx}`,
       colorAttachments: [{
         view: targetView,
@@ -229,6 +234,7 @@ export function encodePipOverlayPass(renderer, encoder, pipTarget, swapView, tra
 
   track('PipOverlayPass', () => {
     const pipPass = encoder.beginRenderPass({
+      timestampWrites: renderer.profiler?.timestamp('PIP overlay'),
       label: 'PipOverlayPass',
       colorAttachments: [{
         view: swapView,

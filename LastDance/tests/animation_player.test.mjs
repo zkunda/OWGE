@@ -231,7 +231,7 @@ test('Native SubMesh merges primitives into one VB/IB, uses one SceneNode with c
 });
 
 test('GPUAnimationSystem structs, WGSL shaders, ClipPoseArena coalescing, and encodeCompute pipeline', async () => {
-  assert.equal(AnimInstanceSchema.byteSize, 64);
+  assert.equal(AnimInstanceSchema.byteSize, 96);
   assert.equal(ClipMetaSchema.byteSize, 32);
   assert.equal(BoneSocketSchema.byteSize, 48);
 
@@ -239,6 +239,8 @@ test('GPUAnimationSystem structs, WGSL shaders, ClipPoseArena coalescing, and en
   const hierWgsl = buildAnimHierarchyWGSL();
   assert.ok(sampleWgsl.includes('fn cs_anim_sample'));
   assert.ok(sampleWgsl.includes('engine_sampleClipPose'));
+  assert.ok(sampleWgsl.includes('boneMasks'));
+  assert.ok(sampleWgsl.includes('baseClipCount'));
   assert.ok(hierWgsl.includes('fn cs_anim_hierarchy'));
   assert.ok(hierWgsl.includes('storageBarrier()'));
   assert.ok(hierWgsl.includes('boneSockets'));

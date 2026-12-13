@@ -430,7 +430,7 @@ export class GPUParticleSystem {
   /**
    * 整帧执行 1 次：Prepare -> Emit -> Simulate -> 拷贝存活数到 drawIndirect.instanceCount
    */
-  encodeSimulate(encoder, engineGroup0, deltaSec) {
+  encodeSimulate(encoder, engineGroup0, deltaSec, profiler = null) {
     if (!this.base || this.emitters.length === 0) return;
 
     const dt = this.scene.paused ? 0 : Math.min(deltaSec * this.scene.timeScale, 0.05);
@@ -460,7 +460,7 @@ export class GPUParticleSystem {
       const simGroup = em.pingPong === 0 ? em.simGroupA : em.simGroupB;
 
       // Pass 1: Prepare
-      const p1 = encoder.beginComputePass({ label: 'ParticlePreparePass' });
+      const p1 = encoder.beginComputePass({ timestampWrites: profiler?.timestamp('Particle prepare'), label: 'ParticlePreparePass' });
       p1.setPipeline(this.base.preparePipeline);
       p1.setBindGroup(0, em.prepareGroup0);
       p1.dispatchWorkgroups(1);
@@ -468,7 +468,7 @@ export class GPUParticleSystem {
 
       // Pass 2: Emit
       if (spawnCount > 0) {
-        const p2 = encoder.beginComputePass({ label: 'ParticleEmitPass' });
+        const p2 = encoder.beginComputePass({ timestampWrites: profiler?.timestamp('Particle emit'), label: 'ParticleEmitPass' });
         p2.setPipeline(em.pipelines.emitPipeline);
         p2.setBindGroup(0, engineGroup0);
         p2.setBindGroup(1, this.scene.sharedReadGroup1);
@@ -478,7 +478,7 @@ export class GPUParticleSystem {
       }
 
       // Pass 3: Simulate（GPU 自驱 dispatchWorkgroupsIndirect）
-      const p3 = encoder.beginComputePass({ label: 'ParticleSimulatePass' });
+      const p3 = encoder.beginComputePass({ timestampWrites: profiler?.timestamp('Particle simulate'), label: 'ParticleSimulatePass' });
       p3.setPipeline(em.pipelines.simPipeline);
       p3.setBindGroup(0, engineGroup0);
       p3.setBindGroup(1, this.scene.sharedReadGroup1);

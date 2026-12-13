@@ -32,7 +32,12 @@ declare var GPUMapMode: {
   readonly WRITE: number;
 };
 
+interface GPUQuerySet {
+  destroy(): void;
+}
+
 interface GPUDevice {
+  createQuerySet(desc: {type: 'timestamp'; count: number}): GPUQuerySet;
   queue: any;
   features: Set<string>;
   limits: Record<string, number>;
@@ -80,6 +85,7 @@ interface GPURenderPipeline {
   getBindGroupLayout(index: number): GPUBindGroupLayout;
 }
 interface GPUCommandEncoder {
+  resolveQuerySet(querySet: GPUQuerySet, first: number, count: number, destination: GPUBuffer, offset: number): void;
   beginComputePass(desc?: any): any;
   beginRenderPass(desc: any): any;
   copyBufferToBuffer(src: GPUBuffer, srcOffset: number, dst: GPUBuffer, dstOffset: number, size: number): void;

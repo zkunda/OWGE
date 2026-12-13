@@ -186,7 +186,7 @@ export class SceneWorkspace {
     }
     this.sceneVfsPath = vfsPath;
     await this.loadSceneDoc(doc);
-    this.app.setStatus('Loaded NetArena_30x20 (Zero-Model / Empty SceneNode KCC)');
+    this.app.setStatus(doc.name || 'NetArena_30x20');
   }
 
   addBox({ name = null, pos = [0, 0.5, 0], scale = [1, 1, 1] } = {}) {
@@ -232,6 +232,34 @@ export class SceneWorkspace {
   async importLocalGLB() {
     const picked = await FileIO.pickLocalBinaryFile({ accept: '.glb' });
     if (!picked) return null;
+
+    // 若选中的文件位于资产根目录内，优先直接走 VFS 路径加载以保留相对 externalAnimations / manifest.json
+    if (picked.diskPath && typeof window !== 'undefined' && window.lastdanceFS?.getRoot) {
+      try {
+        const root = String(await window.lastdanceFS.getRoot()).replace(/\\/g, '/').replace(/\/+$/, '');
+        const normDisk = String(picked.diskPath).replace(/\\/g, '/');
+        if (root && normDisk.startsWith(root + '/')) {
+          const vfsPath = normDisk.slice(root.length);
+          if (this.app.resources.vfs.exists(vfsPath)) {
+            return await this.spawnGLBFromVFS(vfsPath, { pos: [0, 0, 0], scale: [1, 1, 1] });
+          }
+        }
+      } catch {
+        // 回退至索引匹配或内存覆盖挂载
+      }
+    }
+
+    // Electron 39 下 <input type="file"> 不再暴露 file.path，按文件名 + 字节大小匹配本地 VFS 资产
+    const localFS = this.app.resources.electronLocalFS;
+    if (localFS?._index) {
+      const suffix = `/${picked.name}`;
+      for (const [vfsPath, meta] of localFS._index.entries()) {
+        if (vfsPath.endsWith(suffix) && meta.size === picked.bytes.byteLength) {
+          return await this.spawnGLBFromVFS(vfsPath, { pos: [0, 0, 0], scale: [1, 1, 1] });
+        }
+      }
+    }
+
     const virtualPath = `/__editor_local__/${Date.now()}_${picked.name}`;
     this.app.resources.vfs.mountMemoryFile?.(virtualPath, picked.bytes);
     // 若 MemoryFS 未挂载为 overlay，直接调用 parse/loadGLBFromBuffer 或临时挂载
@@ -243,13 +271,13 @@ export class SceneWorkspace {
         mergeSubMeshes: true,
       });
     } else {
-      // 直接挂载内存文件系统 overlay
+      // 直接挂载内存文件系统 overlay（VirtualFileSystem 路由不剥离前缀，需存入完整 virtualPath）
       const { MemoryFileSystem } = await import('../../src/resource/VirtualFileSystem.js');
       if (!this._localMemFS) {
         this._localMemFS = new MemoryFileSystem('EditorLocalOverlay');
-        this.app.resources.vfs.mount('/__editor_local__', this._localMemFS, 100);
+        this.app.resources.vfs.mount('/__editor_local__/', this._localMemFS, 100);
       }
-      this._localMemFS.addFile(virtualPath.replace('/__editor_local__', ''), picked.bytes);
+      this._localMemFS.setFile(virtualPath, picked.bytes);
       glbAsset = await this.app.resources.loadGLB(virtualPath, {
         persistent: true,
         lazyAnimations: true,

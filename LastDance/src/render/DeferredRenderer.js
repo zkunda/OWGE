@@ -45,6 +45,7 @@ import {
   buildPostProcessWGSL,
   buildPipOverlayWGSL,
 } from '../shaders/render/lighting_post.wgsl.js';
+import { GPUProfiler } from '../rhi/GPUProfiler.js';
 import { Mat4, Frustum } from '../math/Math.js';
 
 export class DeferredRenderer {
@@ -54,6 +55,7 @@ export class DeferredRenderer {
    */
   constructor(gpu, resources) {
     this.gpu = gpu;
+    this.profiler = new GPUProfiler(gpu.device);
     this.resources = resources;
     this.shadowSize = 2048;
 
@@ -843,6 +845,7 @@ export class DeferredRenderer {
     const fOff = EngineUniformSchema.f32Offsets;
     const uOff = EngineUniformSchema.u32Offsets;
 
+    this.profileFrameId = frameId;
     this._frameDeltaSec = deltaSec;
     f32[fOff.time] = timeSec;
     f32[fOff.deltaTime] = deltaSec;
@@ -855,6 +858,7 @@ export class DeferredRenderer {
     const { device } = this.gpu;
     const deltaSec = options.deltaSec ?? this._frameDeltaSec;
     const cameras = Array.isArray(camerasInput) ? camerasInput : [camerasInput];
+    this.profiler.beginFrame(this.profileFrameId, scene, cameras.length);
     const shadowViewId = cameras.length;
     const viewCount = cameras.length + 1;
     if (viewCount > MAX_VIEWS) {
@@ -892,14 +896,15 @@ export class DeferredRenderer {
       : (_label, fn) => fn();
 
     track('SceneUpdate', () => {
-      scene.encodeUpdate(encoder, this.engineGroup0, viewCount, deltaSec);
+      scene.encodeUpdate(encoder, this.engineGroup0, viewCount, deltaSec, this.profiler);
     });
     track('ParticleSimulate', () => {
-      scene.particles?.encodeSimulate(encoder, this.engineGroup0, deltaSec);
+      scene.particles?.encodeSimulate(encoder, this.engineGroup0, deltaSec, this.profiler);
     });
 
     encodeResetAndCullingPasses(this, encoder, scene, cache, viewCount, shadowViewId, track);
-    if ((scene.dirLight?.shadowLayer ?? 0) >= 0) {
+    const shadowEnabled = (scene.dirLight?.shadowLayer ?? 0) >= 0;
+    if (shadowEnabled) {
       encodeShadowPass(this, encoder, scene, cache, shadowViewId, track);
     }
 
@@ -917,9 +922,12 @@ export class DeferredRenderer {
 
     encodePipOverlayPass(this, encoder, options.pipTarget, swapView, track);
 
+    this.profiler.resolve(encoder, cache.indirectArgsBuffer,
+      scene.dispatchTable.totalActivePages ? bucketCount : 0, shadowEnabled);
     track('CommandEncoderFinish', () => {
       device.queue.submit([encoder.finish()]);
     });
+    this.profiler.afterSubmit();
     this._validatedFirstFrame = true;
     this.resources.flushPendingDestroys();
     scene.particles?.swapBuffers();
@@ -938,6 +946,7 @@ export class DeferredRenderer {
   }
 
   dispose() {
+    this.profiler.dispose();
     this.mainGBuffer.dispose();
     for (const g of this._allRtGBuffers) {
       g.dispose();

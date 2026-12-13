@@ -226,6 +226,7 @@ async function getSharedAnimPipelines(gpu) {
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
         { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
       ],
     });
 
@@ -317,6 +318,17 @@ export class GPUAnimInstance {
     this.layerClip = null;
     this.layerTime = 0;
     this.layerWeight = 0;
+    this.layerMaskOffset = INVALID_ID;
+
+    // 4 路 Base 混合槽（兼容原有 A/B 路径与 AnimSM 多路 BlendPlan）
+    this._useBlendPlan = false;
+    this._baseClipCount = clip ? 1 : 0;
+    this._baseClips = [clip || null, null, null, null];
+    this._baseClipTimes = new Float32Array([time, 0, 0, 0]);
+    this._baseClipWeights = new Float32Array([clip ? 1 : 0, 0, 0, 0]);
+    this._rmTmpSlotPos = new Float32Array(3);
+    this._rmTmpSlotRot = new Float32Array([0, 0, 0, 1]);
+    this._rmAccRot = new Float32Array([0, 0, 0, 1]);
 
     this.speed = speed;
     this.loop = loop;
@@ -355,6 +367,7 @@ export class GPUAnimInstance {
    */
   _applyClip(nextClip, { time = 0, speed, loop, blendDuration = 0 } = {}) {
     if (!nextClip || this.disposed) return null;
+    this._useBlendPlan = false;
     this.scene.resources?.retainAnimationClip?.(nextClip);
     if (blendDuration > 1e-4 && this.clipA) {
       if (this.clipB) {
@@ -556,6 +569,145 @@ export class GPUAnimInstance {
   }
 
   /**
+   * 由 `AnimSM` 每帧调用：直接写入扁平化后的 1~4 路 Base Clip 与 1 路 Masked Layer，
+   * 并按相同权重在 CPU 端合成局部 Root Motion 增量，保证 GPU 采样与 CPU KCC 零脚滑同步。
+   *
+   * @param {{
+   *   baseCount: number,
+   *   baseClips: Array<object | null>,
+   *   basePrevTimes: ArrayLike<number>,
+   *   baseTimes: ArrayLike<number>,
+   *   baseLoops: ArrayLike<boolean>,
+   *   baseWeights: ArrayLike<number>,
+   *   layerClip?: object | null,
+   *   layerTime?: number,
+   *   layerWeight?: number,
+   *   layerMaskOffset?: number,
+   * }} plan
+   * @param {number} deltaSec
+   */
+  applyBlendPlan(plan, deltaSec) {
+    const rm = this._rootMotionDelta;
+    rm.pos[0] = 0; rm.pos[1] = 0; rm.pos[2] = 0;
+    rm.rot[0] = 0; rm.rot[1] = 0; rm.rot[2] = 0; rm.rot[3] = 1;
+    rm.yaw = 0;
+    rm.dt = deltaSec;
+    rm.active = false;
+    rm.mode = 'NONE';
+    rm.useGravity = true;
+
+    if (this.disposed || !plan) return rm;
+    this._useBlendPlan = true;
+    this._advancedThisFrame = true;
+
+    const res = this.scene?.resources;
+    const nextCount = Math.min(4, Math.max(0, plan.baseCount | 0));
+
+    // 先 retain 新槽位再 release 旧槽位，避免同 Clip 引用计数短暂归零
+    for (let i = 0; i < nextCount; i++) {
+      const c = plan.baseClips[i];
+      if (c) res?.retainAnimationClip?.(c);
+    }
+    for (let i = 0; i < 4; i++) {
+      if (this._baseClips[i]) {
+        res?.releaseAnimationClip?.(this._baseClips[i]);
+        this._baseClips[i] = null;
+      }
+    }
+    this._baseClipCount = nextCount;
+    for (let i = 0; i < 4; i++) {
+      if (i < nextCount) {
+        this._baseClips[i] = plan.baseClips[i] || null;
+        this._baseClipTimes[i] = plan.baseTimes[i] || 0;
+        this._baseClipWeights[i] = plan.baseWeights[i] || 0;
+      } else {
+        this._baseClipTimes[i] = 0;
+        this._baseClipWeights[i] = 0;
+      }
+    }
+
+    // Layer 通道引用计数更新
+    const nextLayer = plan.layerClip || null;
+    if (nextLayer !== this.layerClip) {
+      if (nextLayer) res?.retainAnimationClip?.(nextLayer);
+      if (this.layerClip) res?.releaseAnimationClip?.(this.layerClip);
+      this.layerClip = nextLayer;
+    }
+    this.layerTime = plan.layerTime || 0;
+    this.layerWeight = plan.layerWeight || 0;
+    this.layerMaskOffset = plan.layerMaskOffset !== undefined && plan.layerMaskOffset !== null
+      ? plan.layerMaskOffset
+      : INVALID_ID;
+
+    // 同步多路 CPU Root Motion 增量合成
+    if (nextCount > 0 && deltaSec !== 0) {
+      let accPx = 0, accPy = 0, accPz = 0;
+      let accQx = 0, accQy = 0, accQz = 0, accQw = 0;
+      let hasRefQ = false;
+      let refQx = 0, refQy = 0, refQz = 0, refQw = 1;
+      let hasAnyRM = false;
+      let dominantW = -1;
+      let dominantTrack = null;
+
+      for (let i = 0; i < nextCount; i++) {
+        const w = this._baseClipWeights[i];
+        if (!(w > 1e-4)) continue;
+        const clip = this._baseClips[i];
+        const track = clip?.rootMotionTrack || null;
+        const loop = plan.baseLoops ? Boolean(plan.baseLoops[i]) : (clip?.loop ?? true);
+        const prevT = plan.basePrevTimes ? plan.basePrevTimes[i] : this._baseClipTimes[i];
+        const currT = this._baseClipTimes[i];
+        const hit = sampleRootTrackDelta(track, prevT, currT, loop, this._rmTmpSlotPos, this._rmTmpSlotRot);
+
+        let qx = 0, qy = 0, qz = 0, qw = 1;
+        if (hit) {
+          hasAnyRM = true;
+          accPx += this._rmTmpSlotPos[0] * w;
+          accPy += this._rmTmpSlotPos[1] * w;
+          accPz += this._rmTmpSlotPos[2] * w;
+          qx = this._rmTmpSlotRot[0];
+          qy = this._rmTmpSlotRot[1];
+          qz = this._rmTmpSlotRot[2];
+          qw = this._rmTmpSlotRot[3];
+          if (w > dominantW) {
+            dominantW = w;
+            dominantTrack = track;
+          }
+        }
+        if (!hasRefQ) {
+          refQx = qx; refQy = qy; refQz = qz; refQw = qw;
+          hasRefQ = true;
+        } else if (refQx * qx + refQy * qy + refQz * qz + refQw * qw < 0) {
+          qx = -qx; qy = -qy; qz = -qz; qw = -qw;
+        }
+        accQx += qx * w;
+        accQy += qy * w;
+        accQz += qz * w;
+        accQw += qw * w;
+      }
+
+      if (hasAnyRM && dominantTrack) {
+        rm.active = true;
+        rm.pos[0] = accPx;
+        rm.pos[1] = accPy;
+        rm.pos[2] = accPz;
+        const qLen = Math.hypot(accQx, accQy, accQz, accQw);
+        if (qLen > 1e-6) {
+          rm.rot[0] = accQx / qLen;
+          rm.rot[1] = accQy / qLen;
+          rm.rot[2] = accQz / qLen;
+          rm.rot[3] = accQw / qLen;
+        }
+        rm.mode = dominantTrack.mode;
+        rm.useGravity = dominantTrack.useGravity;
+        rm.yaw = rmQuatToYaw(rm.rot);
+      }
+    }
+
+    return rm;
+  }
+
+  /**
    * 获取最近一次 `advance(dt)` 产出的局部 Root Motion 增量（只读复用对象，零 GC）。
    */
   getRootMotionDelta() {
@@ -629,6 +781,12 @@ export class GPUAnimInstance {
     if (this.clipB) {
       this.scene.resources?.releaseAnimationClip?.(this.clipB);
       this.clipB = null;
+    }
+    for (let i = 0; i < 4; i++) {
+      if (this._baseClips[i]) {
+        this.scene.resources?.releaseAnimationClip?.(this._baseClips[i]);
+        this._baseClips[i] = null;
+      }
     }
     if (this.layerClip) {
       this.scene.resources?.releaseAnimationClip?.(this.layerClip);
@@ -745,6 +903,10 @@ export class GPUAnimationSystem {
     if (!res?.sharedSkeletonBuffer || !res?.sharedClipMetaBuffer || !res?.sharedClipPosesBuffer) {
       return;
     }
+    if (!res.sharedBoneMaskBuffer) {
+      res._animStore?.ensureBoneMaskBuffer?.(64);
+      if (!res.sharedBoneMaskBuffer) return;
+    }
     if (!this.scene.boneMatricesBuffer || !this.scene.nodesBuffer) {
       return;
     }
@@ -760,6 +922,7 @@ export class GPUAnimationSystem {
         { binding: 3, resource: { buffer: res.sharedClipPosesBuffer } },
         { binding: 4, resource: { buffer: res.sharedSkeletonBuffer } },
         { binding: 5, resource: { buffer: this.localBonePosesBuffer } },
+        { binding: 6, resource: { buffer: res.sharedBoneMaskBuffer } },
       ],
     });
 
@@ -896,7 +1059,7 @@ export class GPUAnimationSystem {
     return socketDesc;
   }
 
-  encodeCompute(encoder, deltaSec) {
+  encodeCompute(encoder, deltaSec, profiler = null) {
     const count = this.instances.length;
     if (count === 0 || !this.pipelines) return;
 
@@ -975,20 +1138,45 @@ export class GPUAnimationSystem {
       u32[base + uOff.skinOffset] = inst.skinOffset;
       u32[base + uOff.flags] = inst.playing ? 1 : 0;
 
-      u32[base + uOff.clipAId] = inst.clipA ? inst.clipA.clipId : INVALID_ID;
-      f32[base + fOff.clipATime] = inst.clipATime;
       u32[base + uOff.boneCount] = inst.boneCount;
-      f32[base + fOff.blendWeight] = inst.blendWeight;
-
-      u32[base + uOff.clipBId] = inst.clipB ? inst.clipB.clipId : INVALID_ID;
-      f32[base + fOff.clipBTime] = inst.clipBTime;
       u32[base + uOff.maxDepth] = inst.skeleton.maxDepth;
       u32[base + uOff.pad0] = 0;
+
+      const idOff = base + uOff.clipIds;
+      const tOff = base + fOff.clipTimes;
+      const wOff = base + fOff.clipWeights;
+
+      if (inst._useBlendPlan) {
+        u32[base + uOff.baseClipCount] = inst._baseClipCount;
+        for (let k = 0; k < 4; k++) {
+          const c = k < inst._baseClipCount ? inst._baseClips[k] : null;
+          u32[idOff + k] = c ? c.clipId : INVALID_ID;
+          f32[tOff + k] = inst._baseClipTimes[k];
+          f32[wOff + k] = inst._baseClipWeights[k];
+        }
+      } else {
+        const hasA = inst.clipA != null;
+        const hasB = inst.clipB != null && inst.blendWeight > 1e-4;
+        const bCount = hasA ? (hasB ? 2 : 1) : 0;
+        u32[base + uOff.baseClipCount] = bCount;
+        u32[idOff + 0] = hasA ? inst.clipA.clipId : INVALID_ID;
+        u32[idOff + 1] = hasB ? inst.clipB.clipId : INVALID_ID;
+        u32[idOff + 2] = INVALID_ID;
+        u32[idOff + 3] = INVALID_ID;
+        f32[tOff + 0] = inst.clipATime;
+        f32[tOff + 1] = inst.clipBTime;
+        f32[tOff + 2] = 0;
+        f32[tOff + 3] = 0;
+        f32[wOff + 0] = hasB ? (1.0 - inst.blendWeight) : (hasA ? 1.0 : 0.0);
+        f32[wOff + 1] = hasB ? inst.blendWeight : 0.0;
+        f32[wOff + 2] = 0;
+        f32[wOff + 3] = 0;
+      }
 
       u32[base + uOff.layerClipId] = inst.layerClip ? inst.layerClip.clipId : INVALID_ID;
       f32[base + fOff.layerTime] = inst.layerTime;
       f32[base + fOff.layerWeight] = inst.layerWeight;
-      u32[base + uOff.layerMaskOffset] = 0;
+      u32[base + uOff.layerMaskOffset] = inst.layerMaskOffset ?? INVALID_ID;
     }
 
     device.queue.writeBuffer(
@@ -1035,14 +1223,14 @@ export class GPUAnimationSystem {
     device.queue.writeBuffer(this.hierarchyParamsBuffer, 0, this.hierarchyParamsStaging);
 
     // 1. AnimSampleCS：骨骼级并行采样
-    const samplePass = encoder.beginComputePass({ label: `${this.scene.name}_AnimSampleCS` });
+    const samplePass = encoder.beginComputePass({ timestampWrites: profiler?.timestamp('Anim sample'), label: `${this.scene.name}_AnimSampleCS` });
     samplePass.setPipeline(this.pipelines.samplePipeline);
     samplePass.setBindGroup(0, this.sampleBindGroup);
     samplePass.dispatchWorkgroups(Math.max(1, Math.ceil(maxBones / 64)), count, 1);
     samplePass.end();
 
     // 2. AnimHierarchyCS：1 Workgroup = 1 角色骨架逐层 FK + BoneSocket + IBM
-    const hierPass = encoder.beginComputePass({ label: `${this.scene.name}_AnimHierarchyCS` });
+    const hierPass = encoder.beginComputePass({ timestampWrites: profiler?.timestamp('Anim FK'), label: `${this.scene.name}_AnimHierarchyCS` });
     hierPass.setPipeline(this.pipelines.hierarchyPipeline);
     hierPass.setBindGroup(0, this.hierarchyBindGroup);
     hierPass.dispatchWorkgroups(count, 1, 1);

@@ -12,6 +12,7 @@
 import { INVALID_ID } from './LevelPageAllocator.js';
 import { Scene } from './Scene.js';
 import { Camera } from './Camera.js';
+import { AnimSM } from '../anim/AnimSM.js';
 import { DefaultPBRShader, createBoxMesh, createSphereMesh } from '../resource/ResourceManager.js';
 import { normalizeLogicalPath } from '../resource/VirtualFileSystem.js';
 
@@ -183,6 +184,10 @@ function serializeComponent(compName, comp, assets, builder) {
   if (compName === 'animation') {
     /** @type {Record<string, any>} */
     const out = {};
+    if (comp.animSM !== undefined && comp.animSM !== null) {
+      const smPath = resolveAssetRef(assets, 'animSMs', comp.animSM);
+      if (smPath) out.animSM = builder.add('animSMs', smPath);
+    }
     if (comp.clip !== undefined && comp.clip !== null) out.clip = comp.clip;
     if (comp.loop === false) out.loop = false;
     if (comp.playing === false) out.playing = false;
@@ -373,6 +378,8 @@ function resolveNodeRefsInComponent(compName, comp, assets) {
     if (typeof copy.effect === 'number' || (typeof copy.effect === 'string' && copy.effect.startsWith('/'))) {
       copy.effect = resolveAssetRef(assets, 'particles', copy.effect);
     }
+  } else if (compName === 'animation' && copy.animSM !== undefined && copy.animSM !== null) {
+    copy.animSM = resolveAssetRef(assets, 'animSMs', copy.animSM);
   }
   return copy;
 }
@@ -621,11 +628,15 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
   // 阶段 2：去重并并行预热资产
   const modelPaths = new Set();
   const materialPaths = new Set();
+  const animSMPaths = new Set();
   let needsPhysics = Boolean(sceneDoc.physics?.enabled);
   let needsBox = false;
   let needsSphere = false;
 
   for (const n of sortedNodes) {
+    if (n.components.animation?.animSM) {
+      animSMPaths.add(n.components.animation.animSM);
+    }
     const m = n.components.mesh;
     if (m) {
       if (m.src) modelPaths.add(m.src);
@@ -647,6 +658,8 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
   const loadedModels = new Map();
   /** @type {Map<string, any>} */
   const loadedMaterials = new Map();
+  /** @type {Map<string, Function>} */
+  const loadedAnimSMs = new Map();
 
   await Promise.all([
     ...Array.from(modelPaths).map(async (p) => {
@@ -654,6 +667,9 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
     }),
     ...Array.from(materialPaths).map(async (p) => {
       loadedMaterials.set(p, await resources.loadMaterial(p));
+    }),
+    ...Array.from(animSMPaths).map(async (p) => {
+      loadedAnimSMs.set(p, await resources.loadAnimSM(p));
     }),
   ]);
 
@@ -691,6 +707,8 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
   const nodeIdToId = new Map();
   /** @type {Map<string, any>} */
   const animInstances = new Map();
+  /** @type {Map<string, AnimSM>} */
+  const animSMs = new Map();
   /** @type {Array<{ id: string, camera: Camera, isMain: boolean }>} */
   const cameras = [];
 
@@ -720,7 +738,11 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
           scene.reparent(animInst.rootNodeId, parentId);
         }
         if (animComp.playing === false) animInst.playing = false;
-        if (typeof animComp.clip === 'string') {
+        if (animComp.animSM && loadedAnimSMs.has(animComp.animSM)) {
+          const SMClass = loadedAnimSMs.get(animComp.animSM);
+          const sm = new AnimSM(SMClass, animInst, { validate: false });
+          animSMs.set(n.id, sm);
+        } else if (typeof animComp.clip === 'string') {
           animInst.setClipAsync(animComp.clip, { loop: animComp.loop !== false });
         }
         nodeId = animInst.rootNodeId;
@@ -912,11 +934,13 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
     physics,
     cameras,
     animations: animInstances,
+    animSMs,
     idToNodeId,
     nodeIdToId,
     netSyncNodes,
     getNodeId: (id) => idToNodeId.get(id) ?? INVALID_ID,
     getAnim: (id) => animInstances.get(id) ?? null,
+    getAnimSM: (id) => animSMs.get(id) ?? null,
     dispose() {
       for (const anim of animInstances.values()) {
         anim.dispose();

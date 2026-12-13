@@ -63,6 +63,18 @@ export class EditorApp {
     this.lastFpsTime = this.startTime;
     this.currentFps = 0;
     this._statusMessage = 'Ready';
+    this._cpuUpdateAccumMs = 0;
+    this._cpuRenderAccumMs = 0;
+    this._cpuFrames = 0;
+    this._perfSummary = {
+      cpuTotal: 0,
+      cpuUpdate: 0,
+      cpuRender: 0,
+      gpuSupported: false,
+      gpuSpan: null,
+      gpuModules: [],
+    };
+    this._statusNodes = null;
     this.keybindings = new KeybindingManager();
     this.settingsModal = new SettingsModal(this);
   }
@@ -96,6 +108,7 @@ export class EditorApp {
 
     this.renderer = new DeferredRenderer(this.gpu, this.resources);
     await this.renderer.init(this.engineUniformBuffer);
+    this.renderer.profiler.setEnabled(true);
     await this.renderer.warmUpPipelines();
 
     this.cameraCtrl = new OrbitCameraController(this.dom.canvas, {
@@ -126,8 +139,112 @@ export class EditorApp {
 
   setStatus(msg) {
     this._statusMessage = msg;
-    if (this.dom.statusEl) {
-      this.dom.statusEl.textContent = `${msg} | FPS: ${this.currentFps}`;
+    this._renderStatus();
+  }
+
+  _ensureStatusNodes() {
+    if (this._statusNodes || !this.dom.statusEl) return this._statusNodes;
+    const el = this.dom.statusEl;
+    el.textContent = '';
+
+    const mainRow = document.createElement('div');
+    mainRow.className = 'ed-status-row';
+
+    const msgEl = document.createElement('span');
+    msgEl.className = 'ed-status-msg';
+
+    const fpsEl = document.createElement('span');
+    fpsEl.className = 'ed-status-metric';
+
+    const cpuEl = document.createElement('span');
+    cpuEl.className = 'ed-status-metric';
+
+    const gpuEl = document.createElement('span');
+    gpuEl.className = 'ed-status-metric';
+
+    const sep = () => {
+      const s = document.createElement('span');
+      s.className = 'ed-status-sep';
+      s.textContent = '|';
+      return s;
+    };
+
+    mainRow.append(msgEl, sep(), fpsEl, sep(), cpuEl, sep(), gpuEl);
+
+    const subRow = document.createElement('div');
+    subRow.className = 'ed-status-sub ed-hidden';
+
+    el.append(mainRow, subRow);
+    this._statusNodes = { msgEl, fpsEl, cpuEl, gpuEl, subRow };
+    return this._statusNodes;
+  }
+
+  _applyPerfTone(el, ms) {
+    el.classList.remove('ed-perf-warn', 'ed-perf-hot');
+    if (ms == null) return;
+    if (ms >= 16.6) el.classList.add('ed-perf-hot');
+    else if (ms >= 10) el.classList.add('ed-perf-warn');
+  }
+
+  _summarizeGpuModules(snapshot) {
+    const groups = [
+      { label: 'Scene', ms: 0, count: 0 },
+      { label: 'Anim', ms: 0, count: 0 },
+      { label: 'Particle', ms: 0, count: 0 },
+      { label: 'Cull', ms: 0, count: 0 },
+      { label: 'Shadow', ms: 0, count: 0 },
+      { label: 'GBuf', ms: 0, count: 0 },
+      { label: 'Light', ms: 0, count: 0 },
+      { label: 'Fwd', ms: 0, count: 0 },
+      { label: 'Post', ms: 0, count: 0 },
+    ];
+    const stats = snapshot?.stats;
+    if (!stats) return [];
+    for (const [name, stat] of Object.entries(stats)) {
+      if (name === 'GPU span' || name === 'CPU encode') continue;
+      let idx = -1;
+      if (name === 'Node patch' || name === 'Transform') idx = 0;
+      else if (name === 'Anim sample' || name === 'Anim FK') idx = 1;
+      else if (name.startsWith('Particle')) idx = 2;
+      else if (name === 'Reset indirect' || name === 'Culling') idx = 3;
+      else if (name === 'Shadow') idx = 4;
+      else if (name.startsWith('GBuffer')) idx = 5;
+      else if (name.startsWith('Lighting')) idx = 6;
+      else if (name.startsWith('Forward')) idx = 7;
+      else if (name.startsWith('Post') || name === 'PIP overlay') idx = 8;
+      if (idx >= 0) {
+        groups[idx].ms += stat.avg;
+        groups[idx].count++;
+      }
+    }
+    return groups.filter(g => g.count > 0);
+  }
+
+  _renderStatus() {
+    const nodes = this._ensureStatusNodes();
+    if (!nodes) return;
+    const p = this._perfSummary;
+    nodes.msgEl.textContent = this._statusMessage;
+    nodes.fpsEl.textContent = `${this.currentFps} FPS`;
+    nodes.cpuEl.textContent = `CPU ${p.cpuTotal.toFixed(2)}ms (Upd ${p.cpuUpdate.toFixed(2)} · Enc ${p.cpuRender.toFixed(2)})`;
+    this._applyPerfTone(nodes.cpuEl, p.cpuTotal);
+
+    if (!p.gpuSupported) {
+      nodes.gpuEl.textContent = 'GPU N/A';
+      this._applyPerfTone(nodes.gpuEl, null);
+    } else if (p.gpuSpan == null) {
+      nodes.gpuEl.textContent = 'GPU …';
+      this._applyPerfTone(nodes.gpuEl, null);
+    } else {
+      nodes.gpuEl.textContent = `GPU ${p.gpuSpan.toFixed(2)}ms`;
+      this._applyPerfTone(nodes.gpuEl, p.gpuSpan);
+    }
+
+    if (p.gpuSupported && p.gpuModules.length > 0) {
+      nodes.subRow.textContent = 'GPU  ' + p.gpuModules.map(m => `${m.label} ${m.ms.toFixed(2)}`).join(' · ') + ' ms';
+      nodes.subRow.classList.remove('ed-hidden');
+    } else {
+      nodes.subRow.classList.add('ed-hidden');
     }
   }
 
@@ -191,15 +308,23 @@ export class EditorApp {
 
     this.cameraCtrl.enabled = false;
     this.setStatus('Starting Play-In-Editor...');
-    const session = await factory({
-      app: this,
-      gpu: this.gpu,
-      resources: this.resources,
-      renderer: this.renderer,
-      canvas: this.dom.canvas,
-      sceneWorkspace: this.sceneWorkspace,
-      activeResourceEditor: this.activeResourceEditor,
-    });
+    let session;
+    try {
+      session = await factory({
+        app: this,
+        gpu: this.gpu,
+        resources: this.resources,
+        renderer: this.renderer,
+        canvas: this.dom.canvas,
+        sceneWorkspace: this.sceneWorkspace,
+        activeResourceEditor: this.activeResourceEditor,
+      });
+    } catch (err) {
+      this.cameraCtrl.enabled = true;
+      this.setStatus(`PIE failed: ${err.message}`);
+      console.error('[EditorApp] startPlay failed:', err);
+      return;
+    }
     if (!session) {
       this.cameraCtrl.enabled = true;
       this.setStatus('PIE cancelled');
@@ -381,19 +506,30 @@ export class EditorApp {
 
     const aspect = this.gpu.width / Math.max(1, this.gpu.height);
 
+    const tUpdateStart = performance.now();
     if (this.pieSession) {
       this.pieSession.update(timeSec, deltaSec, aspect);
       const view = this.pieSession.getFrameView();
+      const tRenderStart = performance.now();
       if (view?.scene && view?.cameras?.length > 0) {
         this.renderer.beginFrame(timeSec, deltaSec, this.frameId);
         this.renderer.render(view.scene, view.cameras, view.options || {});
       }
+      const tRenderEnd = performance.now();
+      this._cpuUpdateAccumMs += tRenderStart - tUpdateStart;
+      this._cpuRenderAccumMs += tRenderEnd - tRenderStart;
+      this._cpuFrames++;
     } else if (this.sceneWorkspace?.scene) {
       this.sceneWorkspace.update(deltaSec);
       this.activeResourceEditor?.update(deltaSec);
       const cam = this.cameraCtrl.update(aspect, deltaSec);
+      const tRenderStart = performance.now();
       this.renderer.beginFrame(timeSec, deltaSec, this.frameId);
       this.renderer.render(this.sceneWorkspace.scene, [cam]);
+      const tRenderEnd = performance.now();
+      this._cpuUpdateAccumMs += tRenderStart - tUpdateStart;
+      this._cpuRenderAccumMs += tRenderEnd - tRenderStart;
+      this._cpuFrames++;
     }
 
     this.frameId++;
@@ -402,9 +538,24 @@ export class EditorApp {
       this.currentFps = Math.round((this.fpsFrames * 1000) / (now - this.lastFpsTime));
       this.fpsFrames = 0;
       this.lastFpsTime = now;
-      if (this.dom.statusEl) {
-        this.dom.statusEl.textContent = `${this._statusMessage} | FPS: ${this.currentFps}`;
-      }
+
+      const frames = Math.max(1, this._cpuFrames);
+      const cpuUpdate = this._cpuUpdateAccumMs / frames;
+      const cpuRender = this._cpuRenderAccumMs / frames;
+      this._cpuUpdateAccumMs = 0;
+      this._cpuRenderAccumMs = 0;
+      this._cpuFrames = 0;
+
+      const snap = this.renderer?.profiler?.snapshot();
+      this._perfSummary = {
+        cpuTotal: cpuUpdate + cpuRender,
+        cpuUpdate,
+        cpuRender,
+        gpuSupported: !!snap?.supported,
+        gpuSpan: snap?.stats?.['GPU span']?.avg ?? null,
+        gpuModules: snap?.supported ? this._summarizeGpuModules(snap) : [],
+      };
+      this._renderStatus();
     }
 
     this.rafId = requestAnimationFrame(this._tick);

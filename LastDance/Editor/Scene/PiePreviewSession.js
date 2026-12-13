@@ -105,29 +105,53 @@ export async function createEditorPieSession(host) {
 
   await renderer.warmUpScene(pieScene);
 
-  const mode = host.playMode === FrameworkMode.NET_CLIENT
+  const app = host.app || host;
+  const mode = app.playMode === FrameworkMode.NET_CLIENT
     ? FrameworkMode.NET_CLIENT
     : FrameworkMode.STANDALONE;
-  const framework = await createFramework(mode, {
-    canvas: host.dom?.canvas,
-    clientType: ClientType.PIE,
-    spawnPos,
-    onStatusChange: (text) => host.setStatus?.(`PIE | ${text}`),
-  });
 
-  await framework.init();
-  await framework.attachScene({
-    scene: pieScene,
-    gpu,
-    physics: { crashcat, world, sync, objMoving, objStatic },
-    staticBodies,
-    playerNodeId,
-    playerAnim,
-    idleClip,
-    runClip,
-    spawnPos,
-    netSyncNodes: [],
-  });
+  let startedLocalServer = false;
+  let serverUrl;
+  if (mode === FrameworkMode.NET_CLIENT && typeof window !== 'undefined' && window.electronAPI?.startBattleServer) {
+    app.setStatus?.('Starting local Battle Server...');
+    const res = await window.electronAPI.startBattleServer();
+    startedLocalServer = Boolean(res?.started);
+    serverUrl = res?.url;
+  }
+
+  let framework;
+  try {
+    framework = await createFramework(mode, {
+      canvas: host.canvas || app.dom?.canvas,
+      clientType: ClientType.PIE,
+      spawnPos,
+      ...(serverUrl ? { serverUrl } : {}),
+      onStatusChange: (text) => app.setStatus?.(`PIE | ${text}`),
+    });
+
+    await framework.init();
+    await framework.attachScene({
+      scene: pieScene,
+      gpu,
+      physics: { crashcat, world, sync, objMoving, objStatic },
+      staticBodies,
+      playerNodeId,
+      playerAnim,
+      idleClip,
+      runClip,
+      spawnPos,
+      netSyncNodes: [],
+    });
+  } catch (err) {
+    framework?.dispose?.();
+    playerAnim?.dispose();
+    sync.clear();
+    pieScene.dispose();
+    if (startedLocalServer) {
+      await window.electronAPI?.stopBattleServer?.();
+    }
+    throw err;
+  }
 
   return {
     framework,
@@ -137,11 +161,14 @@ export async function createEditorPieSession(host) {
     getFrameView() {
       return { scene: pieScene, cameras: [framework.camera] };
     },
-    dispose() {
+    async dispose() {
       framework.dispose();
       playerAnim?.dispose();
       sync.clear();
       pieScene.dispose();
+      if (startedLocalServer) {
+        await window.electronAPI?.stopBattleServer?.();
+      }
     },
   };
 }

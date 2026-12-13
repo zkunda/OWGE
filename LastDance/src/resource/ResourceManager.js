@@ -11,6 +11,7 @@ import { ManifestManager } from './ManifestManager.js';
 import { TextureStore } from './TextureStore.js';
 import { MeshAndGLBLoader, createBoxMesh, createSphereMesh, createCylinderMesh } from './MeshAndGLBLoader.js';
 import { AnimationResourceStore, ClipPoseArenaAllocator } from './AnimationResourceStore.js';
+import { loadAnimSMFromVFS } from '../anim/AnimSMLoader.js';
 import {
   MaterialStore,
   DEFAULT_PBR_SHADER_PATH,
@@ -64,6 +65,7 @@ export class ResourceManager {
     this._pendingShaderLoads = new Map();
     this._pendingMaterialLoads = new Map();
     this._pendingAnimGlbLoads = new Map();
+    this._pendingAnimSMLoads = new Map();
     this._pendingDestroyResources = [];
 
     this.skeletonSlabAllocator = new PagedSlabAllocator(2);
@@ -75,6 +77,11 @@ export class ResourceManager {
     this._clipPosesCapacity = 0;
     this.sharedClipMetaBuffer = null;
     this._clipMetaCapacity = 0;
+    this.sharedBoneMaskBuffer = null;
+    this._boneMaskCpuMirror = null;
+    this._boneMaskCursor = 0;
+    this._boneMaskCache = new Map();
+    this._animSMCache = new Map();
     this.gpuClipBufferVersion = 0;
 
     this.materialDirtyVersion = 0;
@@ -105,6 +112,7 @@ export class ResourceManager {
     this._animStore.ensureSkeletonBuffer(this.skeletonSlabAllocator.totalCapacityBones);
     this._animStore.ensureClipPosesBuffer(this.clipPoseArena.totalCapacityPoses);
     this._animStore.ensureClipMetaBuffer(64);
+    this._animStore.ensureBoneMaskBuffer(64);
   }
 
   async mountElectronLocalFS({ priority = 1000, bridge = globalThis.lastdanceFS } = {}) {
@@ -164,6 +172,37 @@ export class ResourceManager {
   loadAnimationGLB(logicalPath, targetGlbAsset = null, opts) { return this._animStore.loadAnimationGLB(logicalPath, targetGlbAsset, opts); }
   retainAnimationClip(clipOrId) { return this._animStore.retainAnimationClip(clipOrId); }
   releaseAnimationClip(clipOrId, force = false) { return this._animStore.releaseAnimationClip(clipOrId, force); }
+  registerBoneMask(skeleton, maskDef) { return this._animStore.registerBoneMask(skeleton, maskDef); }
+
+  /**
+   * 从 VFS / Pak 零改码加载 `*.animSM.js` 动画状态机蓝图类
+   * @param {string} logicalPath
+   * @param {{ forceReload?: boolean }} [opts]
+   */
+  async loadAnimSM(logicalPath, { forceReload = false } = {}) {
+    if (!forceReload && this._animSMCache.has(logicalPath)) {
+      return this._animSMCache.get(logicalPath);
+    }
+    if (!forceReload && this._pendingAnimSMLoads.has(logicalPath)) {
+      return this._pendingAnimSMLoads.get(logicalPath);
+    }
+    const task = (async () => {
+      const BlueprintClass = await loadAnimSMFromVFS(this.vfs, logicalPath);
+      this._animSMCache.set(logicalPath, BlueprintClass);
+      return BlueprintClass;
+    })();
+    this._pendingAnimSMLoads.set(logicalPath, task);
+    try {
+      return await task;
+    } finally {
+      this._pendingAnimSMLoads.delete(logicalPath);
+    }
+  }
+
+  async reloadAnimSM(logicalPath) {
+    this._animSMCache.delete(logicalPath);
+    return this.loadAnimSM(logicalPath, { forceReload: true });
+  }
 
   // --- 材质与着色器（委托 MaterialStore） ---
   createMaterial(opts) { return this._materialStore.createMaterial(opts); }
@@ -206,6 +245,7 @@ export class ResourceManager {
     this.sharedSkeletonBuffer?.destroy();
     this.sharedClipPosesBuffer?.destroy();
     this.sharedClipMetaBuffer?.destroy();
+    this.sharedBoneMaskBuffer?.destroy();
     for (const mat of this.materials) {
       if (!mat) continue;
       mat.uniformBuffer?.destroy();

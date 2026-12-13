@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta
     http-equiv="Content-Security-Policy"
-    content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https: http: ws: wss: blob: data:;"
+    content="default-src 'self'; script-src 'self' 'unsafe-inline' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self' https: http: ws: wss: blob: data:;"
   />
   <title>LastDance Editor</title>
   <link rel="stylesheet" href="./editor.css" />
@@ -45,6 +45,7 @@
     import { SceneWorkspace } from './Scene/SceneWorkspace.js';
     import { createEditorPieSession } from './Scene/PiePreviewSession.js';
     import { AnimationResourceEditor } from './Animation/AnimationResourceEditor.js';
+    import { AnimSMResourceEditor } from './AnimSM/AnimSMResourceEditor.js';
     import { PrefabResourceEditor } from './Prefab/PrefabResourceEditor.js';
 
     const app = new EditorApp({
@@ -73,6 +74,7 @@
       const sceneWorkspace = new SceneWorkspace(app);
       app.setSceneWorkspace(sceneWorkspace);
       app.registerResourceEditor(new AnimationResourceEditor(app));
+      app.registerResourceEditor(new AnimSMResourceEditor(app));
       app.registerResourceEditor(new PrefabResourceEditor(app));
       app.setPieFactory(createEditorPieSession);
 

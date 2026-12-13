@@ -667,7 +667,7 @@ export class Scene {
    * @param {number} viewCount
    * @param {number} deltaSec
    */
-  encodeUpdate(encoder, engineGroup0, viewCount, deltaSec) {
+  encodeUpdate(encoder, engineGroup0, viewCount, deltaSec, profiler = null) {
     const { device } = this.gpu;
     const sceneDt = this.paused ? 0.0 : deltaSec * this.timeScale;
     this.sceneTime += sceneDt;
@@ -798,7 +798,7 @@ export class Scene {
         patchCount * NodePatchSchema.byteSize
       );
 
-      const patchPass = encoder.beginComputePass({ label: `${this.name}_PatchNodesPass` });
+      const patchPass = encoder.beginComputePass({ timestampWrites: profiler?.timestamp('Node patch'), label: `${this.name}_PatchNodesPass` });
       patchPass.setPipeline(this.pipelines.patchPipeline);
       patchPass.setBindGroup(0, this.patchBindGroup);
       patchPass.dispatchWorkgroups(Math.ceil(patchCount / 64));
@@ -806,14 +806,14 @@ export class Scene {
     }
 
     // GPU 骨骼动画采样 + 层级 FK（位于 TransformUpdate 之前，以同步 BoneSocket 挂点）
-    this.animations?.encodeCompute(encoder, sceneDt);
+    this.animations?.encodeCompute(encoder, sceneDt, profiler);
 
     const maxDepth = this.dispatchTable.maxDepth;
     for (let level = 0; level <= maxDepth; level++) {
       const pageCount = this.dispatchTable.levelCounts[level];
       if (pageCount === 0) continue;
 
-      const pass = encoder.beginComputePass({ label: `${this.name}_TransformLevel_${level}` });
+      const pass = encoder.beginComputePass({ timestampWrites: profiler?.timestamp('Transform'), label: `${this.name}_TransformLevel_${level}` });
       pass.setPipeline(this.pipelines.transformPipeline);
       pass.setBindGroup(0, engineGroup0);
       pass.setBindGroup(1, this.computeGroup1);

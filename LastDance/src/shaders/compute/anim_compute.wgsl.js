@@ -43,6 +43,7 @@ struct AnimSampleParams {
 @group(0) @binding(3) var<storage, read> clipPoses : array<LocalBonePose>;
 @group(0) @binding(4) var<storage, read> skeletonBones : array<SkeletonBoneMeta>;
 @group(0) @binding(5) var<storage, read_write> localBonePoses : array<LocalBonePose>;
+@group(0) @binding(6) var<storage, read> boneMasks : array<f32>;
 
 fn engine_nlerpQuat(a : vec4f, bIn : vec4f, t : f32) -> vec4f {
     var b = bIn;
@@ -109,33 +110,88 @@ fn cs_anim_sample(
     }
 
     var pose : LocalBonePose;
-    if (inst.clipAId != ENGINE_INVALID_ID) {
-        pose = engine_sampleClipPose(inst.clipAId, inst.clipATime, boneIdx);
-    } else {
+    let baseCount = inst.baseClipCount;
+    if (baseCount == 0u || inst.clipIds.x == ENGINE_INVALID_ID) {
         let boneMeta = skeletonBones[inst.skeletonOffset + boneIdx];
         pose.pos = boneMeta.restPos;
         pose.pad0 = 0.0;
         pose.rot = boneMeta.restRot;
         pose.scale = boneMeta.restScale;
         pose.pad1 = 0.0;
+    } else if (baseCount == 1u) {
+        // 稳态单 Clip 快速路径：零混合开销
+        pose = engine_sampleClipPose(inst.clipIds.x, inst.clipTimes.x, boneIdx);
+    } else if (baseCount == 2u) {
+        // 双路混合快速路径（普通过渡 / 1D BlendSpace）
+        pose = engine_sampleClipPose(inst.clipIds.x, inst.clipTimes.x, boneIdx);
+        let w1 = clamp(inst.clipWeights.y, 0.0, 1.0);
+        if (inst.clipIds.y != ENGINE_INVALID_ID && w1 > 1e-4) {
+            let wSum = max(inst.clipWeights.x + w1, 1e-6);
+            let alpha = clamp(w1 / wSum, 0.0, 1.0);
+            let poseB = engine_sampleClipPose(inst.clipIds.y, inst.clipTimes.y, boneIdx);
+            pose.pos = mix(pose.pos, poseB.pos, alpha);
+            pose.rot = engine_nlerpQuat(pose.rot, poseB.rot, alpha);
+            pose.scale = mix(pose.scale, poseB.scale, alpha);
+        }
+    } else {
+        // 3~4 路按需混合路径（BlendSpace 过渡 / 多路打断）
+        let p0 = engine_sampleClipPose(inst.clipIds.x, inst.clipTimes.x, boneIdx);
+        var w0 = max(inst.clipWeights.x, 0.0);
+        var accPos = p0.pos * w0;
+        var accRot = p0.rot * w0;
+        var accScale = p0.scale * w0;
+        var accW = w0;
+        let refRot = p0.rot;
+
+        if (inst.clipIds.y != ENGINE_INVALID_ID && inst.clipWeights.y > 1e-4) {
+            let p1 = engine_sampleClipPose(inst.clipIds.y, inst.clipTimes.y, boneIdx);
+            let w1 = inst.clipWeights.y;
+            let q1 = select(p1.rot, -p1.rot, dot(refRot, p1.rot) < 0.0);
+            accPos += p1.pos * w1;
+            accRot += q1 * w1;
+            accScale += p1.scale * w1;
+            accW += w1;
+        }
+        if (baseCount >= 3u && inst.clipIds.z != ENGINE_INVALID_ID && inst.clipWeights.z > 1e-4) {
+            let p2 = engine_sampleClipPose(inst.clipIds.z, inst.clipTimes.z, boneIdx);
+            let w2 = inst.clipWeights.z;
+            let q2 = select(p2.rot, -p2.rot, dot(refRot, p2.rot) < 0.0);
+            accPos += p2.pos * w2;
+            accRot += q2 * w2;
+            accScale += p2.scale * w2;
+            accW += w2;
+        }
+        if (baseCount >= 4u && inst.clipIds.w != ENGINE_INVALID_ID && inst.clipWeights.w > 1e-4) {
+            let p3 = engine_sampleClipPose(inst.clipIds.w, inst.clipTimes.w, boneIdx);
+            let w3 = inst.clipWeights.w;
+            let q3 = select(p3.rot, -p3.rot, dot(refRot, p3.rot) < 0.0);
+            accPos += p3.pos * w3;
+            accRot += q3 * w3;
+            accScale += p3.scale * w3;
+            accW += w3;
+        }
+
+        let invW = 1.0 / max(accW, 1e-6);
+        let qLen = length(accRot);
+        pose.pos = accPos * invW;
+        pose.pad0 = 0.0;
+        pose.rot = select(vec4f(0.0, 0.0, 0.0, 1.0), accRot / qLen, qLen > 1e-6);
+        pose.scale = accScale * invW;
+        pose.pad1 = 0.0;
     }
 
-    // 主通道 A -> B 动作淡入淡出混合
-    if (inst.clipBId != ENGINE_INVALID_ID && inst.blendWeight > 1e-4) {
-        let w = clamp(inst.blendWeight, 0.0, 1.0);
-        let poseB = engine_sampleClipPose(inst.clipBId, inst.clipBTime, boneIdx);
-        pose.pos = mix(pose.pos, poseB.pos, w);
-        pose.rot = engine_nlerpQuat(pose.rot, poseB.rot, w);
-        pose.scale = mix(pose.scale, poseB.scale, w);
-    }
-
-    // 叠加层动作混合（如上半身独立动作）
+    // 叠加层动作混合（支持 0/1 骨骼遮罩，被遮罩骨骼跳过 Layer 采样）
     if (inst.layerClipId != ENGINE_INVALID_ID && inst.layerWeight > 1e-4) {
-        let lw = clamp(inst.layerWeight, 0.0, 1.0);
-        let poseL = engine_sampleClipPose(inst.layerClipId, inst.layerTime, boneIdx);
-        pose.pos = mix(pose.pos, poseL.pos, lw);
-        pose.rot = engine_nlerpQuat(pose.rot, poseL.rot, lw);
-        pose.scale = mix(pose.scale, poseL.scale, lw);
+        var lw = clamp(inst.layerWeight, 0.0, 1.0);
+        if (inst.layerMaskOffset != ENGINE_INVALID_ID) {
+            lw = lw * clamp(boneMasks[inst.layerMaskOffset + boneIdx], 0.0, 1.0);
+        }
+        if (lw > 1e-4) {
+            let poseL = engine_sampleClipPose(inst.layerClipId, inst.layerTime, boneIdx);
+            pose.pos = mix(pose.pos, poseL.pos, lw);
+            pose.rot = engine_nlerpQuat(pose.rot, poseL.rot, lw);
+            pose.scale = mix(pose.scale, poseL.scale, lw);
+        }
     }
 
     localBonePoses[inst.skinOffset + boneIdx] = pose;

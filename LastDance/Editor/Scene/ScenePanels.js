@@ -162,6 +162,9 @@ function renderObjectPropertyTab(container, workspace) {
     container.appendChild(createButton('Edit Animation & Root Motion', () => {
       workspace.app.openResourceEditor('animation', { targetObject: obj });
     }, { variant: 'accent' }));
+    container.appendChild(createButton('Debug AnimSM (Callstack)', () => {
+      workspace.app.openResourceEditor('animsm', { targetObject: obj });
+    }));
   }
 
   if (obj.type === 'prefab') {

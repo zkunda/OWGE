@@ -17,6 +17,7 @@ export class GPUContext {
     this.context = context;
     this.presentationFormat = presentationFormat;
     this.supportsIndirectFirstInstance = device.features.has('indirect-first-instance');
+    this.supportsTimestampQuery = device.features.has('timestamp-query');
     this.supportsASTC = device.features.has('texture-compression-astc');
     this.firstError = null;
     this.lastError = null;
@@ -54,6 +55,9 @@ export class GPUContext {
     }
 
     const requiredFeatures = [];
+    if (adapter.features.has('timestamp-query')) {
+      requiredFeatures.push('timestamp-query');
+    }
     if (adapter.features.has('indirect-first-instance')) {
       requiredFeatures.push('indirect-first-instance');
     }

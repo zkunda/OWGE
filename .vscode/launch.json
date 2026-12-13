@@ -12,8 +12,8 @@
       "stopAll": true
     },
     {
-      "name": "Server + LastDance Editor (Main + renderer)",
-      "configurations": ["Battle Server", "Main (LastDance Editor - NetArena)", "Renderer"],
+      "name": "LastDance Editor - NetArena (Main + renderer)",
+      "configurations": ["Main (LastDance Editor - NetArena)", "Renderer"],
       "stopAll": true
     },
     {

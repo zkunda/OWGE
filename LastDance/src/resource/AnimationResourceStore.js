@@ -923,6 +923,93 @@ export class AnimationResourceStore {
     }
   }
 
+  ensureBoneMaskBuffer(capacityFloats = 64) {
+    const rm = this.rm;
+    const cap = Math.max(64, capacityFloats);
+    if (rm.sharedBoneMaskBuffer && rm._boneMaskCpuMirror && rm._boneMaskCpuMirror.length >= cap) {
+      return;
+    }
+    const nextCap = Math.max(cap, (rm._boneMaskCpuMirror?.length || 64) * 2);
+    const nextMirror = new Float32Array(nextCap);
+    nextMirror.fill(1.0);
+    if (rm._boneMaskCpuMirror) {
+      nextMirror.set(rm._boneMaskCpuMirror);
+    }
+    rm._boneMaskCpuMirror = nextMirror;
+
+    if (rm.sharedBoneMaskBuffer) {
+      rm._pendingDestroyResources.push(rm.sharedBoneMaskBuffer);
+    }
+    const storageFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.STORAGE ? GPUBufferUsage.STORAGE : 128;
+    const copyDstFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.COPY_DST ? GPUBufferUsage.COPY_DST : 8;
+    rm.sharedBoneMaskBuffer = rm.gpu.device.createBuffer({
+      label: 'SharedBoneMaskBuffer',
+      size: nextCap * 4,
+      usage: storageFlag | copyDstFlag,
+    });
+    rm.gpu.device.queue.writeBuffer(rm.sharedBoneMaskBuffer, 0, nextMirror);
+    rm.gpuClipBufferVersion++;
+  }
+
+  /**
+   * 为骨架注册 0/1 骨骼遮罩（拓扑序线性扫描，支持 rootBone + includeChildren）。
+   * 相同 (skeleton, rootBone, includeChildren) 自动去重复用显存偏移。
+   * @param {object} skeleton
+   * @param {{ rootBone: string | number, includeChildren?: boolean }} maskDef
+   */
+  registerBoneMask(skeleton, { rootBone, includeChildren = true } = {}) {
+    const rm = this.rm;
+    if (!skeleton || !skeleton.boneCount) {
+      throw new Error('[AnimationResourceStore] registerBoneMask requires a valid skeleton.');
+    }
+    const rootIndex = typeof rootBone === 'number'
+      ? (rootBone | 0)
+      : (skeleton.jointNameMap?.get(rootBone) ?? -1);
+    if (rootIndex < 0 || rootIndex >= skeleton.boneCount) {
+      throw new Error(`[AnimationResourceStore] BoneMask rootBone "${rootBone}" not found in skeleton.`);
+    }
+
+    const cacheKey = `${skeleton.skeletonOffset ?? skeleton.skeletonId ?? 0}:${rootIndex}:${includeChildren ? 1 : 0}`;
+    const cached = rm._boneMaskCache.get(cacheKey);
+    if (cached) return cached;
+
+    const boneCount = skeleton.boneCount;
+    const alignedCount = Math.ceil(boneCount / 16) * 16;
+    const weights = new Float32Array(alignedCount);
+    const parentIndices = skeleton.parentIndices;
+    weights[rootIndex] = 1.0;
+
+    if (includeChildren && parentIndices) {
+      // 骨架已按拓扑排序（parentIndex < boneIndex），一次顺序扫描即可标记全部子孙骨骼
+      for (let b = rootIndex + 1; b < boneCount; b++) {
+        const p = parentIndices[b];
+        if (p !== undefined && p !== INVALID_ID && p >= 0 && weights[p] > 0.5) {
+          weights[b] = 1.0;
+        }
+      }
+    }
+
+    const offset = rm._boneMaskCursor;
+    rm._boneMaskCursor += alignedCount;
+    this.ensureBoneMaskBuffer(rm._boneMaskCursor);
+    rm._boneMaskCpuMirror.set(weights, offset);
+    if (rm.sharedBoneMaskBuffer) {
+      rm.gpu.device.queue.writeBuffer(rm.sharedBoneMaskBuffer, offset * 4, weights);
+    }
+
+    const entry = {
+      offset,
+      boneCount,
+      alignedCount,
+      rootBone,
+      rootIndex,
+      includeChildren: !!includeChildren,
+      weights,
+    };
+    rm._boneMaskCache.set(cacheKey, entry);
+    return entry;
+  }
+
   retainAnimationClip(clipOrId) {
     const clip = typeof clipOrId === 'number' ? this.rm.animationClips[clipOrId] : clipOrId;
     if (clip && !clip.disposed) clip.refCount++;

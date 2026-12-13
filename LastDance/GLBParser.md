@@ -61,6 +61,40 @@
 - `nodes[]` 保留每个节点的局部 TRS、`parentIndex`、`meshIndex`、`skinIndex` 与 `children`；
 - `animations[]` 提取每条动画的 `name`、`duration` 及所有 `channels`（`targetNode`、`path`、`interpolation`、`times`、`values`），供后续 GPU 动画烘焙管线消费。
 
+### 3.5 自定义扩展数据（`extras`）
+`GLBParser` 原样透传 glTF 根级 `json.extras` 以及每条动画的 `animations[].extras`，供引擎资产管线消费：
+
+1. **根级 `json.extras.externalAnimations`（外部拆分动画包索引）**
+   用于将大型角色的上百/上千条动画按分组拆分到独立动画 `.glb` 文件中（主 `.glb` 只留网格、材质、骨架与轻量索引），实现按需懒加载：
+   ```json
+   {
+     "externalAnimations": {
+       "files": [
+         "Animations/Wait.glb",
+         "Animations/Move.glb",
+         "Animations/Sword.glb"
+       ],
+       "clips": {
+         "Wait": [0, 0, 1.5],
+         "Move_Dash": [1, 0, 0.72],
+         "Sword_Attack_Horizontal1_From_L": [2, 4, 0.65]
+       }
+     }
+   }
+   ```
+   - **`files: string[]`**：外部动画 `.glb` 文件列表；支持相对主 `.glb` 所在目录的相对路径（如 `"Animations/Move.glb"`），也支持以 `/` 开头的 VFS 绝对路径。
+   - **`clips: Record<string, [fileIndex, animIndex, duration?]>`**：以动作名为键的紧凑映射表：
+     - `tuple[0]`（`fileIndex`）：对应 `files[]` 的数组下标；
+     - `tuple[1]`（`animIndex`）：该动作在目标外部 `.glb` 的 `animations[]` 中的下标；
+     - `tuple[2]`（`duration`，可选）：动作时长（秒），用于未加载外部文件前的目录展示与估算。
+   - **加载与合并机制**：
+     - [MeshAndGLBLoader.loadGLB](./src/resource/MeshAndGLBLoader.js) 解析主 `.glb` 时将 `files` 统一归一化为 VFS 路径，产出 `glbAsset.externalAnimations`（`{ files, clips: Map }`），并将全部外部动作名并入 `glbAsset.allAnimationNames` 与 `glbAsset.hasAnimation(name)`；
+     - 外部动画 `.glb` 仅包含骨架节点名与 `animations[]`（不含重复网格与纹理），通过 [AnimationResourceStore.loadAnimationGLB](./src/resource/AnimationResourceStore.js) **按骨骼名匹配**重映射到主 `.glb` 骨架（不要求节点下标一致）；
+     - 业务调用 `ensureGLBAnimationClipAsync`、`GPUAnimInstance.setClipAsync` 或 `AnimSM.playMontageAsync` 时，若目标动作尚未载入，引擎按 `clips.get(name).path` 自动按需加载对应分组 `.glb`（自带并发去重与已加载路径缓存），合并进 `glbAsset.animations` 后即时烘焙上传 GPU。
+
+2. **单动画 `animations[].extras.rootMotion`（Root Motion 元数据）**
+   记录单条动画的根骨骼位移剥离策略（`enabled`、`mode`、`rootBone`、`useGravity`），由编辑器 [AnimationResourceEditor](./Editor/Animation/AnimationResourceEditor.js) 通过 `patchAnimationExtrasGLB` 无损写回，详见 [AnimationSystem.md](./AnimationSystem.md) 第 4 节。
+
 ---
 
 ## 4. `ResourceManager.loadGLB()` 运行时接入

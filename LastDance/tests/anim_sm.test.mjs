@@ -1,0 +1,327 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+globalThis.GPUShaderStage ??= { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 };
+globalThis.GPUBufferUsage ??= { VERTEX: 32, INDEX: 16, UNIFORM: 64, STORAGE: 128, COPY_DST: 8, COPY_SRC: 4 };
+globalThis.GPUTextureUsage ??= { TEXTURE_BINDING: 4, COPY_DST: 2 };
+
+import { VirtualFileSystem, MemoryFileSystem } from '../src/resource/VirtualFileSystem.js';
+import { ResourceManager } from '../src/resource/ResourceManager.js';
+import { Scene } from '../src/scene/Scene.js';
+import { INVALID_ID } from '../src/scene/LevelPageAllocator.js';
+import { AnimSM } from '../src/anim/AnimSM.js';
+import { loadAnimSMFromVFS } from '../src/anim/AnimSMLoader.js';
+import { validateAnimSM } from '../src/anim/AnimSMValidator.js';
+import { exportClipCatalog } from '../src/anim/ClipCatalog.js';
+
+function createMockGPU() {
+  const device = {
+    features: new Set(['indirect-first-instance']),
+    createBindGroupLayout: (desc) => ({ ...desc }),
+    createPipelineLayout: (desc) => ({ ...desc }),
+    createShaderModule: (desc) => ({ ...desc }),
+    createComputePipeline: (desc) => ({ ...desc, getBindGroupLayout: () => ({}) }),
+    createSampler: (desc) => ({ ...desc }),
+    createTexture: (desc) => ({ ...desc, createView: () => ({}), destroy: () => {} }),
+    createBuffer: (desc) => ({ ...desc, destroy: () => {} }),
+    createBindGroup: (desc) => ({ ...desc }),
+    createCommandEncoder: () => ({ copyBufferToBuffer: () => {}, finish: () => ({}) }),
+    queue: {
+      writeTexture: () => {},
+      writeBuffer: () => {},
+      submit: () => {},
+      onSubmittedWorkDone: () => Promise.resolve(),
+    },
+  };
+
+  return {
+    device,
+    supportsASTC: false,
+    supportsIndirectFirstInstance: true,
+    createShaderModule: async (label, code) => ({ label, code }),
+    trackValidation: (_label, fn) => fn(),
+  };
+}
+
+function makeTestClip(clipId, duration, { loop = true, rmSpeedZ = 0 } = {}) {
+  const sampleRate = 30;
+  const frameCount = Math.max(2, Math.round(duration * sampleRate) + 1);
+  const pos = new Float32Array(frameCount * 3);
+  const rot = new Float32Array(frameCount * 4);
+  for (let f = 0; f < frameCount; f++) {
+    pos[f * 3 + 2] = (f / (frameCount - 1)) * duration * rmSpeedZ;
+    rot[f * 4 + 3] = 1;
+  }
+  return {
+    clipId,
+    duration,
+    sampleRate,
+    loop,
+    rootMotionTrack: rmSpeedZ !== 0
+      ? {
+          mode: 'XZ_ONLY',
+          useGravity: true,
+          duration,
+          sampleRate,
+          frameCount,
+          pos,
+          rot,
+        }
+      : null,
+  };
+}
+
+const SAMPLE_ANIM_SM_SOURCE = `
+export default class PlayerChildAnimSM {
+  static meta = {
+    skeleton: '/Player_Child/Player_Child.glb',
+    boneMasks: {
+      upperBody: { rootBone: 'Spine', includeChildren: true },
+    },
+  };
+
+  params = {
+    speed:      { type: 'float', value: 0, min: 0, max: 8 },
+    isGrounded: { type: 'bool', value: true },
+    jump:       { type: 'trigger' },
+    attack:     { type: 'trigger' },
+    isDrinking: { type: 'bool', value: false },
+  };
+
+  entry = 'locomotion';
+
+  states = {
+    locomotion: {
+      type: 'blend1d',
+      param: 'speed',
+      samples: [[0.0, 'Wait_Normal'], [2.0, 'Walk_Fwd'], [5.5, 'Run_Fwd']],
+      speed: 'calcMoveSpeed',
+      tags: ['ground'],
+    },
+    jump_start: { clip: 'Jump_Up', loop: false, tags: ['air'], onEnter: 'onJumpEnter' },
+    fall:       { clip: 'Fall_Loop', loop: true, tags: ['air'] },
+    attack_1:   { clip: 'Slash_01', loop: false, tags: ['combat', 'ground'] },
+  };
+
+  notifies = {
+    Slash_01: [
+      { at: 0.25, call: 'onHitboxOn' },
+      { at: 0.5, call: 'onHitboxOff' },
+    ],
+  };
+
+  constructor({ Cond, Blend, Sync, sm }) {
+    this.sm = sm;
+    this.transitions = [
+      { fromTag: 'ground', to: 'jump_start', priority: 10, when: Cond.triggered('jump'), duration: 0.1, curve: Blend.easeOutCubic },
+      { fromTag: 'ground', to: 'attack_1', priority: 5, when: Cond.triggered('attack'), duration: 0.1, curve: Blend.linear },
+      { from: 'jump_start', to: 'fall', when: Cond.exitTime(0.8), duration: 0.15, curve: Blend.smoothstep },
+      { fromTag: 'air', to: 'locomotion', when: Cond.isTrue('isGrounded'), duration: 0.12, sync: Sync.normalized },
+      { from: 'attack_1', to: 'locomotion', when: 'canCancelAttack', duration: 0.15, curve: 'attackCancelCurve' },
+    ];
+    this.layers = [
+      { name: 'upper_drink', mask: 'upperBody', clip: 'Drink_Potion', weight: Blend.dampBool('isDrinking', 0.1, 0.1) },
+    ];
+  }
+
+  pullInputs(source, dt, sm) {
+    if (!source) return;
+    sm.set('speed', source.horizontalSpeed ?? 0);
+    sm.set('isGrounded', !!source.isGrounded);
+    if (source.jumpPressed) {
+      source.jumpPressed = false;
+      sm.trigger('jump');
+    }
+    if (source.attackPressed) {
+      source.attackPressed = false;
+      sm.trigger('attack');
+    }
+  }
+
+  calcMoveSpeed() {
+    const spd = this.sm.get('speed');
+    return spd > 5.5 ? spd / 5.5 : 1.0;
+  }
+
+  canCancelAttack(ctx) {
+    return ctx.normalizedTime >= 0.9 || (ctx.normalizedTime >= 0.5 && this.sm.get('speed') > 0.5);
+  }
+
+  attackCancelCurve(t) {
+    return Math.pow(t, 0.5);
+  }
+
+  onJumpEnter() { this.sm.emit('vfx_jump_dust'); }
+  onHitboxOn()  { this.sm.emit('hitbox_on'); }
+  onHitboxOff() { this.sm.emit('hitbox_off'); }
+}
+`;
+
+test('VFS zero-modification loading, Duck Typing, BlendStack, RootMotion & Callstack', async () => {
+  const vfs = new VirtualFileSystem();
+  const mem = new MemoryFileSystem('test');
+  mem.setFile('/Player_Child/PlayerChild.animSM.js', SAMPLE_ANIM_SM_SOURCE);
+  vfs.mount('/', mem);
+
+  const BlueprintClass = await loadAnimSMFromVFS(vfs, '/Player_Child/PlayerChild.animSM.js');
+  assert.equal(typeof BlueprintClass, 'function');
+
+  const gpu = createMockGPU();
+  const res = new ResourceManager(gpu, { vfs });
+  res.init();
+  const scene = new Scene(gpu, { resources: res });
+  await scene.init();
+
+  const skel = res.registerSkeleton({
+    label: 'PlayerSkel',
+    parentIndices: [INVALID_ID, 0, 1, 0],
+    restPos: new Float32Array(12),
+    restRot: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]),
+    restScale: new Float32Array(12).fill(1),
+    inverseBindMatrices: new Float32Array(64),
+    jointNames: ['Root', 'Spine', 'Hand_R', 'Leg_L'],
+  });
+  skel.nodeToJoint = new Map([[0, 0], [1, 1], [2, 2], [3, 3]]);
+
+  const clips = {
+    Wait_Normal: makeTestClip(0, 1.0, { rmSpeedZ: 0 }),
+    Walk_Fwd: makeTestClip(1, 1.0, { rmSpeedZ: 2.0 }),
+    Run_Fwd: makeTestClip(2, 1.0, { rmSpeedZ: 5.5 }),
+    Jump_Up: makeTestClip(3, 0.5, { loop: false, rmSpeedZ: 0 }),
+    Fall_Loop: makeTestClip(4, 1.0, { loop: true, rmSpeedZ: 0 }),
+    Slash_01: makeTestClip(5, 1.0, { loop: false, rmSpeedZ: 0 }),
+    Drink_Potion: makeTestClip(6, 1.0, { loop: true, rmSpeedZ: 0 }),
+  };
+
+  const slot = scene.allocSkinSlot(skel.boneCount);
+  const { GPUAnimInstance } = await import('../src/scene/GPUAnimationSystem.js');
+  const gpuInst = new GPUAnimInstance(scene.animations, {
+    skeleton: skel,
+    nodeId: scene.createNode({}),
+    skinOffset: slot.offset,
+    alignedBoneCount: slot.alignedCount,
+    ownsSkinSlot: false,
+  });
+
+  const events = [];
+  const sm = new AnimSM(BlueprintClass, gpuInst, {
+    debugEnabled: true,
+    clipResolver: (name) => clips[name] || null,
+    onEvent: (ev) => events.push(ev),
+  });
+
+  assert.equal(sm.activeStateName, 'locomotion');
+  // 校验 boneMask 仅包含 Spine(1) 与 Hand_R(2)
+  const maskOffset = sm._boneMasks.get('upperBody');
+  assert.ok(maskOffset !== INVALID_ID);
+  assert.deepEqual(Array.from(res._boneMaskCpuMirror.slice(maskOffset, maskOffset + 4)), [0, 1, 1, 0]);
+
+  // 1. 1D BlendSpace 中间速度混合 + Root Motion 同步
+  const source = { horizontalSpeed: 3.75, isGrounded: true, jumpPressed: false, attackPressed: false };
+  sm.bindSource(source);
+  const rm = sm.update(0.05);
+  assert.ok(rm.active);
+  // 3.75 在 [2.0, 5.5] 中点 -> Walk(0.5) + Run(0.5) -> avg speed = 3.75 m/s -> 0.05s = 0.1875m
+  assert.ok(Math.abs(rm.pos[2] - 0.1875) < 1e-3, `Expected ~0.1875, got ${rm.pos[2]}`);
+  assert.equal(gpuInst._baseClipCount, 2);
+
+  // 2. 触发 Attack + Notify 跨帧触发 + 参数 Diff Callstack
+  source.attackPressed = true;
+  sm.update(0.05);
+  assert.equal(sm.activeStateName, 'attack_1');
+  assert.equal(sm.get('attack'), false); // trigger 自动消费
+
+  // 中途未淡出完成就被 Jump 打断（测试 BlendStack 多路不跳变）
+  source.jumpPressed = true;
+  sm.update(0.03);
+  assert.equal(sm.activeStateName, 'jump_start');
+  assert.ok(events.includes('vfx_jump_dust'));
+  assert.ok(sm._blendStack.length >= 2);
+  assert.ok(gpuInst._baseClipCount <= 4);
+
+  // 检查 Callstack 记录与 Diff
+  const stack = sm.getCallstack();
+  assert.ok(stack.length >= 2);
+  assert.equal(stack[0].to, 'jump_start');
+  assert.equal(stack[0].from, 'attack_1');
+  assert.equal(stack[0].condition, "Cond.triggered('jump')");
+
+  // 3. 测试 Notify 触发（强制切入 attack_1 推进跨过 0.25 与 0.5）
+  sm.forceState('attack_1', 0);
+  sm.update(0.3);
+  sm.update(0.3);
+  assert.ok(events.includes('hitbox_on'));
+  assert.ok(events.includes('hitbox_off'));
+
+  // 4. 测试 Layered Montage + FullBody Montage
+  let montageEnded = false;
+  sm.playMontage('Drink_Potion', { slot: 'upperBody', mask: 'upperBody', fadeIn: 0.05, fadeOut: 0.1 });
+  sm.update(0.1);
+  assert.ok(gpuInst.layerClip === clips.Drink_Potion);
+  assert.ok(gpuInst.layerWeight > 0.9);
+  assert.equal(gpuInst.layerMaskOffset, maskOffset);
+
+  sm.playMontage('Jump_Up', {
+    slot: 'fullBody',
+    fadeIn: 0.05,
+    fadeOut: 0.1,
+    onEnd: (interrupted) => { montageEnded = !interrupted; },
+  });
+  for (let i = 0; i < 12; i++) sm.update(0.05);
+  assert.equal(montageEnded, true);
+  assert.equal(sm._fullBodyMontage, null);
+
+  // 5. 测试断点自动暂停 & HotReload 参数保留
+  let bpHit = null;
+  sm.onBreakpointHit = (entry) => { bpHit = entry; };
+  sm.setBreakpoint('fall', true);
+  sm.forceState('fall', 0);
+  assert.equal(sm.paused, true);
+  assert.equal(bpHit?.to, 'fall');
+
+  sm.set('speed', 6.2, true);
+  sm.hotReload(BlueprintClass);
+  assert.equal(sm.get('speed'), 6.2);
+  assert.equal(sm.activeStateName, 'fall');
+});
+
+test('AnimSMValidator catches invalid references and unreachable states', () => {
+  const badScript = {
+    entry: 'missing_entry',
+    states: {
+      idle: { clip: 'UnknownClip', onEnter: 'missingMethod' },
+      orphan: { clip: 'Wait_Normal' },
+    },
+    transitions: [
+      { from: 'idle', to: 'nonexistent', when: 'missingCond' },
+    ],
+  };
+
+  const res = validateAnimSM(badScript, {
+    clipNames: ['Wait_Normal'],
+  });
+  assert.equal(res.valid, false);
+  assert.ok(res.errors.some((e) => e.includes('missing_entry')));
+  assert.ok(res.errors.some((e) => e.includes('UnknownClip')));
+  assert.ok(res.errors.some((e) => e.includes('missingMethod')));
+  assert.ok(res.errors.some((e) => e.includes('nonexistent')));
+  assert.ok(res.errors.some((e) => e.includes('missingCond')));
+});
+
+test('ClipCatalog exports skeleton bones and clip metadata for AI context', () => {
+  const catalog = exportClipCatalog({
+    path: '/Player_Child/Player_Child.glb',
+    skeletons: [{ boneCount: 2, jointNames: ['Root', 'Spine'] }],
+    animations: [
+      { name: 'Wait_Normal', duration: 1.5, extras: { rootMotion: { enabled: false } } },
+      { name: 'Walk_Fwd', duration: 0.85, extras: { rootMotion: { enabled: true, mode: 'XZ_ONLY' } } },
+    ],
+    allAnimationNames: ['Wait_Normal', 'Walk_Fwd', 'Slash_01'],
+  });
+
+  assert.equal(catalog.skeletonPath, '/Player_Child/Player_Child.glb');
+  assert.deepEqual(catalog.bones, ['Root', 'Spine']);
+  assert.equal(catalog.clips.length, 3);
+  assert.equal(catalog.clips[1].rootMotion, 'XZ_ONLY');
+  assert.equal(catalog.clips[2].external, true);
+});

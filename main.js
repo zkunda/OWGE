@@ -2,6 +2,7 @@ import { app, BrowserWindow, ipcMain, Menu, MenuItem, dialog, nativeImage} from 
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'url';
+import { createBattleServer } from './server/src/index.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isLastDance = process.argv.includes('--lastdance');
@@ -78,6 +79,40 @@ async function scanVfsDirectory(dirPath, relPrefix = '', results = []) {
 }
 var mainWin = undefined;
 var reloading = true;
+let managedBattleServer = null;
+let managedBattleServerPort = 9001;
+
+async function startManagedBattleServer(options = {}) {
+  const port = Number(options.port || process.env.PORT || 9001);
+  if (managedBattleServer) {
+    return { started: false, reused: true, port: managedBattleServerPort, url: `ws://localhost:${managedBattleServerPort}` };
+  }
+  const server = createBattleServer({ ...options, port });
+  try {
+    const addr = await server.start();
+    managedBattleServer = server;
+    managedBattleServerPort = addr.port;
+    return { started: true, reused: false, port: addr.port, url: `ws://localhost:${addr.port}` };
+  } catch (err) {
+    if (err && err.code === 'EADDRINUSE') {
+      console.log(`[BattleServer] Port ${port} already in use; reusing existing server.`);
+      return { started: false, reused: true, port, url: `ws://localhost:${port}` };
+    }
+    throw err;
+  }
+}
+
+async function stopManagedBattleServer() {
+  if (!managedBattleServer) return { stopped: false };
+  const server = managedBattleServer;
+  managedBattleServer = null;
+  try {
+    await server.stop();
+  } catch (err) {
+    console.warn('[BattleServer] Error while stopping:', err);
+  }
+  return { stopped: true };
+}
 const createWindow = () => {
     const iconPath = path.join(__dirname, 'owge.png');
     const hasIcon = fs.existsSync(iconPath);
@@ -316,6 +351,15 @@ app.whenReady().then(() => {
       }
     });
 
+    // 按需启停本地 Battle Server（供 Editor PIE Net Client 模式使用）
+    ipcMain.handle('battleServer:start', async (_event, options) => {
+      return startManagedBattleServer(options);
+    });
+
+    ipcMain.handle('battleServer:stop', async () => {
+      return stopManagedBattleServer();
+    });
+
     //Menu.setApplicationMenu(menu);
     createWindow()
 
@@ -325,6 +369,10 @@ app.whenReady().then(() => {
     }
   })
 })
+
+app.on('before-quit', () => {
+  void stopManagedBattleServer();
+});
 
 app.on('window-all-closed', () => {
   if (!reloading/* && process.platform !== 'darwin'*/) {
