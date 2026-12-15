@@ -1091,12 +1091,46 @@ export class AnimSM {
 
     const stack = this._blendStack.map((e) => ({
       state: e.stateName,
+      type: e.state.type,
       weight: e.currentWeight,
       time: e.time,
       duration: e.duration,
       normalizedTime: e.duration > 1e-5 ? (e.time / e.duration) : 0,
       fadingOut: e.isFadingOut,
     }));
+
+    const stateDetails = [];
+    for (const st of this._states.values()) {
+      stateDetails.push({
+        name: st.name,
+        type: st.type,
+        loop: st.loop,
+        tags: st.tags,
+        clip: st.type === 'clip' ? st.clipName : null,
+        rootMotion: st.type === 'clip' ? (st.clip?.rootMotionTrack?.mode || 'NONE') : 'NONE',
+        param: st.type === 'blend1d' ? st.param : null,
+        samples: st.type === 'blend1d' && Array.isArray(st.samples)
+          ? st.samples.map((s) => ({
+              value: s.value,
+              clip: s.clipName,
+              rootMotion: s.clip?.rootMotionTrack?.mode || 'NONE',
+            }))
+          : null,
+      });
+    }
+
+    const activeClips = [];
+    for (let i = 0; i < this._blendPlan.baseCount; i++) {
+      const c = this._blendPlan.baseClips[i];
+      if (!c) continue;
+      activeClips.push({
+        clip: c.label || `clip_${c.clipId}`,
+        weight: this._blendPlan.baseWeights[i],
+        time: this._blendPlan.baseTimes[i],
+        duration: c.duration || 0,
+        rootMotion: c.rootMotionTrack?.mode || 'NONE',
+      });
+    }
 
     return {
       frame: this._frame,
@@ -1105,12 +1139,14 @@ export class AnimSM {
       activeState: this.activeStateName,
       gpuBaseCount: this._blendPlan.baseCount,
       stack,
+      activeClips,
       fullBodyMontage: this._fullBodyMontage
         ? {
             clip: this._fullBodyMontage.clipName,
             weight: this._fullBodyMontage.weight,
             time: this._fullBodyMontage.time,
             duration: this._fullBodyMontage.duration,
+            rootMotion: this._fullBodyMontage.clip?.rootMotionTrack?.mode || 'NONE',
           }
         : null,
       activeLayer: this._blendPlan.layerClip
@@ -1122,6 +1158,7 @@ export class AnimSM {
         : null,
       params,
       states: Array.from(this._states.keys()),
+      stateDetails,
       breakpoints: this.getBreakpoints(),
     };
   }

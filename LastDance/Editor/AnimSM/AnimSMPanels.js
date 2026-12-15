@@ -30,11 +30,16 @@ export function renderAnimSMLeftPanel(container, editor) {
 
   if (snap) {
     const bpSet = new Set(snap.breakpoints);
-    for (const sName of snap.states) {
+    const detailsList = Array.isArray(snap.stateDetails) && snap.stateDetails.length > 0
+      ? snap.stateDetails
+      : snap.states.map((name) => ({ name, type: 'clip', clip: null, samples: null, rootMotion: 'NONE' }));
+
+    for (const st of detailsList) {
+      const sName = st.name;
       const nameBtn = el('button', {
         type: 'button',
         className: 'ed-animsm-state-btn',
-        text: sName,
+        text: st.type === 'blend1d' ? `${sName}  [blend1d:${st.param || ''}]` : sName,
         title: 'Click to forceState()',
         onClick: () => {
           sm.forceState(sName, 0.12);
@@ -53,9 +58,33 @@ export function renderAnimSMLeftPanel(container, editor) {
           bpBtn.classList.toggle('is-on', next);
         },
       });
+
+      const headRow = el('div', { className: 'ed-animsm-state-head' }, nameBtn, bpBtn);
+      const metaWrap = el('div', { className: 'ed-animsm-state-meta' });
+      if (st.type === 'blend1d' && Array.isArray(st.samples)) {
+        for (const smp of st.samples) {
+          const sampleRow = el('div', { className: 'ed-animsm-sample-row' },
+            el('span', { className: 'ed-animsm-sample-val', text: String(smp.value) }),
+            el('span', { className: 'ed-animsm-sample-clip', text: smp.clip || '-' })
+          );
+          if (smp.rootMotion && smp.rootMotion !== 'NONE') {
+            sampleRow.appendChild(el('span', { className: 'ed-animsm-rm-tag', text: `RM:${smp.rootMotion}` }));
+          }
+          metaWrap.appendChild(sampleRow);
+        }
+      } else if (st.clip) {
+        const clipRow = el('div', { className: 'ed-animsm-sample-row' },
+          el('span', { className: 'ed-animsm-sample-clip', text: st.clip })
+        );
+        if (st.rootMotion && st.rootMotion !== 'NONE') {
+          clipRow.appendChild(el('span', { className: 'ed-animsm-rm-tag', text: `RM:${st.rootMotion}` }));
+        }
+        metaWrap.appendChild(clipRow);
+      }
+
       const row = el('div', {
         className: `ed-animsm-state-row${snap.activeState === sName ? ' is-active' : ''}`,
-      }, nameBtn, bpBtn);
+      }, headRow, metaWrap);
       statesWrap.appendChild(row);
       stateRows.set(sName, row);
     }
@@ -210,9 +239,18 @@ export function renderAnimSMRightPanel(container, editor) {
         const meta = `${item.time.toFixed(2)}s/${item.duration.toFixed(2)}s ${item.fadingOut ? '[Out]' : '[Act]'}`;
         stackBody.appendChild(renderBar(item.state, item.weight, meta, item.fadingOut ? 'is-out' : 'is-active'));
       }
+      if (Array.isArray(nextSnap.activeClips) && nextSnap.activeClips.length > 0) {
+        stackBody.appendChild(el('div', { className: 'ed-animsm-subhead', text: 'Active GPU Clips' }));
+        for (const c of nextSnap.activeClips) {
+          const rmBadge = c.rootMotion && c.rootMotion !== 'NONE' ? ` [RM:${c.rootMotion}]` : '';
+          const meta = `${c.time.toFixed(2)}s/${c.duration.toFixed(2)}s${rmBadge}`;
+          stackBody.appendChild(renderBar(c.clip, c.weight, meta, 'is-clip'));
+        }
+      }
       if (nextSnap.fullBodyMontage) {
         const m = nextSnap.fullBodyMontage;
-        stackBody.appendChild(renderBar(`Montage: ${m.clip}`, m.weight, `${m.time.toFixed(2)}s/${m.duration.toFixed(2)}s`, 'is-montage'));
+        const rmBadge = m.rootMotion && m.rootMotion !== 'NONE' ? ` [RM:${m.rootMotion}]` : '';
+        stackBody.appendChild(renderBar(`Montage: ${m.clip}`, m.weight, `${m.time.toFixed(2)}s/${m.duration.toFixed(2)}s${rmBadge}`, 'is-montage'));
       }
       if (nextSnap.activeLayer) {
         const l = nextSnap.activeLayer;

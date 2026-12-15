@@ -24,7 +24,7 @@ export default class PlayerChildAnimSM {
       param: 'speed',
       samples: [
         [0.0, 'Wait'],
-        [4.5, 'Move_Dash'],
+        [4.5, 'Move_Run'],
       ],
       speed: 'calcMoveSpeed',
       tags: ['ground'],

@@ -839,8 +839,31 @@ input[type="number"].ed-input {
 /* === AnimSM Debugger & Callstack === */
 .ed-animsm-state-list { display: flex; flex-direction: column; gap: 3px; }
 .ed-animsm-state-row {
-  display: flex; align-items: center; gap: 4px;
+  display: flex; flex-direction: column; gap: 2px;
   border: 1px solid #2b2b2b; border-radius: 4px; background: #1e1e1e;
+}
+.ed-animsm-state-head {
+  display: flex; align-items: center; gap: 4px;
+}
+.ed-animsm-state-meta {
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 0 6px 5px 10px;
+}
+.ed-animsm-sample-row {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 10px; color: #9aa0a6;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.ed-animsm-sample-val {
+  color: #7cc4fa; min-width: 28px; text-align: right;
+}
+.ed-animsm-sample-clip {
+  flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #c9d1d9;
+}
+.ed-animsm-rm-tag {
+  font-size: 9px; padding: 0 4px; border-radius: 3px;
+  background: #143624; border: 1px solid #2d7a50; color: #6ee7b7;
+  flex-shrink: 0;
 }
 .ed-animsm-state-row.is-active {
   border-color: #4f86c6; background: #13253a;
@@ -866,8 +889,13 @@ input[type="number"].ed-input {
 .ed-animsm-bar-track { height: 5px; background: #262626; border-radius: 3px; overflow: hidden; }
 .ed-animsm-bar-fill { height: 100%; background: #4f86c6; transition: width 40ms linear; }
 .ed-animsm-bar-item.is-out .ed-animsm-bar-fill { background: #6b7280; }
+.ed-animsm-bar-item.is-clip .ed-animsm-bar-fill { background: #38bdf8; }
 .ed-animsm-bar-item.is-montage .ed-animsm-bar-fill { background: #a855f7; }
 .ed-animsm-bar-item.is-layer .ed-animsm-bar-fill { background: #22c55e; }
+.ed-animsm-subhead {
+  margin-top: 4px; padding-top: 4px; border-top: 1px solid #2b2b2b;
+  font-size: 10px; color: #8c8c8c; text-transform: uppercase; letter-spacing: 0.04em;
+}
 
 .ed-animsm-bottom-wrap { display: flex; flex-direction: column; height: 220px; }
 .ed-animsm-cs-toolbar {

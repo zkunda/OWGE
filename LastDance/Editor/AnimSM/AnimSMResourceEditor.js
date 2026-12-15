@@ -12,6 +12,7 @@ import { AnimSM } from '../../src/anim/AnimSM.js';
 import { importAnimSMFromSource } from '../../src/anim/AnimSMLoader.js';
 import { exportClipCatalog } from '../../src/anim/ClipCatalog.js';
 import { createBlackboard } from '../../src/scene/EntityBlackboard.js';
+import { Quat } from '../../src/math/Math.js';
 import {
   renderAnimSMLeftPanel,
   renderAnimSMRightPanel,
@@ -51,6 +52,13 @@ export class AnimSMResourceEditor extends ResourceEditor {
     this._rightCtrl = null;
     this._bottomCtrl = null;
     this._uiSyncAccum = 0;
+
+    this.applyRootMotionPreview = true;
+    this.previewPos = new Float32Array(3);
+    this.previewYaw = 0;
+    this._anchorYaw = 0;
+    this._tmpVel = new Float32Array(3);
+    this._tmpQuat = new Float32Array(4);
   }
 
   async onEnter(context, anchor) {
@@ -102,6 +110,12 @@ export class AnimSMResourceEditor extends ResourceEditor {
       ? [...this.glbAsset.allAnimationNames]
       : (this.glbAsset.animations || []).map((a, i) => a?.name || `anim_${i}`);
 
+    // 记录锚点初始位置与偏航角（供 Root Motion 预览累加与 Reset Pos 使用）
+    this.previewPos.set(anchor.pos);
+    const q = anchor.rot;
+    this._anchorYaw = Math.atan2(2 * (q[3] * q[1] + q[0] * q[2]), 1 - 2 * (q[1] * q[1] + q[2] * q[2]));
+    this.previewYaw = this._anchorYaw;
+
     // 创建独立临时预览 GPUAnimInstance
     this.previewAnim = this.scene.animations.instantiateGLB(this.glbAsset, {
       pos: [...anchor.pos],
@@ -152,12 +166,38 @@ export class AnimSMResourceEditor extends ResourceEditor {
   }
 
   resetPreviewTransform() {
+    this.previewPos.set(this.anchorTransform.pos);
+    this.previewYaw = this._anchorYaw;
     if (!this.previewAnim || this.previewAnim.rootNodeId < 0) return;
     this.scene.setLocalTransform(this.previewAnim.rootNodeId, {
-      pos: this.anchorTransform.pos,
-      rot: this.anchorTransform.rot,
+      pos: [this.previewPos[0], this.previewPos[1], this.previewPos[2]],
+      rot: Quat.fromEulerXYZ(this._tmpQuat, 0, this.previewYaw, 0),
       scale: this.anchorTransform.scale,
     });
+  }
+
+  _applyPreviewRootMotion(rm, dt) {
+    if (!this.applyRootMotionPreview || !rm?.active || !this.previewAnim || this.previewAnim.rootNodeId < 0) {
+      return;
+    }
+    if (!this.previewAnim.computeRootMotionVelocity(this._tmpVel, { dt })) {
+      return;
+    }
+    this.previewPos[0] += this._tmpVel[0] * dt;
+    this.previewPos[1] += this._tmpVel[1] * dt;
+    this.previewPos[2] += this._tmpVel[2] * dt;
+    this.previewYaw += rm.yaw;
+
+    const dx = this.previewPos[0] - this.anchorTransform.pos[0];
+    const dz = this.previewPos[2] - this.anchorTransform.pos[2];
+    if (dx * dx + dz * dz > 144) {
+      this.resetPreviewTransform();
+    } else {
+      this.scene.setLocalTransform(this.previewAnim.rootNodeId, {
+        pos: [this.previewPos[0], this.previewPos[1], this.previewPos[2]],
+        rot: Quat.fromEulerXYZ(this._tmpQuat, 0, this.previewYaw, 0),
+      });
+    }
   }
 
   async reloadScript() {
@@ -189,13 +229,16 @@ export class AnimSMResourceEditor extends ResourceEditor {
 
   stepOnce() {
     if (!this.animSM) return;
-    this.animSM.update(1 / 60, { forceStep: true });
+    const stepDt = 1 / 60;
+    const rm = this.animSM.update(stepDt, { forceStep: true });
+    this._applyPreviewRootMotion(rm, stepDt);
     this.refreshDynamicPanels();
   }
 
   onUpdate(dt) {
     if (!this.animSM) return;
-    this.animSM.update(dt);
+    const rm = this.animSM.update(dt);
+    this._applyPreviewRootMotion(rm, dt);
     this._uiSyncAccum += dt;
     if (this._uiSyncAccum >= 0.05) {
       this._uiSyncAccum = 0;

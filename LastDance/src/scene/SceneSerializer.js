@@ -747,6 +747,27 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
         if (animComp.playing === false) animInst.playing = false;
         if (animComp.animSM && loadedAnimSMs.has(animComp.animSM)) {
           const SMClass = loadedAnimSMs.get(animComp.animSM);
+          const probe = new AnimSM(SMClass, null, { validate: false });
+          const clipNames = new Set();
+          for (const sDef of Object.values(probe.script?.states || {})) {
+            if (sDef?.clip) clipNames.add(sDef.clip);
+            for (const s of sDef?.samples || []) {
+              const c = Array.isArray(s) ? s[1] : s?.clip;
+              if (c) clipNames.add(c);
+            }
+          }
+          for (const ly of probe.script?.layers || []) {
+            if (ly?.clip) clipNames.add(ly.clip);
+          }
+          await Promise.all(
+            Array.from(clipNames).map((cn) =>
+              resources.ensureGLBAnimationClipAsync(glbAsset, cn, {
+                sampleRate: animInst.sampleRate,
+                rootMotionMode: animInst.rootMotionMode,
+                rootBone: animInst.rootBone,
+              }).catch(() => null)
+            )
+          );
           const bb = createBlackboard({ entityId: n.id });
           const sm = new AnimSM(SMClass, animInst, {
             validate: false,
