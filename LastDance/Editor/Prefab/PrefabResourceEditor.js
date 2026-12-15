@@ -21,7 +21,7 @@ import {
   normalizeQuat,
   topoSortNodes,
 } from '../../src/scene/SceneSerializer.js';
-import { el, createSection, createVec3Row, createButton } from '../Core/UIKit.js';
+import { el, createSection, createVec3Row, createFieldRow, createNumberInput, createButton } from '../Core/UIKit.js';
 import { FileIO } from '../Core/FileIO.js';
 
 export class PrefabResourceEditor extends ResourceEditor {
@@ -363,6 +363,43 @@ export class PrefabResourceEditor extends ResourceEditor {
     return doc;
   }
 
+  setNodeKccParam(localId, key, value) {
+    const node = this.workingNodes.find((n) => n.id === localId);
+    if (!node) return;
+    const num = Number(value);
+    if (!Number.isFinite(num)) return;
+    if (!node.components) node.components = {};
+    node.components.kcc = {
+      radius: 0.35,
+      halfHeightOfCylinder: 0.45,
+      ...(node.components.kcc || {}),
+      [key]: num,
+    };
+    this.dirty = true;
+    this.app._updateHeaderUI?.();
+  }
+
+  ensureNodeKcc(localId) {
+    const node = this.workingNodes.find((n) => n.id === localId);
+    if (!node) return;
+    if (!node.components) node.components = {};
+    if (!node.components.kcc) {
+      node.components.kcc = {
+        radius: 0.35,
+        halfHeightOfCylinder: 0.45,
+        runSpeed: 5.5,
+        sprintSpeed: 8.5,
+        groundAccel: 12.0,
+        groundDecel: 22.0,
+        airAccel: 10.0,
+        airDecel: 4.0,
+      };
+      this.dirty = true;
+      this._renderPanels();
+      this.app._updateHeaderUI?.();
+    }
+  }
+
   setNodeAnimSMPath(localId, nextPath) {
     const node = this.workingNodes.find((n) => n.id === localId);
     if (!node) return;
@@ -497,6 +534,31 @@ export class PrefabResourceEditor extends ResourceEditor {
       ];
 
       right.appendChild(createSection('Animation & AnimSM', ...animSecChildren));
+    }
+
+    const kcc = sel.components?.kcc || null;
+    if (kcc) {
+      const mkNum = (label, key, fallback, { min = 0, max = 200, step = 0.5 } = {}) =>
+        createFieldRow(label, createNumberInput(kcc[key] ?? fallback, {
+          min,
+          max,
+          step,
+          onChange: (v) => this.setNodeKccParam(sel.id, key, v),
+        }));
+      right.appendChild(createSection('KCC & Locomotion',
+        mkNum('Radius', 'radius', 0.35, { min: 0.05, max: 5, step: 0.05 }),
+        mkNum('Half Height', 'halfHeightOfCylinder', 0.45, { min: 0.05, max: 5, step: 0.05 }),
+        mkNum('Run Speed', 'runSpeed', 5.5, { min: 0.1, max: 50, step: 0.5 }),
+        mkNum('Sprint Speed', 'sprintSpeed', 8.5, { min: 0.1, max: 50, step: 0.5 }),
+        mkNum('Ground Accel', 'groundAccel', 12.0, { min: 0.5, max: 200, step: 1.0 }),
+        mkNum('Ground Decel', 'groundDecel', 22.0, { min: 0.5, max: 200, step: 1.0 }),
+        mkNum('Air Accel', 'airAccel', 10.0, { min: 0, max: 200, step: 1.0 }),
+        mkNum('Air Decel', 'airDecel', 4.0, { min: 0, max: 200, step: 1.0 })
+      ));
+    } else if (hasMeshOrAnim) {
+      right.appendChild(createSection('KCC & Locomotion',
+        createButton('Add KCC Component', () => this.ensureNodeKcc(sel.id))
+      ));
     }
 
     if (sel.id !== this.rootId) {

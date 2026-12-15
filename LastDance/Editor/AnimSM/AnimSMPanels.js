@@ -68,7 +68,8 @@ export function renderAnimSMLeftPanel(container, editor) {
             el('span', { className: 'ed-animsm-sample-clip', text: smp.clip || '-' })
           );
           if (smp.rootMotion && smp.rootMotion !== 'NONE') {
-            sampleRow.appendChild(el('span', { className: 'ed-animsm-rm-tag', text: `RM:${smp.rootMotion}` }));
+            const tag = smp.rootMotionUsage === 'DRIVE_VELOCITY' ? 'RM:Drive' : 'RM:Speed';
+            sampleRow.appendChild(el('span', { className: 'ed-animsm-rm-tag', text: tag, title: `${smp.rootMotionUsage} (${smp.rootMotion})` }));
           }
           metaWrap.appendChild(sampleRow);
         }
@@ -77,7 +78,8 @@ export function renderAnimSMLeftPanel(container, editor) {
           el('span', { className: 'ed-animsm-sample-clip', text: st.clip })
         );
         if (st.rootMotion && st.rootMotion !== 'NONE') {
-          clipRow.appendChild(el('span', { className: 'ed-animsm-rm-tag', text: `RM:${st.rootMotion}` }));
+          const tag = st.rootMotionUsage === 'DRIVE_VELOCITY' ? 'RM:Drive' : 'RM:Speed';
+          clipRow.appendChild(el('span', { className: 'ed-animsm-rm-tag', text: tag, title: `${st.rootMotionUsage} (${st.rootMotion})` }));
         }
         metaWrap.appendChild(clipRow);
       }
@@ -242,7 +244,9 @@ export function renderAnimSMRightPanel(container, editor) {
       if (Array.isArray(nextSnap.activeClips) && nextSnap.activeClips.length > 0) {
         stackBody.appendChild(el('div', { className: 'ed-animsm-subhead', text: 'Active GPU Clips' }));
         for (const c of nextSnap.activeClips) {
-          const rmBadge = c.rootMotion && c.rootMotion !== 'NONE' ? ` [RM:${c.rootMotion}]` : '';
+          const rmBadge = c.rootMotion && c.rootMotion !== 'NONE'
+            ? ` [${c.rootMotionUsage === 'DRIVE_VELOCITY' ? 'RM:Drive' : 'RM:Speed'}]`
+            : '';
           const meta = `${c.time.toFixed(2)}s/${c.duration.toFixed(2)}s${rmBadge}`;
           stackBody.appendChild(renderBar(c.clip, c.weight, meta, 'is-clip'));
         }

@@ -99,6 +99,7 @@ export class AnimSM {
       stateTime: 0,
       duration: 0,
       normalizedTime: 0,
+      refSpeed: 0,
       dt: 0,
       get: (name) => this.get(name),
       set: (name, val) => this.set(name, val),
@@ -241,6 +242,7 @@ export class AnimSM {
         name,
         type,
         loop,
+        driveVelocity: def.driveVelocity !== undefined && def.driveVelocity !== null ? Boolean(def.driveVelocity) : null,
         tags: Array.isArray(def.tags) ? def.tags : [],
         speedValue: typeof def.speed === 'number' ? def.speed : 1.0,
         speedFn: typeof def.speed === 'number' ? null : resolveCallable(script, def.speed),
@@ -443,6 +445,75 @@ export class AnimSM {
     return top ? top.stateName : null;
   }
 
+  /**
+   * 当前活跃状态或全身 Montage 是否应由 Root Motion 直接覆写 KCC 速度：
+   * 1. 状态或 Montage 显式配置了 `driveVelocity: true/false` 时优先遵守；
+   * 2. 否则自动读取当前主导动作资产的 `rootMotionTrack.usage === 'DRIVE_VELOCITY'`；
+   * 3. 默认（`MATCH_SPEED` / `OFF`）返回 `false`，由 KCC 加速度控速。
+   */
+  get shouldDriveVelocity() {
+    if (this._fullBodyMontage && this._fullBodyMontage.weight > 1e-4) {
+      if (this._fullBodyMontage.driveVelocity !== null) {
+        return this._fullBodyMontage.driveVelocity;
+      }
+      return this._fullBodyMontage.clip?.rootMotionTrack?.usage === 'DRIVE_VELOCITY';
+    }
+    const top = this._blendStack[this._blendStack.length - 1];
+    if (top?.state?.driveVelocity !== null && top?.state?.driveVelocity !== undefined) {
+      return top.state.driveVelocity;
+    }
+    let dominantClip = null;
+    let dominantWeight = -1;
+    for (let i = 0; i < this._blendPlan.baseCount; i++) {
+      const w = this._blendPlan.baseWeights[i];
+      const c = this._blendPlan.baseClips[i];
+      if (c && w > dominantWeight) {
+        dominantWeight = w;
+        dominantClip = c;
+      }
+    }
+    return dominantClip?.rootMotionTrack?.usage === 'DRIVE_VELOCITY';
+  }
+
+  _getHorizontalScale() {
+    const inst = this.gpuAnim;
+    if (inst && inst.rootNodeId !== INVALID_ID && inst.scene?.localScale) {
+      const p0 = inst.rootNodeId * 3;
+      const sx = Math.abs(inst.scene.localScale[p0 + 0]);
+      const sz = Math.abs(inst.scene.localScale[p0 + 2]);
+      return 0.5 * (sx + sz);
+    }
+    return 1.0;
+  }
+
+  _computeStateRefSpeed(state) {
+    if (!state) return 0;
+    const scale = this._getHorizontalScale();
+    if (state.type === 'clip') {
+      return (state.clip?.rootMotionTrack?.refSpeed || 0) * scale;
+    }
+    if (state.type === 'blend1d' && Array.isArray(state.samples) && state.samples.length > 0) {
+      const val = Number(this.get(state.param)) || 0;
+      const samples = state.samples;
+      if (samples.length === 1 || val <= samples[0].value) {
+        return (samples[0].clip?.rootMotionTrack?.refSpeed || 0) * scale;
+      }
+      if (val >= samples[samples.length - 1].value) {
+        return (samples[samples.length - 1].clip?.rootMotionTrack?.refSpeed || 0) * scale;
+      }
+      let idx = 0;
+      while (idx + 1 < samples.length && samples[idx + 1].value < val) idx++;
+      const s0 = samples[idx];
+      const s1 = samples[idx + 1];
+      const span = Math.max(1e-6, s1.value - s0.value);
+      const alpha = (val - s0.value) / span;
+      const r0 = s0.clip?.rootMotionTrack?.refSpeed || 0;
+      const r1 = s1.clip?.rootMotionTrack?.refSpeed || 0;
+      return (r0 * (1 - alpha) + r1 * alpha) * scale;
+    }
+    return 0;
+  }
+
   _syncCtxForEntry(entry, dt) {
     const ctx = this._ctx;
     ctx.state = entry ? entry.stateName : '';
@@ -454,6 +525,7 @@ export class AnimSM {
     } else {
       ctx.normalizedTime = 0;
     }
+    ctx.refSpeed = entry ? this._computeStateRefSpeed(entry.state) : 0;
     ctx.dt = dt;
     return ctx;
   }
@@ -624,6 +696,7 @@ export class AnimSM {
     fadeOut = 0.15,
     speed = 1.0,
     loop = false,
+    driveVelocity = null,
     onEnd = null,
   } = {}) {
     const clip = this._resolveClip(clipName, loop);
@@ -637,6 +710,7 @@ export class AnimSM {
       clipName,
       clip,
       slot,
+      driveVelocity: driveVelocity !== null && driveVelocity !== undefined ? Boolean(driveVelocity) : null,
       maskName: mask || (slot !== 'fullBody' ? slot : null),
       maskOffset: (mask || (slot !== 'fullBody' ? slot : null))
         ? (this._boneMasks.get(mask || slot) ?? INVALID_ID)
@@ -1108,12 +1182,14 @@ export class AnimSM {
         tags: st.tags,
         clip: st.type === 'clip' ? st.clipName : null,
         rootMotion: st.type === 'clip' ? (st.clip?.rootMotionTrack?.mode || 'NONE') : 'NONE',
+        rootMotionUsage: st.type === 'clip' ? (st.clip?.rootMotionTrack?.usage || 'OFF') : 'OFF',
         param: st.type === 'blend1d' ? st.param : null,
         samples: st.type === 'blend1d' && Array.isArray(st.samples)
           ? st.samples.map((s) => ({
               value: s.value,
               clip: s.clipName,
               rootMotion: s.clip?.rootMotionTrack?.mode || 'NONE',
+              rootMotionUsage: s.clip?.rootMotionTrack?.usage || 'OFF',
             }))
           : null,
       });
@@ -1129,6 +1205,7 @@ export class AnimSM {
         time: this._blendPlan.baseTimes[i],
         duration: c.duration || 0,
         rootMotion: c.rootMotionTrack?.mode || 'NONE',
+        rootMotionUsage: c.rootMotionTrack?.usage || 'OFF',
       });
     }
 

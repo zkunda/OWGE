@@ -37,7 +37,23 @@ export class StandaloneFramework {
     this.camPitch = 0.35;
     this.camDistance = 9.0;
     this.facingYaw = 0.0;
+    this.velX = 0.0;
     this.velY = 0.0;
+    this.velZ = 0.0;
+    this.runSpeed = options.runSpeed ?? 5.5;
+    this.sprintSpeed = options.sprintSpeed ?? 8.5;
+    this.groundAccel = options.groundAccel ?? 12.0;
+    this.groundDecel = options.groundDecel ?? 22.0;
+    this.airAccel = options.airAccel ?? 10.0;
+    this.airDecel = options.airDecel ?? 4.0;
+    this._defaultKccConfig = {
+      runSpeed: this.runSpeed,
+      sprintSpeed: this.sprintSpeed,
+      groundAccel: this.groundAccel,
+      groundDecel: this.groundDecel,
+      airAccel: this.airAccel,
+      airDecel: this.airDecel,
+    };
     this.jumpRequested = false;
     this.attackRequested = false;
     this.showStaticWireframe = false;
@@ -100,7 +116,9 @@ export class StandaloneFramework {
     this.loaded = loaded;
     this.spawnPos = loaded.spawnPos ? [...loaded.spawnPos] : [...this.defaultSpawnPos];
     this.facingYaw = 0;
+    this.velX = 0;
     this.velY = 0;
+    this.velZ = 0;
     this.jumpRequested = false;
     this.attackRequested = false;
 
@@ -122,14 +140,24 @@ export class StandaloneFramework {
       this.renderSync.bind(this.playerNodeId, this.playerBlackboard);
     }
 
+    const kccCfg = loaded.kccConfig || null;
+    this.runSpeed = kccCfg?.runSpeed ?? this._defaultKccConfig.runSpeed;
+    this.sprintSpeed = kccCfg?.sprintSpeed ?? this._defaultKccConfig.sprintSpeed;
+    this.groundAccel = kccCfg?.groundAccel ?? this._defaultKccConfig.groundAccel;
+    this.groundDecel = kccCfg?.groundDecel ?? this._defaultKccConfig.groundDecel;
+    this.airAccel = kccCfg?.airAccel ?? this._defaultKccConfig.airAccel;
+    this.airDecel = kccCfg?.airDecel ?? this._defaultKccConfig.airDecel;
+
     if (physics?.crashcat && physics?.world && physics?.sync) {
       const { crashcat, world, sync, objMoving } = physics;
-      const kccShape = crashcat.capsule.create({ halfHeightOfCylinder: 0.45, radius: 0.35 });
+      const radius = kccCfg?.radius ?? 0.35;
+      const halfCyl = kccCfg?.halfHeightOfCylinder ?? 0.45;
+      const kccShape = crashcat.capsule.create({ halfHeightOfCylinder: halfCyl, radius });
       const ch = crashcat.kcc.create(
         {
           shape: kccShape,
-          shapeOffset: [0, 0.8, 0],
-          maxSlopeAngle: Math.PI / 4,
+          shapeOffset: kccCfg?.shapeOffset ?? [0, halfCyl + radius, 0],
+          maxSlopeAngle: ((kccCfg?.maxSlopeAngleDeg ?? 45) * Math.PI) / 180,
           enhancedInternalEdgeRemoval: true,
           innerRigidBody: { shape: kccShape, objectLayer: objMoving },
         },
@@ -241,16 +269,54 @@ export class StandaloneFramework {
     let pos = this.spawnPos;
     if (physics?.crashcat && this.character) {
       const { crashcat, world, sync } = physics;
-      const speed = this._keys.has('ShiftLeft') || this._keys.has('ShiftRight') ? 8.5 : 5.5;
+      const desiredSpeed = this._keys.has('ShiftLeft') || this._keys.has('ShiftRight')
+        ? this.sprintSpeed
+        : this.runSpeed;
       const onGroundBefore = this.character.ground.state === crashcat.kcc.GroundState.ON_GROUND;
 
-      let useRm = false;
+      // 真实水平速度由加速度 / 制动减速度积分得到，并在 desiredSpeed 处 clamp
+      const targetVx = len > 0.01 ? dirX * desiredSpeed : 0;
+      const targetVz = len > 0.01 ? dirZ * desiredSpeed : 0;
+      const dvx = targetVx - this.velX;
+      const dvz = targetVz - this.velZ;
+      const dvLen = Math.hypot(dvx, dvz);
+      if (dvLen > 1e-6) {
+        let rate;
+        if (len > 0.01) {
+          const braking = (this.velX * targetVx + this.velZ * targetVz) < 0;
+          rate = onGroundBefore
+            ? (braking ? this.groundDecel : this.groundAccel)
+            : this.airAccel;
+        } else {
+          rate = onGroundBefore ? this.groundDecel : this.airDecel;
+        }
+        const maxStep = rate * dt;
+        if (dvLen <= maxStep) {
+          this.velX = targetVx;
+          this.velZ = targetVz;
+        } else {
+          const s = maxStep / dvLen;
+          this.velX += dvx * s;
+          this.velZ += dvz * s;
+        }
+      }
+      if (len > 0.01) {
+        const curSpd = Math.hypot(this.velX, this.velZ);
+        if (curSpd > desiredSpeed) {
+          const clampScale = desiredSpeed / curSpd;
+          this.velX *= clampScale;
+          this.velZ *= clampScale;
+        }
+      }
+      const actualSpeed = Math.hypot(this.velX, this.velZ);
+
+      let useRmOverride = false;
       let rmGravity = true;
       let rmMode = 'NONE';
       if (this.playerAnimSM && this.playerBlackboard) {
-        // 写入 EntityBlackboard locomotion 切片，由 AnimSM 消费并输出 Root Motion
+        // 写入真实加速后的水平速率，由 AnimSM 结合 Root Motion 参考步速（ctx.refSpeed）匹配播放倍率
         const loco = this.playerBlackboard.locomotion;
-        loco.speed = len > 0.01 ? speed : 0;
+        loco.speed = actualSpeed;
         loco.isGrounded = onGroundBefore;
         loco.moveDir[0] = dirX;
         loco.moveDir[1] = dirZ;
@@ -262,15 +328,26 @@ export class StandaloneFramework {
 
         const rm = this.playerAnimSM.update(dt);
         this.playerBlackboard.anim.activeState = this.playerAnimSM.activeStateName || '';
-        if (rm?.active && this.playerAnim?.computeRootMotionVelocity(this._tmpRmVel, { dt })) {
-          useRm = true;
-          rmGravity = rm.useGravity;
-          rmMode = rm.mode;
+        const hasRmVel = Boolean(rm?.active && this.playerAnim?.computeRootMotionVelocity(this._tmpRmVel, { dt }));
+        if (hasRmVel) {
           this.playerBlackboard.anim.rootMotionVel[0] = this._tmpRmVel[0];
           this.playerBlackboard.anim.rootMotionVel[1] = this._tmpRmVel[1];
           this.playerBlackboard.anim.rootMotionVel[2] = this._tmpRmVel[2];
-          this.playerBlackboard.anim.useGravity = rmGravity;
-          this.playerBlackboard.anim.mode = rmMode;
+          this.playerBlackboard.anim.useGravity = rm.useGravity;
+          this.playerBlackboard.anim.mode = rm.mode;
+        } else {
+          this.playerBlackboard.anim.rootMotionVel[0] = 0;
+          this.playerBlackboard.anim.rootMotionVel[1] = 0;
+          this.playerBlackboard.anim.rootMotionVel[2] = 0;
+          this.playerBlackboard.anim.useGravity = true;
+          this.playerBlackboard.anim.mode = 'NONE';
+        }
+
+        // 仅当状态或 Montage 显式声明 driveVelocity: true 时，才由 Root Motion 覆写 KCC 速度
+        if (hasRmVel && this.playerAnimSM.shouldDriveVelocity) {
+          useRmOverride = true;
+          rmGravity = rm.useGravity;
+          rmMode = rm.mode;
           if (Math.abs(rm.yaw) > 1e-6) {
             this.facingYaw += rm.yaw;
             scene.setLocalTransform(this.playerNodeId, {
@@ -281,7 +358,7 @@ export class StandaloneFramework {
       } else if (this.playerAnim) {
         const rm = this.playerAnim.advance(dt);
         if (rm?.active && this.playerAnim.computeRootMotionVelocity(this._tmpRmVel, { dt })) {
-          useRm = true;
+          useRmOverride = true;
           rmGravity = rm.useGravity;
           rmMode = rm.mode;
           if (Math.abs(rm.yaw) > 1e-6) {
@@ -293,11 +370,11 @@ export class StandaloneFramework {
         }
       }
 
-      const moveX = useRm ? this._tmpRmVel[0] : dirX * speed;
-      const moveZ = useRm ? this._tmpRmVel[2] : dirZ * speed;
+      const moveX = useRmOverride ? this._tmpRmVel[0] : this.velX;
+      const moveZ = useRmOverride ? this._tmpRmVel[2] : this.velZ;
       const onGround = onGroundBefore;
 
-      if (useRm && rmMode === 'FULL_3D' && !rmGravity) {
+      if (useRmOverride && rmMode === 'FULL_3D' && !rmGravity) {
         this.velY = this._tmpRmVel[1];
       } else if (onGround) {
         this.velY = this.jumpRequested ? 8.0 : 0;
@@ -306,7 +383,7 @@ export class StandaloneFramework {
       }
       this.jumpRequested = false;
 
-      const grav = useRm && rmMode === 'FULL_3D' && !rmGravity ? [0, 0, 0] : [0, -22, 0];
+      const grav = useRmOverride && rmMode === 'FULL_3D' && !rmGravity ? [0, 0, 0] : [0, -22, 0];
       this.character.linearVelocity = [moveX, this.velY, moveZ];
       crashcat.kcc.update(world, this.character, dt, grav, this.kccSettings, undefined, this.kccFilter);
       sync.syncToScene();

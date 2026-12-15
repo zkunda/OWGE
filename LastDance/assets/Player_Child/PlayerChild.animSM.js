@@ -10,7 +10,7 @@ export default class PlayerChildAnimSM {
   };
 
   params = {
-    speed:      { type: 'float',   value: 0, min: 0, max: 8 },
+    speed:      { type: 'float',   value: 0, min: 0, max: 10 },
     isGrounded: { type: 'bool',    value: true },
     jump:       { type: 'trigger' },
     attack:     { type: 'trigger' },
@@ -24,6 +24,7 @@ export default class PlayerChildAnimSM {
       param: 'speed',
       samples: [
         [0.0, 'Wait'],
+        [2.0, 'Move_Walk'],
         [4.5, 'Move_Run'],
       ],
       speed: 'calcMoveSpeed',
@@ -63,8 +64,12 @@ export default class PlayerChildAnimSM {
     if (bb.consumeAttack?.()) sm.trigger('attack');
   }
 
-  calcMoveSpeed() {
+  calcMoveSpeed(ctx) {
     const spd = this.sm.get('speed');
+    const ref = ctx?.refSpeed || 0;
+    if (ref > 1e-3 && spd > 0.05) {
+      return Math.min(2.2, Math.max(0.55, spd / ref));
+    }
     return spd > 4.5 ? spd / 4.5 : 1.0;
   }
 

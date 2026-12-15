@@ -106,22 +106,49 @@ export function renderAnimRightPanel(container, editor) {
     editor.applyRootMotionConfig({ ...cfg, ...patch });
   };
 
-  const rmSec = createSection('Root Motion (animation.extras)',
+  const refSpeed = editor.previewAnim?.currentClip?.rootMotionTrack?.refSpeed ?? 0;
+  const rmChildren = [
     el('div', { className: 'ed-kv', text: `Clip: ${clipName}` }),
-    createFieldRow('Enabled', createCheckbox(cfg.enabled, (v) => updateCfg({ enabled: v }))),
-    createFieldRow('Mode', createSelect(
-      ['FULL_3D', 'XZ_ONLY', 'XZ_YAW', 'NONE'],
-      cfg.enabled ? cfg.mode : 'NONE',
-      (v) => updateCfg({ enabled: v !== 'NONE', mode: v })
+    createFieldRow('Root Motion', createSelect(
+      [
+        { value: 'OFF', label: 'Off (关闭)' },
+        { value: 'MATCH_SPEED', label: 'Match Speed (适配播放速度)' },
+        { value: 'DRIVE_VELOCITY', label: 'Drive Displacement (控制位移)' },
+      ],
+      cfg.usage,
+      (v) => updateCfg({ usage: v, enabled: v !== 'OFF' })
     )),
-    createFieldRow('Root Bone', createSelect(
-      boneOptions,
-      typeof cfg.rootBone === 'number' ? (skel?.jointNames?.[cfg.rootBone] ?? boneOptions[0]?.value) : cfg.rootBone,
-      (v) => updateCfg({ rootBone: v })
-    )),
-    createFieldRow('Use Gravity', createCheckbox(cfg.useGravity, (v) => updateCfg({ useGravity: v }))),
-    el('div', { className: 'ed-hint', text: '以 frame0 为基准剥离根骨位移/旋转并锁回 GPU 帧表；保存后无损写入 .glb 的 animation.extras.rootMotion。' })
+  ];
+
+  if (cfg.usage !== 'OFF') {
+    rmChildren.push(
+      createFieldRow('Extract Mode', createSelect(
+        ['FULL_3D', 'XZ_ONLY', 'XZ_YAW'],
+        cfg.mode,
+        (v) => updateCfg({ mode: v })
+      )),
+      createFieldRow('Root Bone', createSelect(
+        boneOptions,
+        typeof cfg.rootBone === 'number' ? (skel?.jointNames?.[cfg.rootBone] ?? boneOptions[0]?.value) : cfg.rootBone,
+        (v) => updateCfg({ rootBone: v })
+      )),
+      el('div', { className: 'ed-kv', text: `Ref Speed (1x): ${refSpeed.toFixed(2)} m/s` })
+    );
+    if (cfg.usage === 'DRIVE_VELOCITY') {
+      rmChildren.push(
+        createFieldRow('Use Gravity', createCheckbox(cfg.useGravity, (v) => updateCfg({ useGravity: v })))
+      );
+    }
+  }
+
+  rmChildren.push(
+    el('div', {
+      className: 'ed-hint',
+      text: 'Match Speed：由 KCC 加速度控速，Root Motion 提供参考步速自动缩放播速；Drive Displacement：由 Root Motion 直接覆写位移速度。保存后无损写入 .glb。',
+    })
   );
+
+  const rmSec = createSection('Root Motion (animation.extras)', ...rmChildren);
   container.appendChild(rmSec);
 
   const previewSec = createSection('In-Place Preview Controls',

@@ -173,6 +173,7 @@ export async function createEditorPieSession(host) {
       playerAnim,
       playerAnimSM,
       playerBlackboard,
+      kccConfig: charObj?.kccConfig || null,
       idleClip,
       runClip,
       spawnPos,

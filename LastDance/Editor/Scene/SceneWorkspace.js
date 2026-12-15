@@ -458,6 +458,7 @@ export class SceneWorkspace {
     const componentEntries = [];
     let primaryGlbAsset = null;
     let primaryAnimSMPath = null;
+    let primaryKccConfig = null;
 
     for (const n of sorted) {
       const isRoot = n.id === '__root__';
@@ -559,6 +560,9 @@ export class SceneWorkspace {
           glbAsset: nodeGlbAsset,
         });
       }
+      if (n.components.kcc && !primaryKccConfig) {
+        primaryKccConfig = { ...n.components.kcc };
+      }
       if (n.components.particle?.effect) {
         editableResources.push({
           kind: 'particle',
@@ -575,6 +579,7 @@ export class SceneWorkspace {
       childAnims,
       glbAsset: primaryGlbAsset,
       animSMPath: primaryAnimSMPath,
+      kccConfig: primaryKccConfig,
       editableResources,
       componentEntries,
     };
@@ -584,7 +589,7 @@ export class SceneWorkspace {
     const normPath = normalizeLogicalPath(logicalPath);
     const id = `obj_${this._idCounter++}`;
     const rootNodeId = this.scene.createNode({ pos, rot, scale });
-    const { prefabDoc, childNodeIds, childAnims, glbAsset, animSMPath, editableResources, componentEntries } =
+    const { prefabDoc, childNodeIds, childAnims, glbAsset, animSMPath, kccConfig, editableResources, componentEntries } =
       await this._buildPrefabInstanceNodes(rootNodeId, normPath, overrides);
 
     const entryName = name || prefabDoc.name || normPath.split('/').pop().replace(/\.prefab\.json$/i, '');
@@ -601,6 +606,7 @@ export class SceneWorkspace {
       prefabChildAnims: childAnims,
       glbAsset,
       animSMPath,
+      kccConfig,
       editableResources,
       componentEntries,
       blackboard: createBlackboard({ entityId: id }),
@@ -690,6 +696,7 @@ export class SceneWorkspace {
       obj.prefabChildAnims = built.childAnims;
       obj.glbAsset = built.glbAsset;
       obj.animSMPath = built.animSMPath;
+      obj.kccConfig = built.kccConfig;
       obj.editableResources = built.editableResources;
       obj.componentEntries = built.componentEntries;
       refreshed++;

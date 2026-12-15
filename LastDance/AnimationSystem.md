@@ -133,15 +133,16 @@ SkeletonBoneMeta (112 Bytes, 0 padding):
      ```json
      {
        "rootMotion": {
-         "enabled": true,
-         "mode": "FULL_3D",   // "NONE" | "XZ_ONLY" | "XZ_YAW" | "FULL_3D"
-         "rootBone": "Root",  // 骨骼名或索引，缺省 0
-         "useGravity": true   // 预留重力开关（FULL_3D 下 false 时覆盖 Y 速度并关闭 KCC 重力）
+         "usage": "MATCH_SPEED", // "OFF"（关闭）| "MATCH_SPEED"（适配播放速度）| "DRIVE_VELOCITY"（控制位移）
+         "enabled": true,        // 向后兼容旧资产；usage !== "OFF" 时为 true
+         "mode": "FULL_3D",      // "NONE" | "XZ_ONLY" | "XZ_YAW" | "FULL_3D"
+         "rootBone": "Root",     // 骨骼名或索引，缺省 0
+         "useGravity": true      // 仅 DRIVE_VELOCITY + FULL_3D 下生效（false 时覆盖 Y 速度并关闭 KCC 重力）
        }
      }
      ```
    - **相对 `frame0` 的 Root Motion 剥离**：设第 0 帧目标根骨局部变换为 $(p_0, q_0)$：
-     - CPU 轻轨 `clip.rootMotionTrack` 存储相对 `frame0` 的位移 $p_f - p_0$（`FULL_3D` 取全三轴，`XZ_ONLY`/`XZ_YAW` 取 `xz` 且 `y=0`）与相对旋转 $q_0^{-1} \cdot q_f$（第 0 帧恒为 `(0,0,0)` 与单位四元数 `(0,0,0,1)`）；
+     - CPU 轻轨 `clip.rootMotionTrack` 存储相对 `frame0` 的位移 $p_f - p_0$（`FULL_3D` 取全三轴，`XZ_ONLY`/`XZ_YAW` 取 `xz` 且 `y=0`）、相对旋转 $q_0^{-1} \cdot q_f$（第 0 帧恒为 `(0,0,0)` 与单位四元数 `(0,0,0,1)`），以及烘焙期预计算的 **参考水平步速** `refSpeed = hypot(endX, endZ) / duration`（`1.0x` 播速下的局部根骨水平速率，供 Locomotion 播放倍率匹配使用）；
      - GPU 帧表里将该根骨被剥离的自由度锁回 **`frame0` 的 $(p_0, q_0)$**（`XZ_ONLY` 锁回 `p0.xz`；`XZ_YAW` 额外按 Swing-Twist 剥离相对 `q0` 的 Yaw 旋转；`FULL_3D` 锁回完整 `p0` 与 `q0`），保证无论根骨是原点 `Root` 还是带高度/倾角的 `Hips`，第 0 帧姿态与原动画 100% 一致、绝不陷地。
 
 ---
@@ -163,6 +164,18 @@ SkeletonBoneMeta (112 Bytes, 0 padding):
    - 物理碰撞后的 `finalPos / finalRot` 经 `NodePatch` 更新 `SceneNode`；
    - 同帧 `GPUAnimationSystem.encodeCompute` 上传完全一致的 `(clipATime, clipBTime, blendWeight)` 供 `AnimSampleCS` 采样其余骨骼。
    - **结果**：CPU 只计算 **1 根** Root 骨头参与碰撞，GPU 拿到完全一致的时间戳计算其余几十上百根骨骼，**彻底杜绝脚滑（Foot Sliding）**。
+
+#### 5.1.1 角色移动速度归属与 Root Motion 参考步速规则（Play-Rate Matching）
+在 `AnimSM` + `KCC` 驱动的常规移动（Locomotion）场景中，遵循 **「KCC 加速度控速为主，Root Motion 作为参考步速反推播放倍率」** 原则：
+1. **真实速度由 KCC 加速度积分决定（而非 Root Motion 覆写）**：
+   - 角色控制器（如 `StandaloneFramework`）按配置的 `groundAccel / groundDecel / airAccel / airDecel` 对水平速度 `(velX, velZ)` 执行积分，在达到 `desiredSpeed`（跑/冲刺上限）后执行 **clamp**，保证起步平滑、松键/反向制动跟手且网络预测确定。
+   - 积分后的真实水平速率 `actualSpeed = hypot(velX, velZ)` 写入 `EntityBlackboard.locomotion.speed` 驱动 `AnimSM`。
+2. **Root Motion 提供参考步速（`ctx.refSpeed`）并驱动动画加速**：
+   - 烘焙阶段在 `clip.rootMotionTrack.refSpeed` 记录动作 `1.0x` 播速下的自然水平步速；`AnimSM` 每帧结合节点缩放 `localScale` 与 `blend1d` 采样权重算出当前状态的 `ctx.refSpeed`。
+   - 当角色真实速度高于或低于动作参考步速时，状态机 `speed` 回调（如 `calcMoveSpeed(ctx)`）按 $\text{playRate} = \text{clamp}(\text{actualSpeed} / \text{ctx.refSpeed},\ \text{minRate},\ \text{maxRate})$ 动态缩放播速，实现**不牺牲操控响应的零脚滑**。
+3. **资产级用途声明与状态机覆写（`usage` / `driveVelocity`）**：
+   - Animation 编辑器以 3 态选项配置每个动作的 `extras.rootMotion.usage`：`OFF`（关闭）、`MATCH_SPEED`（适配播放速度，默认兼容仅有 `enabled: true` 的旧资产）、`DRIVE_VELOCITY`（控制位移，用于攻击突进、翻滚、攀爬等）；
+   - `AnimSM.shouldDriveVelocity` 优先读取状态/Montage 显式声明的 `driveVelocity: true/false`，未显式指定时自动读取当前主导动作的 `clip.rootMotionTrack.usage === 'DRIVE_VELOCITY'`，从而让资产配置一次生效且保留状态机级覆写能力。
 
 ### 5.2 单帧 GPU 调度时序（Single `GPUCommandEncoder`）
 ```text

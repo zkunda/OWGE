@@ -25,7 +25,13 @@
         },
         "kcc": {
           "radius": 0.35,
-          "halfHeightOfCylinder": 0.45
+          "halfHeightOfCylinder": 0.45,
+          "runSpeed": 5.5,
+          "sprintSpeed": 8.5,
+          "groundAccel": 12.0,
+          "groundDecel": 22.0,
+          "airAccel": 10.0,
+          "airDecel": 4.0
         }
       }
     }

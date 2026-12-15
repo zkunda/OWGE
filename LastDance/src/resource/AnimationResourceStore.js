@@ -14,6 +14,7 @@ import { parseGLB } from './GLBParser.js';
 const INVALID_ID = 0xFFFFFFFF;
 const CLIP_BLOCK_ALIGN = 256;
 const VALID_ROOT_MOTION_MODES = new Set(['NONE', 'XZ_ONLY', 'XZ_YAW', 'FULL_3D']);
+const VALID_ROOT_MOTION_USAGES = new Set(['OFF', 'MATCH_SPEED', 'DRIVE_VELOCITY']);
 
 /**
  * 连续 Arena 空闲块合并分配器（用于 sharedClipPosesBuffer 帧表显存管理）
@@ -130,22 +131,43 @@ function slerpInto(out, outOff, values, off0, off1, alpha) {
 
 function resolveClipRootMotionConfig(glbAnim, skeleton, {
   rootMotionMode = null,
+  rootMotionUsage = null,
   rootBone = null,
   useGravity = undefined,
 } = {}) {
   const rawCfg = glbAnim?.extras?.rootMotion ?? glbAnim?.userData?.rootMotion ?? null;
 
+  let usage = 'OFF';
+  if (rootMotionUsage !== null && rootMotionUsage !== undefined && VALID_ROOT_MOTION_USAGES.has(rootMotionUsage)) {
+    usage = rootMotionUsage;
+  } else if (rawCfg && typeof rawCfg === 'object') {
+    if (typeof rawCfg.usage === 'string' && VALID_ROOT_MOTION_USAGES.has(rawCfg.usage)) {
+      usage = rawCfg.usage;
+    } else if (rawCfg.enabled === false || rawCfg.mode === 'NONE') {
+      usage = 'OFF';
+    } else if (rawCfg.enabled === true || (typeof rawCfg.mode === 'string' && VALID_ROOT_MOTION_MODES.has(rawCfg.mode))) {
+      usage = 'MATCH_SPEED';
+    }
+  }
+
   let mode = 'NONE';
   if (rootMotionMode !== null && rootMotionMode !== undefined) {
     mode = VALID_ROOT_MOTION_MODES.has(rootMotionMode) ? rootMotionMode : 'NONE';
+    if (mode === 'NONE') {
+      usage = 'OFF';
+    } else if (usage === 'OFF') {
+      usage = 'MATCH_SPEED';
+    }
+  } else if (usage === 'OFF') {
+    mode = 'NONE';
   } else if (rawCfg && typeof rawCfg === 'object') {
-    if (rawCfg.enabled === false) {
-      mode = 'NONE';
-    } else if (typeof rawCfg.mode === 'string' && VALID_ROOT_MOTION_MODES.has(rawCfg.mode)) {
+    if (typeof rawCfg.mode === 'string' && VALID_ROOT_MOTION_MODES.has(rawCfg.mode) && rawCfg.mode !== 'NONE') {
       mode = rawCfg.mode;
-    } else if (rawCfg.enabled === true) {
+    } else {
       mode = 'FULL_3D';
     }
+  } else {
+    mode = 'FULL_3D';
   }
 
   let rootBoneIndex = 0;
@@ -164,7 +186,7 @@ function resolveClipRootMotionConfig(glbAnim, skeleton, {
     ? Boolean(useGravity)
     : (rawCfg && rawCfg.useGravity !== undefined ? Boolean(rawCfg.useGravity) : true);
 
-  return { mode, rootBoneIndex, useGravity: resolvedGravity };
+  return { usage, mode, rootBoneIndex, useGravity: resolvedGravity };
 }
 
 function quatConjMul(ax, ay, az, aw, bx, by, bz, bw) {
@@ -460,6 +482,7 @@ export class AnimationResourceStore {
     sampleRate = 30,
     loop = true,
     rootMotionMode = null,
+    rootMotionUsage = null,
     rootBone = null,
     useGravity = undefined,
     persistent = false,
@@ -483,9 +506,11 @@ export class AnimationResourceStore {
 
     const rmCfg = resolveClipRootMotionConfig(anim ?? glbAnim, skeleton, {
       rootMotionMode,
+      rootMotionUsage,
       rootBone,
       useGravity,
     });
+    const resolvedUsage = rmCfg.usage;
     const resolvedMode = rmCfg.mode;
     const rootBoneIndex = rmCfg.rootBoneIndex;
     const resolvedGravity = rmCfg.useGravity;
@@ -700,6 +725,12 @@ export class AnimationResourceStore {
       metaStaging.buffer
     );
 
+    let rootRefSpeed = 0;
+    if (hasRootMotion && rootPosTrack && frameCount >= 2 && duration > 1e-5) {
+      const endOff = (frameCount - 1) * 3;
+      rootRefSpeed = Math.hypot(rootPosTrack[endOff + 0], rootPosTrack[endOff + 2]) / duration;
+    }
+
     const clip = {
       clipId,
       key,
@@ -715,12 +746,14 @@ export class AnimationResourceStore {
       loop,
       rootMotionTrack: hasRootMotion
         ? {
+            usage: resolvedUsage,
             mode: resolvedMode,
             rootBoneIndex,
             useGravity: resolvedGravity,
             sampleRate: rate,
             frameCount,
             duration,
+            refSpeed: rootRefSpeed,
             pos: rootPosTrack,
             rot: rootRotTrack,
           }
@@ -741,6 +774,7 @@ export class AnimationResourceStore {
     sampleRate = 30,
     loop = true,
     rootMotionMode = null,
+    rootMotionUsage = null,
     rootBone = null,
     useGravity = undefined,
     persistent = false,
@@ -765,7 +799,7 @@ export class AnimationResourceStore {
     const rmCfg = resolveClipRootMotionConfig(glbAnim, skeleton, { rootMotionMode, rootBone, useGravity });
     const sourceKey = glbAnim?._sourcePath || glbAsset.path;
     const clipTag = glbAnim?._sourcePath ? `${glbAnim.name || idx}@${idx}` : `${idx}`;
-    const key = `${sourceKey}#clip:${clipTag}:${sampleRate}:${loop ? 1 : 0}:${rmCfg.mode}:${rmCfg.rootBoneIndex}:${rmCfg.useGravity ? 1 : 0}`;
+    const key = `${sourceKey}#clip:${clipTag}:${sampleRate}:${loop ? 1 : 0}:${rmCfg.usage}:${rmCfg.mode}:${rmCfg.rootBoneIndex}:${rmCfg.useGravity ? 1 : 0}`;
     const existing = rm._clipCache.get(key);
     if (existing && !existing.disposed) return existing;
 
@@ -777,6 +811,7 @@ export class AnimationResourceStore {
       sourceNodes: glbAnim?._sourceNodes ?? null,
       sampleRate,
       loop,
+      rootMotionUsage: rmCfg.usage,
       rootMotionMode: rmCfg.mode,
       rootBone: rmCfg.rootBoneIndex,
       useGravity: rmCfg.useGravity,
@@ -788,6 +823,7 @@ export class AnimationResourceStore {
     sampleRate = 30,
     loop = true,
     rootMotionMode = null,
+    rootMotionUsage = null,
     rootBone = null,
     useGravity = undefined,
     persistent = false,

@@ -233,7 +233,19 @@ function renderObjectPropertyTab(container, workspace) {
           } else if (compName === 'kcc') {
             card.appendChild(el('div', {
               className: 'ed-kv',
-              text: `radius: ${compVal.radius ?? 0.35} | halfHeight: ${compVal.halfHeightOfCylinder ?? 0.45}`,
+              text: `capsule: r=${compVal.radius ?? 0.35} | halfH=${compVal.halfHeightOfCylinder ?? 0.45}`,
+            }));
+            card.appendChild(el('div', {
+              className: 'ed-kv',
+              text: `speed: run=${compVal.runSpeed ?? 5.5} | sprint=${compVal.sprintSpeed ?? 8.5} m/s`,
+            }));
+            card.appendChild(el('div', {
+              className: 'ed-kv',
+              text: `ground: accel=${compVal.groundAccel ?? 12.0} | decel=${compVal.groundDecel ?? 22.0} m/s²`,
+            }));
+            card.appendChild(el('div', {
+              className: 'ed-kv',
+              text: `air: accel=${compVal.airAccel ?? 10.0} | decel=${compVal.airDecel ?? 4.0} m/s²`,
             }));
           } else if (compName === 'particle') {
             card.appendChild(el('div', { className: 'ed-kv', text: `effect: ${compVal.effect ?? '-'}` }));

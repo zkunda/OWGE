@@ -139,8 +139,17 @@ export class AnimationResourceEditor extends ResourceEditor {
     const raw = this.currentGlbAnim?.extras?.rootMotion || null;
     const skel = this.glbAsset?.skeletons?.[0];
     const defaultBone = skel?.jointNames?.[0] || 0;
+    let usage = 'OFF';
+    if (raw && typeof raw === 'object') {
+      if (raw.usage === 'OFF' || raw.usage === 'MATCH_SPEED' || raw.usage === 'DRIVE_VELOCITY') {
+        usage = raw.usage;
+      } else if (raw.enabled !== false && raw.mode !== 'NONE' && (raw.enabled === true || Boolean(raw.mode))) {
+        usage = 'MATCH_SPEED';
+      }
+    }
     return {
-      enabled: raw ? raw.enabled !== false && (raw.mode ? raw.mode !== 'NONE' : Boolean(raw.enabled)) : false,
+      usage,
+      enabled: usage !== 'OFF',
       mode: raw?.mode && raw.mode !== 'NONE' ? raw.mode : 'FULL_3D',
       rootBone: raw?.rootBone ?? defaultBone,
       useGravity: raw?.useGravity !== undefined ? Boolean(raw.useGravity) : true,
@@ -171,9 +180,14 @@ export class AnimationResourceEditor extends ResourceEditor {
   applyRootMotionConfig(nextCfg) {
     if (!this.currentGlbAnim || !this.previewAnim || !this.selectedClipName) return;
 
+    const usage = (nextCfg.usage === 'DRIVE_VELOCITY' || nextCfg.usage === 'MATCH_SPEED' || nextCfg.usage === 'OFF')
+      ? nextCfg.usage
+      : (nextCfg.enabled ? 'MATCH_SPEED' : 'OFF');
+    const enabled = usage !== 'OFF';
     const normalized = {
-      enabled: Boolean(nextCfg.enabled),
-      mode: nextCfg.enabled ? (nextCfg.mode || 'FULL_3D') : 'NONE',
+      usage,
+      enabled,
+      mode: enabled ? (nextCfg.mode && nextCfg.mode !== 'NONE' ? nextCfg.mode : 'FULL_3D') : 'NONE',
       rootBone: nextCfg.rootBone ?? 0,
       useGravity: nextCfg.useGravity !== undefined ? Boolean(nextCfg.useGravity) : true,
     };
