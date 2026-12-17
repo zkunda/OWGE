@@ -325,3 +325,131 @@ test('ClipCatalog exports skeleton bones and clip metadata for AI context', () =
   assert.equal(catalog.clips[1].rootMotion, 'XZ_ONLY');
   assert.equal(catalog.clips[2].external, true);
 });
+
+test('AnimSM supports startOffset, Sync.marker, Speed Matching, and Start/Stop Distance Matching', () => {
+  function makeCurveClip(clipId, duration, distFn, { loop = false } = {}) {
+    const frameCount = 31;
+    const pos = new Float32Array(frameCount * 3);
+    const rot = new Float32Array(frameCount * 4);
+    const cumDist = new Float32Array(frameCount);
+    for (let f = 0; f < frameCount; f++) {
+      const t = (f / (frameCount - 1)) * duration;
+      const z = distFn(t);
+      pos[f * 3 + 2] = z;
+      rot[f * 4 + 3] = 1;
+      cumDist[f] = f === 0 ? 0 : cumDist[f - 1] + Math.abs(z - pos[(f - 1) * 3 + 2]);
+    }
+    const totalDist = cumDist[frameCount - 1];
+    return {
+      clipId,
+      duration,
+      loop,
+      rootMotionTrack: {
+        usage: 'MATCH_SPEED',
+        mode: 'XZ_ONLY',
+        useGravity: true,
+        sampleRate: 30,
+        frameCount,
+        duration,
+        refSpeed: totalDist / duration,
+        totalDist,
+        cumDist,
+        pos,
+        rot,
+      },
+    };
+  }
+
+  // Run: 匀速 4.0 m/s (1.0s -> 4.0m)
+  // Start: 加速曲线 2.0 * t^2 (1.0s -> 2.0m)
+  // Stop: 减速曲线 2.0 * (1 - (1 - t)^2) (1.0s -> 2.0m)
+  const clips = {
+    Wait: { clipId: 0, duration: 1.0, loop: true, rootMotionTrack: null },
+    Run: makeCurveClip(1, 1.0, (t) => 4.0 * t, { loop: true }),
+    Start: makeCurveClip(2, 1.0, (t) => 2.0 * t * t, { loop: false }),
+    StopL: makeCurveClip(3, 1.0, (t) => 2.0 * (1 - (1 - t) * (1 - t)), { loop: false }),
+    StopR: makeCurveClip(4, 1.0, (t) => 2.0 * (1 - (1 - t) * (1 - t)), { loop: false }),
+  };
+
+  class LocoSM {
+    params = {
+      speed: { type: 'float', value: 0, min: 0, max: 10 },
+      hasInput: { type: 'bool', value: false },
+      groundDecel: { type: 'float', value: 10.0, min: 1, max: 100 },
+    };
+    entry = 'loco';
+    states = {
+      loco: {
+        type: 'blend1d',
+        param: 'speed',
+        samples: [[0.0, 'Wait'], [4.0, 'Run']],
+        speedMatch: { param: 'speed', minRate: 0.5, maxRate: 2.0, minSpeed: 0.05 },
+      },
+      start: {
+        clip: 'Start',
+        loop: false,
+        distanceMatch: { mode: 'start', speedParam: 'speed', minRate: 0.5, maxRate: 2.0 },
+      },
+      stop_l: {
+        clip: 'StopL',
+        loop: false,
+        distanceMatch: { mode: 'stop', speedParam: 'speed', decelParam: 'groundDecel', maxRate: 2.0, settleRate: 1.0 },
+      },
+      stop_r: {
+        clip: 'StopR',
+        loop: false,
+        distanceMatch: { mode: 'stop', speedParam: 'speed', decelParam: 'groundDecel', maxRate: 2.0, settleRate: 1.0 },
+      },
+    };
+    syncMarkers = {
+      Run: [{ at: 0.0, name: 'foot_l' }, { at: 0.5, name: 'foot_r' }],
+      Start: [{ at: 0.0, name: 'foot_l' }, { at: 0.6, name: 'foot_r' }],
+    };
+    constructor({ Cond, Sync }) {
+      this.transitions = [
+        { from: 'loco', to: 'start', when: Cond.and(Cond.isTrue('hasInput'), Cond.lt('speed', 0.3)), duration: 0 },
+        { from: 'start', to: 'loco', when: Cond.gte('speed', 4.0), duration: 0, sync: Sync.marker },
+        { from: 'loco', to: 'stop_l', when: Cond.and(Cond.isFalse('hasInput'), Cond.gt('speed', 1.0), Cond.marker('foot_l')), duration: 0 },
+        { from: 'loco', to: 'stop_r', when: Cond.and(Cond.isFalse('hasInput'), Cond.gt('speed', 1.0), Cond.marker('foot_r')), duration: 0 },
+      ];
+    }
+  }
+
+  const sm = new AnimSM(LocoSM, null, {
+    validate: true,
+    clipResolver: (name) => clips[name] || null,
+  });
+
+  // 1. 起步 Start Distance Matching
+  sm.set('hasInput', true);
+  sm.set('speed', 0.2);
+  sm.update(0.1);
+  assert.equal(sm.activeStateName, 'start');
+  const tAfterStart1 = sm._blendStack[0].time;
+  assert.ok(tAfterStart1 >= 0.05 && tAfterStart1 <= 0.2, `Start DM time clamped properly: ${tAfterStart1}`);
+
+  // 推进到 Start 的 foot_r 区间（t >= 0.6）再切回 loco，验证 Sync.marker 对齐到 Run 的 foot_r (>= 0.5)
+  sm._blendStack[0].time = 0.7;
+  sm.set('speed', 6.0);
+  sm.update(0.1);
+  assert.equal(sm.activeStateName, 'loco');
+  // 2. Speed Matching: speed=6.0 / refSpeed=4.0 = 1.5x
+  assert.ok(Math.abs(sm._blendStack[0].playRate - 1.5) < 1e-3, `Expected playRate 1.5, got ${sm._blendStack[0].playRate}`);
+  assert.ok(sm._blendStack[0].time >= 0.5, `Expected Sync.marker to land in foot_r phase (>=0.5), got ${sm._blendStack[0].time}`);
+
+  // 3. 此时在 foot_r 阶段松键停步 -> 选中 stop_r，且 Stop Distance Matching 按 v^2 / 2a 自动计算初始 startOffset
+  // speed = 3.1623, decel = 10 -> remDist = 10 / 20 = 0.5m (totalDist=2.0m -> targetDist=1.5m -> t=0.5s)
+  sm._blendStack[0].time = 0.6; // foot_r
+  sm.set('speed', Math.sqrt(10.0));
+  sm.set('hasInput', false);
+  sm.update(0.05);
+  assert.equal(sm.activeStateName, 'stop_r');
+  assert.ok(sm._blendStack[0].time >= 0.45, `Expected Stop DM startOffset near 0.5s, got ${sm._blendStack[0].time}`);
+
+  // 4. 速度归零后应走 settleRate (1.0x) 继续播完，不出现 0/0 定格
+  const tBeforeSettle = sm._blendStack[0].time;
+  sm.set('speed', 0);
+  sm.update(0.1);
+  assert.ok(sm._blendStack[0].time > tBeforeSettle + 0.05, 'Stop animation should settle at 1.0x when speed hits 0');
+  assert.equal(sm._blendStack[0].playRate, 1.0);
+});

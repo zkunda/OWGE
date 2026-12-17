@@ -81,6 +81,9 @@ export class EntityBlackboard {
     // 1. 移动与物理切片（单写者：KCC / 移动控制器）
     this.locomotion = {
       speed: 0,
+      desiredSpeed: 0,
+      hasInput: null,
+      groundDecel: 22.0,
       velocity: [0, 0, 0],
       isGrounded: true,
       moveDir: [0, 0],

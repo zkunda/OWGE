@@ -132,6 +132,17 @@ export function validateAnimSM(script, { skeleton = null, clipNames = null } = {
     }
 
     checkNumberOrCallable(script, sDef.speed, `states.${sName}.speed`, errors);
+    checkNumberOrCallable(script, sDef.startOffset, `states.${sName}.startOffset`, errors);
+    if (sDef.speedMatch !== undefined && sDef.speedMatch !== null && typeof sDef.speedMatch !== 'object') {
+      errors.push(`states.${sName}.speedMatch: expected object.`);
+    }
+    if (sDef.distanceMatch !== undefined && sDef.distanceMatch !== null) {
+      if (typeof sDef.distanceMatch !== 'object') {
+        errors.push(`states.${sName}.distanceMatch: expected object.`);
+      } else if (sDef.distanceMatch.mode !== 'start' && sDef.distanceMatch.mode !== 'stop') {
+        errors.push(`states.${sName}.distanceMatch.mode: expected "start" or "stop", got "${sDef.distanceMatch.mode}".`);
+      }
+    }
     checkCallableOrMethod(script, sDef.onEnter, `states.${sName}.onEnter`, errors);
     checkCallableOrMethod(script, sDef.onUpdate, `states.${sName}.onUpdate`, errors);
     checkCallableOrMethod(script, sDef.onExit, `states.${sName}.onExit`, errors);

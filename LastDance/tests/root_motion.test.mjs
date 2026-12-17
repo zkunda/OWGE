@@ -430,3 +430,34 @@ test('Root Motion velocity drives Crashcat KCC and syncs accurately to SceneNode
   assert.ok(Math.abs(character.position[2] - 4.0) < 0.05, `expected KCC z~4.0, got ${character.position[2]}`);
   assert.ok(Math.abs(scene.localPos[playerNodeId * 3 + 2] - character.position[2]) < 1e-5);
 });
+
+test('*.anim.json sidecar overrides embedded GLB extras cleanly', async () => {
+  const { getAnimSidecarPath, applyAnimSidecarExtras } = await import('../src/resource/AnimationResourceStore.js');
+  const { VirtualFileSystem, MemoryFileSystem } = await import('../src/resource/VirtualFileSystem.js');
+
+  assert.equal(getAnimSidecarPath('/Player_Child/Animations/Move.glb'), '/Player_Child/Animations/Move.anim.json');
+
+  const vfs = new VirtualFileSystem();
+  const mem = new MemoryFileSystem('test');
+  mem.setFile('/Player_Child/Animations/Move.anim.json', JSON.stringify({
+    version: 1,
+    type: 'anim',
+    clips: {
+      Move_Run: {
+        rootMotion: { usage: 'DRIVE_VELOCITY', mode: 'XZ_ONLY', rootBone: 'Root', useGravity: true },
+      },
+    },
+  }));
+  vfs.mount('/', mem);
+
+  const anims = [
+    { name: 'Move_Run', extras: { rootMotion: { usage: 'MATCH_SPEED', mode: 'FULL_3D' } } },
+    { name: 'Move_Idle', extras: null },
+  ];
+
+  const applied = await applyAnimSidecarExtras(vfs, '/Player_Child/Animations/Move.glb', anims);
+  assert.equal(applied, 1);
+  assert.equal(anims[0].extras.rootMotion.usage, 'DRIVE_VELOCITY');
+  assert.equal(anims[0].extras.rootMotion.mode, 'XZ_ONLY');
+  assert.equal(anims[1].extras, null);
+});

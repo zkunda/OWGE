@@ -144,11 +144,11 @@ export function renderAnimRightPanel(container, editor) {
   rmChildren.push(
     el('div', {
       className: 'ed-hint',
-      text: 'Match Speed：由 KCC 加速度控速，Root Motion 提供参考步速自动缩放播速；Drive Displacement：由 Root Motion 直接覆写位移速度。保存后无损写入 .glb。',
+      text: 'Match Speed：由 KCC 加速度控速，Root Motion 提供参考步速自动缩放播速（仅适合走/跑等位移接近匀速的循环动作；停步、起步等剧烈变速动作不适用，易在末段定格或脚滑）；Drive Displacement：由 Root Motion 直接覆写位移速度。保存后写入同目录 *.anim.json。',
     })
   );
 
-  const rmSec = createSection('Root Motion (animation.extras)', ...rmChildren);
+  const rmSec = createSection('Root Motion (*.anim.json)', ...rmChildren);
   container.appendChild(rmSec);
 
   const previewSec = createSection('In-Place Preview Controls',
@@ -162,7 +162,7 @@ export function renderAnimRightPanel(container, editor) {
     })),
     el('div', { className: 'ed-toolbar-row' },
       createButton('Reset Pos', () => editor.resetPreviewTransform()),
-      createButton('Save .glb', () => editor.save({ overwriteVfs: false }), { variant: 'primary' })
+      createButton('Save .anim.json', () => editor.save({ overwriteVfs: true }), { variant: 'primary' })
     )
   );
   container.appendChild(previewSec);

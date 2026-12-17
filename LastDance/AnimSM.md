@@ -140,7 +140,8 @@ export default class PlayerChildAnimSM {
 | `static meta` | 否 | `{ skeleton: string, boneMasks?: Record<string, { rootBone: string, includeChildren?: boolean }> }`。`includeChildren` 默认 `true`，生成 0/1 骨骼遮罩。 |
 | `params` | 否 | 黑板参数声明。支持 `type`: `'float' \| 'int' \| 'bool' \| 'trigger' \| 'string'`，可选 `value`（默认值）、`min`、`max`、`options`。 |
 | `entry` | **是** | 初始进入的状态名，必须存在于 `states` 中。 |
-| `states` | **是** | 扁平状态字典，键为状态名。支持两种类型：`type: 'clip'`（默认，字段 `clip`, `loop=true`）与 `type: 'blend1d'`（字段 `param`, `samples: [val, clipName][]`, `loop=true`）。公共可选字段：`speed`（数字/方法名/函数）、`tags: string[]`、`onEnter`、`onUpdate`、`onExit`。 |
+| `states` | **是** | 扁平状态字典，键为状态名。支持两种类型：`type: 'clip'`（默认，字段 `clip`, `loop=true`）与 `type: 'blend1d'`（字段 `param`, `samples: [val, clipName][]`, `loop=true`）。公共可选字段：`speed`（播速倍率数字/方法名/函数）、`startOffset`（进场起始时间秒数/方法名/函数）、`speedMatch`（匀速循环步速匹配配置）、`distanceMatch`（起步/停步距离匹配配置）、`driveVelocity`（是否覆写 KCC 速度，`null` 继承资产 `usage`）、`tags: string[]`、`onEnter`、`onUpdate`、`onExit`。 |
+| `syncMarkers` | 否 | 按 Clip 名称挂载的相位标记表：`{ [clipName]: [{ at: number, name: string }] }`（`at ∈ [0, 1)`）。用于 `Start → Run` 对齐左右脚相位（`Sync.marker`）与 `Run → Stop` 选脚（`Cond.marker`）。 |
 | `transitions` | 否 | 过渡规则数组。来源支持 `from: string`、`fromTag: string` 或 `any: true`（任意状态，默认不自切除非 `allowSelf: true`）；目标 `to: string`；可选 `priority`（默认 `0`，大者优先）、`when`（条件函数/方法名）、`duration`（秒，默认 `0.15`）、`curve`（曲线函数/方法名，默认 `Blend.linear`）、`sync`（相位同步函数/方法名，默认 `Sync.reset`）。 |
 | `layers` | 否 | 分层叠加数组。每项 `{ name, mask, clip, loop=true, speed=1, weight }`，`mask` 对应 `static meta.boneMasks` 中的遮罩名，`weight` 为数字/函数/方法名（结果钳制在 `[0, 1]`）。 |
 | `notifies` | 否 | 按 Clip 名称挂载的时间轴事件表：`{ [clipName]: [{ at: number, call: string \| Function }] }`。`at` 为归一化进度 `[0, 1]`（或当 `unit: 'sec'` 时为秒数）；跨帧越过 `at` 时触发（含循环回绕检测）。 |
@@ -161,6 +162,9 @@ export default class PlayerChildAnimSM {
 - `ctx.stateTime`：当前状态已播放秒数
 - `ctx.duration`：当前状态代表性时长（秒）
 - `ctx.normalizedTime`：当前状态归一化进度（非循环状态钳制在 `[0, 1]`，循环状态为 `stateTime / duration`）
+- `ctx.refSpeed`：当前状态经 `blend1d` 加权与节点水平 `localScale` 换算后的参考水平步速（m/s）
+- `ctx.playRate`：当前状态本帧实际生效的播放倍率
+- `ctx.activeMarker` / `ctx.markerPhase`：当前状态最近越过的 `syncMarkers` 名称（如 `'foot_l'` / `'foot_r'`）及区段内进度 `[0, 1)`
 - `ctx.dt`：当前帧步长（秒）
 - 便捷代理：`ctx.get(name)`、`ctx.set(name, val)`、`ctx.trigger(name)`、`ctx.emit(event, payload)`
 
@@ -172,6 +176,7 @@ export default class PlayerChildAnimSM {
 | `Cond.triggered(name)` | 检查 `trigger` 参数是否为真（匹配并实际执行过渡后自动复位为 `false`） |
 | `Cond.exitTime(norm = 0.9)` | 当前状态 `normalizedTime >= norm` |
 | `Cond.after(seconds)` | 当前状态 `stateTime >= seconds` |
+| `Cond.marker(name)` | 当前状态激活的 `syncMarkers` 名称等于 `name`（如 `Run → Stop` 选左/右脚停步 Clip） |
 | `Cond.and(...fns)` / `Cond.or(...fns)` / `Cond.not(fn)` | 逻辑组合器 |
 
 ### 4.3 内置混合曲线与权重库 `Blend`
@@ -184,12 +189,27 @@ export default class PlayerChildAnimSM {
 | `Blend.dampBool(paramName, fadeInSec, fadeOutSec)` | 有状态权重阻尼工厂：布尔为真时按 `fadeInSec` 平滑升至 `1`，为假时按 `fadeOutSec` 平滑降至 `0`（适合 `layers[].weight`） |
 | `Blend.dampFloat(paramName, speed)` | 对浮点参数做指数平滑阻尼 |
 
-### 4.4 内置相位同步库 `Sync`
+### 4.4 内置相位同步与起始偏移库 `Sync`
 | 函数 | 签名 / 说明 |
 | :--- | :--- |
-| `Sync.reset(fromEntry, toState, ctx)` | 返回 `0`（目标状态从头播放，默认） |
+| `Sync.reset(fromEntry, toState, ctx)` | 返回 `0`（目标状态从头播放，默认；若目标状态配置了 `startOffset` 或 `distanceMatch.mode === 'stop'` 则自动生效） |
+| `Sync.offset(seconds)` / `Sync.normalizedOffset(norm)` | 指定固定起始播放偏移（秒数或归一化进度 `[0, 1]`） |
 | `Sync.normalized(fromEntry, toState, ctx)` | 按来源状态的归一化小数相位 `fract(fromNorm) * toDuration` 切入（走/跑、步态切换防劈叉） |
+| `Sync.marker(fromEntry, toState, ctx)` | 按来源状态的 `syncMarkers` 脚相位（`activeMarker` + `markerPhase`）对齐目标状态起始时间（如 `Start → Run`） |
+| `Sync.stopDistance(speedParam, decelParam)` | 按剩余刹停距离 $d_{\text{remain}} = v^2 / (2a)$ 反查停步动画的初始切入时间 |
 | `Sync.continue(fromEntry, toState, ctx)` | 保持目标状态上次离开时的时间继续播放 |
+
+### 4.5 标准移动闭环：Play Start Offset / Speed Matching / Distance Matching
+1. **Play Start Offset（进场起始时间优先级）**：
+   - 过渡规则显式配置非默认 `sync`（如 `Sync.marker` / `Sync.offset`）> 目标状态 `startOffset` > `distanceMatch: { mode: 'stop' }` 自动按剩余刹停距离反查 > 默认 `0`。
+2. **Speed Matching（`speedMatch`，适用于匀速循环动作 Walk / Run / Dash）**：
+   - 配置 `speedMatch: { param: 'speed', minRate: 0.55, maxRate: 2.2, minSpeed: 0.05 }`；
+   - 运行期按 `playRate = clamp(actualSpeed / ctx.refSpeed, minRate, maxRate)` 缩放播速（可与 `speed` 倍率叠乘）。
+3. **Distance Matching（`distanceMatch`，适用于非匀速 Start / Stop 动作）**：
+   - 依赖 `AnimationResourceStore` 烘焙在 `clip.rootMotionTrack.cumDist` 上的单调累积水平位移曲线，通过 O(log N) 二分查找直接驱动时间轴（无 `cumDist` 时自动安全回退 `1.0x`）：
+     - **起步（`mode: 'start'`）**：每帧累加已走距离 `dmDistance += speed * dt`（或读 `distanceParam`）反查 `cumDist`，并以 `[dt * minRate, dt * maxRate]` 限幅保留开头前摇帧；
+     - **停步（`mode: 'stop'`）**：入场与每帧按剩余刹停距离 $d_{\text{remain}} = v^2 / (2 \cdot \text{decel})$ 倒查 `totalDist - cumDist`，单调前进（限幅 `maxRate`）；一旦 KCC 刹停（$d_{\text{remain}} \le 10^{-3}$），自动切入 `settleRate`（默认 `1.0x`）播完收脚余韵帧，彻底避免 `0/0` 定格。
+   - **与 Sync Marker 职责分离**：进出 Start/Stop 时，`Sync Marker` 负责 `Run → Stop` 选左/右脚 Clip（`Cond.marker`）与 `Start → Run` 落脚对齐（`Sync.marker`），不与 Distance Matching 争抢时间轴。
 
 ---
 

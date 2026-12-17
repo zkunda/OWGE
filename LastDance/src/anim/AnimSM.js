@@ -15,6 +15,50 @@ import { validateAnimSM } from './AnimSMValidator.js';
 const INVALID_ID = 0xFFFFFFFF;
 const MAX_STACK_DEPTH = 4;
 
+/**
+ * 在单调累积距离曲线 `track.cumDist` 上二分查找对应时间 `t ∈ [0, duration]`（零 GC）。
+ * @param {object | null} track
+ * @param {number} targetLocalDist
+ */
+function findTimeForDistance(track, targetLocalDist) {
+  const cum = track?.cumDist;
+  const n = track?.frameCount || 0;
+  const dur = track?.duration || 0;
+  if (!cum || n < 2 || dur <= 1e-5) return 0;
+  if (targetLocalDist <= 0) return 0;
+  const total = cum[n - 1];
+  if (total <= 1e-6 || targetLocalDist >= total) return dur;
+
+  let lo = 0;
+  let hi = n - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (cum[mid] <= targetLocalDist) lo = mid;
+    else hi = mid;
+  }
+  const d0 = cum[lo];
+  const d1 = cum[hi];
+  const span = d1 - d0;
+  const frac = span > 1e-6 ? (targetLocalDist - d0) / span : 0;
+  const f = lo + frac;
+  return (f / (n - 1)) * dur;
+}
+
+/**
+ * 停步 Distance Matching：查找距离末帧剩余位移正好等于 `remainingLocalDist` 的时间 `t`（零 GC）。
+ */
+function findTimeForRemainingDistance(track, remainingLocalDist) {
+  const cum = track?.cumDist;
+  const n = track?.frameCount || 0;
+  const dur = track?.duration || 0;
+  if (!cum || n < 2 || dur <= 1e-5) return 0;
+  const total = cum[n - 1];
+  if (total <= 1e-6) return 0;
+  if (remainingLocalDist <= 0) return dur;
+  if (remainingLocalDist >= total) return 0;
+  return findTimeForDistance(track, total - remainingLocalDist);
+}
+
 function resolveCallable(script, fnOrName) {
   if (typeof fnOrName === 'function') return fnOrName;
   if (typeof fnOrName === 'string' && typeof script[fnOrName] === 'function') {
@@ -100,12 +144,16 @@ export class AnimSM {
       duration: 0,
       normalizedTime: 0,
       refSpeed: 0,
+      playRate: 1.0,
+      activeMarker: null,
+      markerPhase: 0,
       dt: 0,
       get: (name) => this.get(name),
       set: (name, val) => this.set(name, val),
       trigger: (name) => this.trigger(name),
       emit: (ev, payload) => this.emit(ev, payload),
     };
+    this._markerScratch = { marker: null, phase: 0 };
 
     // 预分配 Flatten BlendPlan
     this._blendPlan = {
@@ -130,6 +178,7 @@ export class AnimSM {
     this._transitions = [];
     this._layers = [];
     this._notifies = new Map();
+    this._syncMarkers = new Map();
     this._blendStack = [];
     this._fullBodyMontage = null;
     this._layerMontage = null;
@@ -246,6 +295,28 @@ export class AnimSM {
         tags: Array.isArray(def.tags) ? def.tags : [],
         speedValue: typeof def.speed === 'number' ? def.speed : 1.0,
         speedFn: typeof def.speed === 'number' ? null : resolveCallable(script, def.speed),
+        startOffsetValue: typeof def.startOffset === 'number' ? Math.max(0, def.startOffset) : 0,
+        startOffsetFn: typeof def.startOffset === 'number' ? null : resolveCallable(script, def.startOffset),
+        speedMatch: def.speedMatch && typeof def.speedMatch === 'object'
+          ? {
+              param: def.speedMatch.param || def.param || 'speed',
+              minRate: typeof def.speedMatch.minRate === 'number' ? def.speedMatch.minRate : 0.55,
+              maxRate: typeof def.speedMatch.maxRate === 'number' ? def.speedMatch.maxRate : 2.2,
+              minSpeed: typeof def.speedMatch.minSpeed === 'number' ? def.speedMatch.minSpeed : 0.05,
+            }
+          : null,
+        distanceMatch: def.distanceMatch && typeof def.distanceMatch === 'object'
+          ? {
+              mode: def.distanceMatch.mode === 'stop' ? 'stop' : 'start',
+              speedParam: def.distanceMatch.speedParam || 'speed',
+              decelParam: def.distanceMatch.decelParam || 'groundDecel',
+              distanceParam: def.distanceMatch.distanceParam || null,
+              minRate: typeof def.distanceMatch.minRate === 'number' ? def.distanceMatch.minRate : 0.5,
+              maxRate: typeof def.distanceMatch.maxRate === 'number' ? def.distanceMatch.maxRate : 2.0,
+              settleRate: typeof def.distanceMatch.settleRate === 'number' ? def.distanceMatch.settleRate : 1.0,
+              fallbackDecel: typeof def.distanceMatch.fallbackDecel === 'number' ? def.distanceMatch.fallbackDecel : 22.0,
+            }
+          : null,
         onEnter: resolveCallable(script, def.onEnter),
         onUpdate: resolveCallable(script, def.onUpdate),
         onExit: resolveCallable(script, def.onExit),
@@ -339,6 +410,25 @@ export class AnimSM {
         );
       }
     }
+
+    // 7. 编译 Sync Markers（按归一化进度升序，支持左右脚相位对齐与选 Clip）
+    this._syncMarkers.clear();
+    if (script.syncMarkers && typeof script.syncMarkers === 'object') {
+      for (const [clipName, list] of Object.entries(script.syncMarkers)) {
+        if (!Array.isArray(list) || list.length === 0) continue;
+        const normalized = list
+          .filter((m) => m && typeof m.name === 'string' && typeof m.at === 'number')
+          .map((m) => {
+            const raw = m.at;
+            const at = raw - Math.floor(raw);
+            return { at, name: m.name };
+          })
+          .sort((a, b) => a.at - b.at);
+        if (normalized.length > 0) {
+          this._syncMarkers.set(clipName, normalized);
+        }
+      }
+    }
   }
 
   _enterInitialState() {
@@ -353,6 +443,8 @@ export class AnimSM {
       time: 0,
       prevTime: 0,
       duration: state.duration,
+      playRate: 1.0,
+      dmDistance: 0,
       currentWeight: 1.0,
       weightSnapshot: 1.0,
       fadeElapsed: 0,
@@ -514,6 +606,86 @@ export class AnimSM {
     return 0;
   }
 
+  _getStatePrimaryClipName(state) {
+    if (!state) return null;
+    if (state.type === 'clip') return state.clipName;
+    if (state.type === 'blend1d' && Array.isArray(state.samples) && state.samples.length > 0) {
+      const val = Number(this.get(state.param)) || 0;
+      const samples = state.samples;
+      if (samples.length === 1 || val <= samples[0].value) return samples[0].clipName;
+      if (val >= samples[samples.length - 1].value) return samples[samples.length - 1].clipName;
+      let idx = 0;
+      while (idx + 1 < samples.length && samples[idx + 1].value < val) idx++;
+      const s0 = samples[idx];
+      const s1 = samples[idx + 1];
+      const alpha = (val - s0.value) / Math.max(1e-6, s1.value - s0.value);
+      return alpha >= 0.5 ? s1.clipName : s0.clipName;
+    }
+    return null;
+  }
+
+  _getEntryMarkerInfo(entry) {
+    const out = this._markerScratch;
+    out.marker = null;
+    out.phase = 0;
+    if (!entry || !entry.state || entry.duration <= 1e-5) return out;
+    const clipName = this._getStatePrimaryClipName(entry.state);
+    const markers = clipName ? this._syncMarkers.get(clipName) : null;
+    if (!markers || markers.length === 0) return out;
+
+    const rawNorm = entry.time / entry.duration;
+    const norm = entry.state.loop ? (rawNorm - Math.floor(rawNorm)) : Math.min(0.999999, Math.max(0, rawNorm));
+
+    let curIdx = markers.length - 1;
+    for (let i = 0; i < markers.length; i++) {
+      if (markers[i].at <= norm + 1e-6) curIdx = i;
+      else break;
+    }
+    const cur = markers[curIdx];
+    const next = markers[(curIdx + 1) % markers.length];
+    let span = next.at - cur.at;
+    if (span <= 1e-6) span += 1.0;
+    let delta = norm - cur.at;
+    if (delta < 0) delta += 1.0;
+
+    out.marker = cur.name;
+    out.phase = Math.max(0, Math.min(1, delta / span));
+    return out;
+  }
+
+  computeMarkerSyncTime(fromEntry, toState) {
+    if (!fromEntry || !toState || toState.duration <= 1e-5) return 0;
+    const info = this._getEntryMarkerInfo(fromEntry);
+    const toClipName = this._getStatePrimaryClipName(toState);
+    const toMarkers = toClipName ? this._syncMarkers.get(toClipName) : null;
+    if (!info.marker || !toMarkers || toMarkers.length === 0) {
+      return Sync.normalized(fromEntry, toState, this._ctx);
+    }
+    const idx = toMarkers.findIndex((m) => m.name === info.marker);
+    if (idx < 0) {
+      return Sync.normalized(fromEntry, toState, this._ctx);
+    }
+    const cur = toMarkers[idx];
+    const next = toMarkers[(idx + 1) % toMarkers.length];
+    let span = next.at - cur.at;
+    if (span <= 1e-6) span += 1.0;
+    let targetNorm = cur.at + info.phase * span;
+    targetNorm = targetNorm - Math.floor(targetNorm);
+    return targetNorm * toState.duration;
+  }
+
+  computeStopMatchTime(state, speedParam = 'speed', decelParam = 'groundDecel') {
+    if (!state || state.type !== 'clip') return 0;
+    const track = state.clip?.rootMotionTrack;
+    if (!track?.cumDist || !(track.totalDist > 1e-5)) return 0;
+    const spd = Math.max(0, Number(this.get(speedParam)) || 0);
+    const rawDecel = Number(this.get(decelParam));
+    const decel = rawDecel > 1e-3 ? rawDecel : (state.distanceMatch?.fallbackDecel || 22.0);
+    const remWorldDist = (spd * spd) / (2.0 * decel);
+    const scale = Math.max(1e-4, this._getHorizontalScale());
+    return findTimeForRemainingDistance(track, remWorldDist / scale);
+  }
+
   _syncCtxForEntry(entry, dt) {
     const ctx = this._ctx;
     ctx.state = entry ? entry.stateName : '';
@@ -526,6 +698,10 @@ export class AnimSM {
       ctx.normalizedTime = 0;
     }
     ctx.refSpeed = entry ? this._computeStateRefSpeed(entry.state) : 0;
+    ctx.playRate = entry ? (entry.playRate ?? 1.0) : 1.0;
+    const mInfo = this._getEntryMarkerInfo(entry);
+    ctx.activeMarker = mInfo.marker;
+    ctx.markerPhase = mInfo.phase;
     ctx.dt = dt;
     return ctx;
   }
@@ -587,7 +763,21 @@ export class AnimSM {
       : 0;
 
     this._syncCtxForEntry(fromEntry, 0);
-    const startTime = Number(syncFn(fromEntry, toState, this._ctx)) || 0;
+    let startTime = 0;
+    if (syncFn && !syncFn._isDefaultReset) {
+      startTime = Number(syncFn(fromEntry, toState, this._ctx)) || 0;
+    } else if (toState.startOffsetFn) {
+      startTime = Number(toState.startOffsetFn(this._ctx)) || 0;
+    } else if (toState.startOffsetValue > 0) {
+      startTime = toState.startOffsetValue;
+    } else if (toState.distanceMatch?.mode === 'stop') {
+      startTime = this.computeStopMatchTime(
+        toState,
+        toState.distanceMatch.speedParam,
+        toState.distanceMatch.decelParam
+      );
+    }
+    if (startTime < 0 || !Number.isFinite(startTime)) startTime = 0;
 
     const isInstant = duration <= 1e-4 || Boolean(curveFn?._isInstant);
     if (isInstant) {
@@ -604,6 +794,8 @@ export class AnimSM {
         time: startTime,
         prevTime: startTime,
         duration: toState.duration,
+        playRate: 1.0,
+        dmDistance: 0,
         currentWeight: 1.0,
         weightSnapshot: 1.0,
         fadeElapsed: 0,
@@ -640,6 +832,8 @@ export class AnimSM {
         time: startTime,
         prevTime: startTime,
         duration: toState.duration,
+        playRate: 1.0,
+        dmDistance: 0,
         currentWeight: 0.0,
         weightSnapshot: 0.0,
         fadeElapsed: 0,
@@ -920,14 +1114,62 @@ export class AnimSM {
     // 2. 评估状态机过渡
     this._evaluateTransitions(dt);
 
-    // 3. 推进 Blend Stack 时间与混合权重
+    // 3. 推进 Blend Stack 时间与混合权重（支持 Distance Matching / Speed Matching / 自定义 speed）
     for (let i = 0; i < this._blendStack.length; i++) {
       const entry = this._blendStack[i];
       const st = entry.state;
       this._syncCtxForEntry(entry, dt);
-      const spd = st.speedFn ? (Number(st.speedFn(this._ctx)) || 0) : st.speedValue;
       entry.prevTime = entry.time;
-      entry.time += dt * spd;
+
+      const dm = st.distanceMatch;
+      const dmTrack = dm && st.type === 'clip' ? st.clip?.rootMotionTrack : null;
+      if (dm && dmTrack?.cumDist && dmTrack.totalDist > 1e-5 && dt > 1e-6) {
+        const scale = Math.max(1e-4, this._getHorizontalScale());
+        const spd = Math.max(0, Number(this.get(dm.speedParam)) || 0);
+        if (dm.mode === 'start') {
+          if (dm.distanceParam) {
+            entry.dmDistance = Math.max(entry.dmDistance, Number(this.get(dm.distanceParam)) || 0);
+          } else {
+            entry.dmDistance += spd * dt;
+          }
+          const targetT = findTimeForDistance(dmTrack, entry.dmDistance / scale);
+          const minStep = dt * dm.minRate;
+          const maxStep = dt * dm.maxRate;
+          const step = Math.max(minStep, Math.min(maxStep, targetT - entry.time));
+          entry.time = st.loop ? (entry.time + step) : Math.min(entry.duration, entry.time + step);
+          entry.playRate = step / dt;
+        } else {
+          const rawDecel = Number(this.get(dm.decelParam));
+          const decel = rawDecel > 1e-3 ? rawDecel : dm.fallbackDecel;
+          const remWorldDist = (spd * spd) / (2.0 * decel);
+          if (remWorldDist > 1e-3) {
+            const targetT = findTimeForRemainingDistance(dmTrack, remWorldDist / scale);
+            const rawStep = Math.max(0, targetT - entry.time);
+            const step = Math.min(dt * dm.maxRate, rawStep);
+            entry.time = Math.min(entry.duration, entry.time + step);
+            entry.playRate = step / dt;
+          } else {
+            // 角色已刹停：余韵/收脚帧按 settleRate 正常播完，彻底规避 0/0 定格
+            const step = dt * dm.settleRate;
+            entry.time = Math.min(entry.duration, entry.time + step);
+            entry.playRate = dm.settleRate;
+          }
+        }
+      } else {
+        let rate = 1.0;
+        if (st.speedMatch) {
+          const actualSpd = Number(this.get(st.speedMatch.param)) || 0;
+          const ref = this._ctx.refSpeed;
+          if (ref > 1e-3 && actualSpd > st.speedMatch.minSpeed) {
+            rate = Math.min(st.speedMatch.maxRate, Math.max(st.speedMatch.minRate, actualSpd / ref));
+          }
+        }
+        const manualSpd = st.speedFn ? (Number(st.speedFn(this._ctx)) || 0) : st.speedValue;
+        const finalRate = rate * manualSpd;
+        entry.playRate = finalRate;
+        entry.time += dt * finalRate;
+      }
+
       st.onUpdate?.(this._ctx);
 
       if (entry.isFadingOut) {
@@ -1163,15 +1405,20 @@ export class AnimSM {
       });
     }
 
-    const stack = this._blendStack.map((e) => ({
-      state: e.stateName,
-      type: e.state.type,
-      weight: e.currentWeight,
-      time: e.time,
-      duration: e.duration,
-      normalizedTime: e.duration > 1e-5 ? (e.time / e.duration) : 0,
-      fadingOut: e.isFadingOut,
-    }));
+    const stack = this._blendStack.map((e) => {
+      const mInfo = this._getEntryMarkerInfo(e);
+      return {
+        state: e.stateName,
+        type: e.state.type,
+        weight: e.currentWeight,
+        time: e.time,
+        duration: e.duration,
+        playRate: e.playRate ?? 1.0,
+        marker: mInfo.marker,
+        normalizedTime: e.duration > 1e-5 ? (e.time / e.duration) : 0,
+        fadingOut: e.isFadingOut,
+      };
+    });
 
     const stateDetails = [];
     for (const st of this._states.values()) {

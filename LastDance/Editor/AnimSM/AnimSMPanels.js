@@ -238,7 +238,9 @@ export function renderAnimSMRightPanel(container, editor) {
       stackBody.innerHTML = '';
 
       for (const item of nextSnap.stack) {
-        const meta = `${item.time.toFixed(2)}s/${item.duration.toFixed(2)}s ${item.fadingOut ? '[Out]' : '[Act]'}`;
+        const rateStr = item.playRate !== undefined ? ` ${Number(item.playRate).toFixed(2)}x` : '';
+        const markerStr = item.marker ? ` [${item.marker}]` : '';
+        const meta = `${item.time.toFixed(2)}s/${item.duration.toFixed(2)}s${rateStr}${markerStr} ${item.fadingOut ? '[Out]' : '[Act]'}`;
         stackBody.appendChild(renderBar(item.state, item.weight, meta, item.fadingOut ? 'is-out' : 'is-active'));
       }
       if (Array.isArray(nextSnap.activeClips) && nextSnap.activeClips.length > 0) {

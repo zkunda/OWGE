@@ -314,9 +314,12 @@ export class StandaloneFramework {
       let rmGravity = true;
       let rmMode = 'NONE';
       if (this.playerAnimSM && this.playerBlackboard) {
-        // 写入真实加速后的水平速率，由 AnimSM 结合 Root Motion 参考步速（ctx.refSpeed）匹配播放倍率
+        // 写入真实加速后的水平速率与输入意图，由 AnimSM 结合 Distance Matching / Speed Matching 驱动动画
         const loco = this.playerBlackboard.locomotion;
         loco.speed = actualSpeed;
+        loco.desiredSpeed = len > 0.01 ? desiredSpeed : 0;
+        loco.hasInput = len > 0.01;
+        loco.groundDecel = this.groundDecel;
         loco.isGrounded = onGroundBefore;
         loco.moveDir[0] = dirX;
         loco.moveDir[1] = dirZ;

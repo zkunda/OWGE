@@ -16,6 +16,61 @@ const CLIP_BLOCK_ALIGN = 256;
 const VALID_ROOT_MOTION_MODES = new Set(['NONE', 'XZ_ONLY', 'XZ_YAW', 'FULL_3D']);
 const VALID_ROOT_MOTION_USAGES = new Set(['OFF', 'MATCH_SPEED', 'DRIVE_VELOCITY']);
 
+export const ANIM_SIDECAR_SUFFIX = '.anim.json';
+
+/**
+ * 由 `.glb` / `.gltf` 逻辑路径推导同目录纯文本动画配置路径（如 `Move.glb` -> `Move.anim.json`）。
+ * @param {string} glbPath
+ */
+export function getAnimSidecarPath(glbPath) {
+  if (!glbPath || typeof glbPath !== 'string') return '';
+  if (/\.(glb|gltf)$/i.test(glbPath)) {
+    return glbPath.replace(/\.(glb|gltf)$/i, ANIM_SIDECAR_SUFFIX);
+  }
+  return `${glbPath}${ANIM_SIDECAR_SUFFIX}`;
+}
+
+/**
+ * 若 `.glb` 同目录存在同名 `*.anim.json`（纯文本 AI/Git 友好侧车文件），
+ * 自动读取并将其 `clips[clipName]` 合并覆写到对应动画的 `extras` 上。
+ * @param {object | null} vfs
+ * @param {string} glbLogicalPath
+ * @param {Array<object>} animations
+ */
+export async function applyAnimSidecarExtras(vfs, glbLogicalPath, animations) {
+  if (!vfs || !glbLogicalPath || !Array.isArray(animations) || animations.length === 0) {
+    return 0;
+  }
+  const sidecarPath = normalizeLogicalPath(getAnimSidecarPath(glbLogicalPath));
+  if (!sidecarPath || !vfs.exists?.(sidecarPath)) {
+    return 0;
+  }
+  let doc = null;
+  try {
+    const text = await vfs.readText(sidecarPath);
+    doc = JSON.parse(text);
+  } catch (err) {
+    if (typeof console !== 'undefined') {
+      console.warn(`[AnimationResourceStore] Failed to parse sidecar "${sidecarPath}":`, err);
+    }
+    return 0;
+  }
+  const clipsMap = doc?.clips;
+  if (!clipsMap || typeof clipsMap !== 'object') return 0;
+
+  let applied = 0;
+  for (let i = 0; i < animations.length; i++) {
+    const anim = animations[i];
+    if (!anim?.name) continue;
+    const patch = clipsMap[anim.name];
+    if (!patch || typeof patch !== 'object') continue;
+    const prev = (anim.extras && typeof anim.extras === 'object') ? anim.extras : {};
+    anim.extras = { ...prev, ...patch };
+    applied++;
+  }
+  return applied;
+}
+
 /**
  * 连续 Arena 空闲块合并分配器（用于 sharedClipPosesBuffer 帧表显存管理）
  */
@@ -498,6 +553,10 @@ export class AnimationResourceStore {
     const anim = (glbAnim?.lazy && typeof glbAnim.decode === 'function')
       ? glbAnim.decode()
       : glbAnim;
+    // 确保运行期（如 *.anim.json 侧车或编辑器实时修改）覆写到 glbAnim.extras 的配置在 lazy 解码后仍生效
+    if (anim && glbAnim && anim !== glbAnim && glbAnim.extras !== undefined) {
+      anim.extras = glbAnim.extras;
+    }
     const boneCount = skeleton.boneCount;
     const alignedBoneCount = Math.ceil(boneCount / 16) * 16;
     const duration = anim && anim.duration > 0 ? anim.duration : 0;
@@ -726,9 +785,25 @@ export class AnimationResourceStore {
     );
 
     let rootRefSpeed = 0;
+    let rootTotalDist = 0;
+    let rootCumDist = null;
     if (hasRootMotion && rootPosTrack && frameCount >= 2 && duration > 1e-5) {
+      rootCumDist = new Float32Array(frameCount);
+      rootCumDist[0] = 0;
+      let acc = 0;
+      for (let f = 1; f < frameCount; f++) {
+        const p0 = (f - 1) * 3;
+        const p1 = f * 3;
+        acc += Math.hypot(
+          rootPosTrack[p1 + 0] - rootPosTrack[p0 + 0],
+          rootPosTrack[p1 + 2] - rootPosTrack[p0 + 2]
+        );
+        rootCumDist[f] = acc;
+      }
+      rootTotalDist = acc;
       const endOff = (frameCount - 1) * 3;
-      rootRefSpeed = Math.hypot(rootPosTrack[endOff + 0], rootPosTrack[endOff + 2]) / duration;
+      const chordDist = Math.hypot(rootPosTrack[endOff + 0], rootPosTrack[endOff + 2]);
+      rootRefSpeed = Math.max(rootTotalDist, chordDist) / duration;
     }
 
     const clip = {
@@ -754,6 +829,8 @@ export class AnimationResourceStore {
             frameCount,
             duration,
             refSpeed: rootRefSpeed,
+            totalDist: rootTotalDist,
+            cumDist: rootCumDist,
             pos: rootPosTrack,
             rot: rootRotTrack,
           }
@@ -898,6 +975,7 @@ export class AnimationResourceStore {
         _sourceNodes: sourceNodes,
         _sourcePath: normPath,
       }));
+      await applyAnimSidecarExtras(rm.vfs, normPath, taggedAnims);
 
       if (targetGlbAsset && Array.isArray(targetGlbAsset.animations)) {
         if (!targetGlbAsset.animationNameMap) {

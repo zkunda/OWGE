@@ -129,7 +129,9 @@ SkeletonBoneMeta (112 Bytes, 0 padding):
    - 从初始局部 TRS 提取 `restPose`；向上补齐到 **16 的倍数** 后向 `sharedSkeletonBuffer` 的 `PagedSlabAllocator` 申请空间上传。
 4. **动画重采样与 Root 剥离（`AnimationClip`）**：
    - **定频采样**：按目标采样率（默认 `30 Hz`，支持单 Clip 配置 `60 Hz`）对 glTF 稀疏关键帧（`STEP / LINEAR / CUBICSPLINE`）统一重采样为密集 `LocalBonePose` 数组；未在当前 Clip 出现动画轨道的骨骼自动填充 `Skeleton.restPose`；
-   - **`.glb` 单动画元数据配置（`animation.extras.rootMotion`）**：`GLBParser` 保留每个动画的 `extras`（对应 Three.js 导出时的 `clip.userData`），`ResourceManager` 烘焙 Clip 时自动读取（不读取 glTF 根级 `extras`）：
+   - **纯文本侧车配置（`*.anim.json`）与 `.glb` 内置 `extras.rootMotion`**：
+     - 推荐将动画包的 Root Motion 等导入配置保存在同目录同名纯文本侧车文件 **`*.anim.json`**（如 `Move.glb` 旁放 `Move.anim.json`，结构为 `{ "version": 1, "type": "anim", "clips": { "<clipName>": { "rootMotion": { ... } } } }`），便于 AI 直接读写、Git Diff 审查与美术重导 `.glb` 不丢配置；
+     - 加载 `.glb` 时若同目录存在 `*.anim.json`，自动合并并优先覆盖 `.glb` 内置的 `animation.extras`；若无侧车文件则兼容回退读取 `.glb` 内置 `animation.extras`（不读取 glTF 根级 `extras`）：
      ```json
      {
        "rootMotion": {
@@ -173,6 +175,7 @@ SkeletonBoneMeta (112 Bytes, 0 padding):
 2. **Root Motion 提供参考步速（`ctx.refSpeed`）并驱动动画加速**：
    - 烘焙阶段在 `clip.rootMotionTrack.refSpeed` 记录动作 `1.0x` 播速下的自然水平步速；`AnimSM` 每帧结合节点缩放 `localScale` 与 `blend1d` 采样权重算出当前状态的 `ctx.refSpeed`。
    - 当角色真实速度高于或低于动作参考步速时，状态机 `speed` 回调（如 `calcMoveSpeed(ctx)`）按 $\text{playRate} = \text{clamp}(\text{actualSpeed} / \text{ctx.refSpeed},\ \text{minRate},\ \text{maxRate})$ 动态缩放播速，实现**不牺牲操控响应的零脚滑**。
+   - **适用边界（Tip）**：`MATCH_SPEED` 仅适用于**整段位移接近匀速**的循环移动动作（如 `Move_Walk`、`Move_Run`、`Move_Dash`）；对于停步（`Ed_*`）、起步（`St_*`）等剧烈加减速的非匀速动作，禁止用平均 `refSpeed` 调速（末段速度趋近 0 易定格且与非匀速曲线失配），应改用固定 `1.0x` 播速、Distance Matching 或 `DRIVE_VELOCITY`。
 3. **资产级用途声明与状态机覆写（`usage` / `driveVelocity`）**：
    - Animation 编辑器以 3 态选项配置每个动作的 `extras.rootMotion.usage`：`OFF`（关闭）、`MATCH_SPEED`（适配播放速度，默认兼容仅有 `enabled: true` 的旧资产）、`DRIVE_VELOCITY`（控制位移，用于攻击突进、翻滚、攀爬等）；
    - `AnimSM.shouldDriveVelocity` 优先读取状态/Montage 显式声明的 `driveVelocity: true/false`，未显式指定时自动读取当前主导动作的 `clip.rootMotionTrack.usage === 'DRIVE_VELOCITY'`，从而让资产配置一次生效且保留状态机级覆写能力。

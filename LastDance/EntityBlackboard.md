@@ -74,6 +74,16 @@ entity.bb = {
 2. **消费端可选链兜底**：`PlayerChild.animSM.js` 的 `pullInputs(bb, dt, sm)` 通过 `bb.stamina?.current ?? 100` 读取（即便某个 NPC 没挂 `stamina` 切片也能正常运行不报错），并在翻滚 `onEnter` 里 `bb.events.emit('consume_stamina', 25)`；
 3. **UI 消费**：直接读取 `bb.stamina.current / bb.stamina.max`。
 
+### 2.4 分配边界与性能约束（严禁对纯静态物体滥用 Blackboard）
+1. **按需分配，纯静态物体不建 `EntityBlackboard`**：
+   - 场景中大量静态建筑、墙体、地形、植被与装饰物只需保留轻量 `SceneNode`（及可选静态碰撞体），**严禁为纯静态对象分配 `EntityBlackboard`**，避免无意义的堆内存占用、GC 扫描与 System 注册开销。
+   - 仅当实体具备跨模块动态交互（如 `AnimSM`、KCC、AI、战斗数值、动态受击/溶解表现）时，才按需创建并绑定 `EntityBlackboard`。
+2. **静态配置参数与运行期动态状态分流**：
+   - Spawn 期读取的一次性只读配置（如 KCC 加速度上限、阵营、警戒半径、巡逻路径 ID）应直接写入对应 System 内部或紧凑数组，**无需每帧回读 Blackboard**；
+   - `EntityBlackboard` 仅用于跨系统共享的**高频动态状态**（如 `bb.locomotion.speed`、`bb.visual.hitFlash`）与**瞬态事件**（`bb.events`）。
+3. **固定切片形状，零热路径查表**：
+   - 切片字段保持固定对象结构，运行期直接偏移读取（如 `bb.locomotion.speed`），避免在每帧热路径用动态字符串 key 查表或分配临时对象。
+
 ---
 
 ## 3. 逻辑控制渲染与 Multi-Pass 架构（`bb.visual` + `RenderSyncSystem`）

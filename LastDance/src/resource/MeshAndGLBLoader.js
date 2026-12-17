@@ -4,6 +4,7 @@
 
 import { normalizeLogicalPath } from './VirtualFileSystem.js';
 import { parseGLB } from './GLBParser.js';
+import { applyAnimSidecarExtras } from './AnimationResourceStore.js';
 
 const INVALID_ID = 0xFFFFFFFF;
 
@@ -375,6 +376,7 @@ export class MeshAndGLBLoader {
     const glbDir = normPath.slice(0, normPath.lastIndexOf('/'));
     const rawBuf = await rm.vfs.readAll(normPath);
     const parsed = parseGLB(rawBuf, { lazyAnimations });
+    await applyAnimSidecarExtras(rm.vfs, normPath, parsed.animations);
     const shaderObj = await rm.loadShader(shader);
 
     const skeletons = parsed.skins.map((skin, idx) => {

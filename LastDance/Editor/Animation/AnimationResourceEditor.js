@@ -12,7 +12,7 @@ import { ResourceEditor } from '../Core/ResourceEditor.js';
 import { FileIO } from '../Core/FileIO.js';
 import { Lines3D } from '../../src/scene/Lines3D.js';
 import { Quat } from '../../src/math/Math.js';
-import { patchAnimationExtrasGLB } from './glb-codec.js';
+import { getAnimSidecarPath } from '../../src/resource/AnimationResourceStore.js';
 import {
   renderAnimLeftPanel,
   renderAnimRightPanel,
@@ -296,7 +296,8 @@ export class AnimationResourceEditor extends ResourceEditor {
   }
 
   /**
-   * 将本轮修改过的所有动画 `extras.rootMotion` 无损写回对应的 `.glb` 文件。
+   * 将本轮修改过的所有动画配置写入对应 `.glb` 同目录的纯文本 `*.anim.json` 侧车文件
+   * （避免重写大体积二进制 `.glb`，方便 Git Diff、AI 直接读写与美术重导保留配置）。
    */
   async save({ overwriteVfs = false } = {}) {
     if (this.modifiedBySource.size === 0) {
@@ -306,31 +307,48 @@ export class AnimationResourceEditor extends ResourceEditor {
 
     let savedFiles = 0;
     for (const [sourcePath, clipPatchMap] of this.modifiedBySource.entries()) {
-      let rawBytes = null;
-      if (sourcePath !== '__local__' && this.app.resources.vfs.exists(sourcePath)) {
-        rawBytes = await this.app.resources.vfs.readAll(sourcePath);
-      } else if (this.targetObject?.rawBytes) {
-        rawBytes = this.targetObject.rawBytes;
+      const isLocal = sourcePath === '__local__';
+      const sidecarPath = isLocal ? null : getAnimSidecarPath(sourcePath);
+
+      let doc = { version: 1, type: 'anim', clips: {} };
+      if (sidecarPath && this.app.resources.vfs.exists(sidecarPath)) {
+        try {
+          const prevText = await this.app.resources.vfs.readText(sidecarPath);
+          const parsed = JSON.parse(prevText);
+          if (parsed && typeof parsed === 'object') {
+            doc = {
+              version: parsed.version || 1,
+              type: 'anim',
+              clips: (parsed.clips && typeof parsed.clips === 'object') ? { ...parsed.clips } : {},
+            };
+          }
+        } catch {
+          // ignore malformed existing sidecar
+        }
       }
 
-      if (!rawBytes) {
-        this.app.setStatus(`Cannot read source GLB bytes for ${sourcePath}`);
-        continue;
-      }
-
-      const patches = new Map();
+      let patchedCount = 0;
       for (const [clipName, rmCfg] of clipPatchMap.entries()) {
-        patches.set(clipName, { rootMotion: rmCfg });
+        const prevClip = (doc.clips[clipName] && typeof doc.clips[clipName] === 'object')
+          ? doc.clips[clipName]
+          : {};
+        const cleanRm = {
+          usage: rmCfg.usage || (rmCfg.enabled ? 'MATCH_SPEED' : 'OFF'),
+          mode: rmCfg.mode || 'NONE',
+          rootBone: rmCfg.rootBone ?? 0,
+          useGravity: rmCfg.useGravity !== undefined ? Boolean(rmCfg.useGravity) : true,
+        };
+        doc.clips[clipName] = { ...prevClip, rootMotion: cleanRm };
+        patchedCount++;
       }
 
-      const { glb, patchedCount } = patchAnimationExtrasGLB(rawBytes, patches);
-      const defaultName = sourcePath === '__local__'
-        ? (this.targetObject?.name || 'edited.glb')
-        : sourcePath.split('/').pop();
+      const defaultName = isLocal
+        ? getAnimSidecarPath(this.targetObject?.name || 'edited.glb')
+        : sidecarPath.split('/').pop();
 
-      const res = await FileIO.saveBinaryFile(glb, {
+      const res = await FileIO.saveTextFile(`${JSON.stringify(doc, null, 2)}\n`, {
         defaultName,
-        vfsLogicalPath: sourcePath === '__local__' ? null : sourcePath,
+        vfsLogicalPath: sidecarPath,
         overwriteVfs,
       });
 

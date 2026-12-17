@@ -47,6 +47,9 @@ export const Cond = {
   after(seconds) {
     return labelFn((ctx) => ctx.stateTime >= seconds, `Cond.after(${seconds})`);
   },
+  marker(markerName) {
+    return labelFn((ctx) => ctx.activeMarker === markerName, `Cond.marker('${markerName}')`);
+  },
   and(...fns) {
     const triggers = [];
     const labels = [];
@@ -156,7 +159,15 @@ export const Blend = {
 };
 
 export const Sync = {
-  reset: labelFn(() => 0, 'Sync.reset'),
+  reset: labelFn(() => 0, 'Sync.reset', { _isDefaultReset: true }),
+  offset(seconds = 0) {
+    const sec = Number(seconds) || 0;
+    return labelFn(() => Math.max(0, sec), `Sync.offset(${sec})`);
+  },
+  normalizedOffset(norm = 0) {
+    const n = Math.max(0, Math.min(1, Number(norm) || 0));
+    return labelFn((_fromEntry, toState) => n * (toState?.duration || 0), `Sync.normalizedOffset(${n})`);
+  },
   normalized: labelFn((fromEntry, toState) => {
     const fromDur = fromEntry?.duration || 0;
     const toDur = toState?.duration || 0;
@@ -165,6 +176,20 @@ export const Sync = {
     const frac = rawNorm - Math.floor(rawNorm);
     return frac * toDur;
   }, 'Sync.normalized'),
+  marker: labelFn((fromEntry, toState, ctx) => {
+    if (ctx?.sm?.computeMarkerSyncTime) {
+      return ctx.sm.computeMarkerSyncTime(fromEntry, toState);
+    }
+    return Sync.normalized(fromEntry, toState, ctx);
+  }, 'Sync.marker'),
+  stopDistance(speedParam = 'speed', decelParam = 'groundDecel') {
+    return labelFn((_fromEntry, toState, ctx) => {
+      if (ctx?.sm?.computeStopMatchTime) {
+        return ctx.sm.computeStopMatchTime(toState, speedParam, decelParam);
+      }
+      return 0;
+    }, `Sync.stopDistance('${speedParam}', '${decelParam}')`);
+  },
   continue: labelFn((_fromEntry, toState) => {
     return toState?.lastExitTime || 0;
   }, 'Sync.continue'),

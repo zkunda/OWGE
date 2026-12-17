@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "type": "anim",
+  "clips": {
+    "Move_Walk": {
+      "rootMotion": {
+        "usage": "MATCH_SPEED",
+        "mode": "FULL_3D",
+        "rootBone": "Root",
+        "useGravity": true
+      }
+    },
+    "Move_Run": {
+      "rootMotion": {
+        "usage": "MATCH_SPEED",
+        "mode": "FULL_3D",
+        "rootBone": "Root",
+        "useGravity": true
+      }
+    },
+    "Move_Run_St_FL020_FromWait": {
+      "rootMotion": {
+        "usage": "MATCH_SPEED",
+        "mode": "FULL_3D",
+        "rootBone": "Root",
+        "useGravity": true
+      }
+    },
+    "Move_Run_Ed_FootL": {
+      "rootMotion": {
+        "usage": "MATCH_SPEED",
+        "mode": "FULL_3D",
+        "rootBone": "Root",
+        "useGravity": true
+      }
+    },
+    "Move_Run_Ed_FootR": {
+      "rootMotion": {
+        "usage": "MATCH_SPEED",
+        "mode": "FULL_3D",
+        "rootBone": "Root",
+        "useGravity": true
+      }
+    }
+  }
+}
