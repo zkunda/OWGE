@@ -108,8 +108,21 @@ export function renderAnimSMRightPanel(container, editor) {
   const sm = editor.animSM;
   const snap = sm ? sm.getDebugSnapshot() : null;
 
+  const FIXED_STACK_ROWS = 4;
   const stackHeader = el('div', { className: 'ed-kv', text: 'GPU Base: 0/4' });
   const stackBody = el('div', { className: 'ed-animsm-stack-list' });
+  const rowViews = [];
+  for (let i = 0; i < FIXED_STACK_ROWS; i++) {
+    const labelEl = el('span', { text: '—' });
+    const metaEl = el('span', { className: 'ed-animsm-bar-meta', text: '' });
+    const fillEl = el('div', { className: 'ed-animsm-bar-fill', style: { width: '0%' } });
+    const itemEl = el('div', { className: 'ed-animsm-bar-item is-empty' },
+      el('div', { className: 'ed-animsm-bar-head' }, labelEl, metaEl),
+      el('div', { className: 'ed-animsm-bar-track' }, fillEl)
+    );
+    stackBody.appendChild(itemEl);
+    rowViews.push({ itemEl, labelEl, metaEl, fillEl });
+  }
   container.appendChild(createSection('Live Blend Stack', stackHeader, stackBody));
 
   // Parameters (Read-Only Live Monitor)
@@ -138,48 +151,59 @@ export function renderAnimSMRightPanel(container, editor) {
   }
   container.appendChild(paramSec);
 
-  const renderBar = (label, weight, metaText, cls = '') => {
-    const pct = Math.round(Math.max(0, Math.min(1, weight)) * 100);
-    return el('div', { className: `ed-animsm-bar-item ${cls}` },
-      el('div', { className: 'ed-animsm-bar-head' },
-        el('span', { text: label }),
-        el('span', { className: 'ed-animsm-bar-meta', text: `${pct}%  ${metaText}` })
-      ),
-      el('div', { className: 'ed-animsm-bar-track' },
-        el('div', { className: 'ed-animsm-bar-fill', style: { width: `${pct}%` } })
-      )
-    );
-  };
-
   return {
     updateDynamic(nextSnap) {
       if (!nextSnap) return;
-      const layerTag = nextSnap.activeLayer ? `Layer: ${nextSnap.activeLayer.clip}` : 'Layer: Off';
-      stackHeader.textContent = `GPU Base: ${nextSnap.gpuBaseCount}/4  |  ${layerTag}`;
-      stackBody.innerHTML = '';
+      const clipsSummary = Array.isArray(nextSnap.activeClips) && nextSnap.activeClips.length > 0
+        ? nextSnap.activeClips.map((c) => c.clip).join(' + ')
+        : '-';
+      stackHeader.textContent = `GPU Base: ${nextSnap.gpuBaseCount}/4  |  ${clipsSummary}`;
 
+      const rows = [];
       for (const item of nextSnap.stack) {
         const rateStr = item.playRate !== undefined ? ` ${Number(item.playRate).toFixed(2)}x` : '';
         const markerStr = item.marker ? ` [${item.marker}]` : '';
-        const meta = `${item.time.toFixed(2)}s/${item.duration.toFixed(2)}s${rateStr}${markerStr} ${item.fadingOut ? '[Out]' : '[Act]'}`;
-        stackBody.appendChild(renderBar(item.state, item.weight, meta, item.fadingOut ? 'is-out' : 'is-active'));
-      }
-      if (Array.isArray(nextSnap.activeClips) && nextSnap.activeClips.length > 0) {
-        stackBody.appendChild(el('div', { className: 'ed-animsm-subhead', text: 'Active GPU Clips' }));
-        for (const c of nextSnap.activeClips) {
-          const rmBadge = c.rootMotion && c.rootMotion !== 'NONE' ? ` [RM:${c.rootMotion}]` : '';
-          const meta = `${c.time.toFixed(2)}s/${c.duration.toFixed(2)}s${rmBadge}`;
-          stackBody.appendChild(renderBar(c.clip, c.weight, meta, 'is-clip'));
-        }
+        rows.push({
+          label: item.state,
+          weight: item.weight,
+          meta: `${item.time.toFixed(2)}s/${item.duration.toFixed(2)}s${rateStr}${markerStr} ${item.fadingOut ? '[Out]' : '[Act]'}`,
+          cls: item.fadingOut ? 'is-out' : 'is-active',
+        });
       }
       if (nextSnap.fullBodyMontage) {
         const m = nextSnap.fullBodyMontage;
-        const rmBadge = m.rootMotion && m.rootMotion !== 'NONE' ? ` [RM:${m.rootMotion}]` : '';
-        stackBody.appendChild(renderBar(`Montage: ${m.clip}`, m.weight, `${m.time.toFixed(2)}s/${m.duration.toFixed(2)}s${rmBadge}`, 'is-montage'));
+        rows.push({
+          label: `Montage: ${m.clip}`,
+          weight: m.weight,
+          meta: `${m.time.toFixed(2)}s/${m.duration.toFixed(2)}s`,
+          cls: 'is-montage',
+        });
       }
       if (nextSnap.activeLayer) {
         const l = nextSnap.activeLayer;
-        stackBody.appendChild(renderBar(`Layer: ${l.clip}`, l.weight, `${l.time.toFixed(2)}s`, 'is-layer'));
+        rows.push({
+          label: `Layer: ${l.clip}`,
+          weight: l.weight,
+          meta: `${l.time.toFixed(2)}s`,
+          cls: 'is-layer',
+        });
+      }
+
+      for (let i = 0; i < FIXED_STACK_ROWS; i++) {
+        const v = rowViews[i];
+        const r = rows[i];
+        if (!r) {
+          v.itemEl.className = 'ed-animsm-bar-item is-empty';
+          v.labelEl.textContent = '—';
+          v.metaEl.textContent = '';
+          v.fillEl.style.width = '0%';
+          continue;
+        }
+        const pct = Math.round(Math.max(0, Math.min(1, r.weight)) * 100);
+        v.itemEl.className = `ed-animsm-bar-item ${r.cls}`;
+        v.labelEl.textContent = r.label;
+        v.metaEl.textContent = `${pct}%  ${r.meta}`;
+        v.fillEl.style.width = `${pct}%`;
       }
 
       // 同步只读参数实时值

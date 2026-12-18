@@ -892,6 +892,8 @@ input[type="number"].ed-input {
 .ed-animsm-bar-item.is-clip .ed-animsm-bar-fill { background: #38bdf8; }
 .ed-animsm-bar-item.is-montage .ed-animsm-bar-fill { background: #a855f7; }
 .ed-animsm-bar-item.is-layer .ed-animsm-bar-fill { background: #22c55e; }
+.ed-animsm-bar-item.is-empty { opacity: 0.2; }
+.ed-animsm-bar-item.is-empty .ed-animsm-bar-head { color: #555; }
 .ed-animsm-subhead {
   margin-top: 4px; padding-top: 4px; border-top: 1px solid #2b2b2b;
   font-size: 10px; color: #8c8c8c; text-transform: uppercase; letter-spacing: 0.04em;
