@@ -346,11 +346,15 @@ export class StandaloneFramework {
           this.playerBlackboard.anim.mode = 'NONE';
         }
 
-        // 仅当状态或 Montage 显式声明 driveVelocity: true 时，才由 Root Motion 覆写 KCC 速度
+        // 仅当状态或 Montage 显式声明 driveVelocity: true 或资产 usage === 'DRIVE_VELOCITY' 时，由 Root Motion 覆写 KCC 速度
         if (hasRmVel && this.playerAnimSM.shouldDriveVelocity) {
           useRmOverride = true;
           rmGravity = rm.useGravity;
           rmMode = rm.mode;
+          // 同步回写 KCC 内部速度，确保 Root Motion 驱动段结束切回 KCC 控速时零速度跳变
+          this.velX = this._tmpRmVel[0];
+          this.velZ = this._tmpRmVel[2];
+          loco.speed = Math.hypot(this.velX, this.velZ);
           if (Math.abs(rm.yaw) > 1e-6) {
             this.facingYaw += rm.yaw;
             scene.setLocalTransform(this.playerNodeId, {

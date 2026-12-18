@@ -19,11 +19,14 @@ export function renderAnimSMLeftPanel(container, editor) {
   const sm = editor.animSM;
   const snap = sm ? sm.getDebugSnapshot() : null;
 
-  const actionsRow = el('div', { className: 'ed-btn-row' },
-    createButton('Reload', () => editor.reloadScript(), { variant: 'primary' }),
-    createButton('ClipCatalog', () => editor.copyClipCatalog()),
-    createButton('Reset Pos', () => editor.resetPreviewTransform())
-  );
+  const actionButtons = [
+    createButton('Reload', () => editor.reloadScript?.(), { variant: 'primary' }),
+    createButton('ClipCatalog', () => editor.copyClipCatalog?.()),
+  ];
+  if (typeof editor.closeDebug === 'function') {
+    actionButtons.push(createButton('Close', () => editor.closeDebug()));
+  }
+  const actionsRow = el('div', { className: 'ed-btn-row' }, ...actionButtons);
 
   const statesWrap = el('div', { className: 'ed-animsm-state-list' });
   const stateRows = new Map();
@@ -36,15 +39,9 @@ export function renderAnimSMLeftPanel(container, editor) {
 
     for (const st of detailsList) {
       const sName = st.name;
-      const nameBtn = el('button', {
-        type: 'button',
+      const nameLbl = el('div', {
         className: 'ed-animsm-state-btn',
         text: st.type === 'blend1d' ? `${sName}  [blend1d:${st.param || ''}]` : sName,
-        title: 'Click to forceState()',
-        onClick: () => {
-          sm.forceState(sName, 0.12);
-          editor.refreshDynamicPanels();
-        },
       });
       const bpBtn = el('button', {
         type: 'button',
@@ -59,7 +56,7 @@ export function renderAnimSMLeftPanel(container, editor) {
         },
       });
 
-      const headRow = el('div', { className: 'ed-animsm-state-head' }, nameBtn, bpBtn);
+      const headRow = el('div', { className: 'ed-animsm-state-head' }, nameLbl, bpBtn);
       const metaWrap = el('div', { className: 'ed-animsm-state-meta' });
       if (st.type === 'blend1d' && Array.isArray(st.samples)) {
         for (const smp of st.samples) {
@@ -68,8 +65,7 @@ export function renderAnimSMLeftPanel(container, editor) {
             el('span', { className: 'ed-animsm-sample-clip', text: smp.clip || '-' })
           );
           if (smp.rootMotion && smp.rootMotion !== 'NONE') {
-            const tag = smp.rootMotionUsage === 'DRIVE_VELOCITY' ? 'RM:Drive' : 'RM:Speed';
-            sampleRow.appendChild(el('span', { className: 'ed-animsm-rm-tag', text: tag, title: `${smp.rootMotionUsage} (${smp.rootMotion})` }));
+            sampleRow.appendChild(el('span', { className: 'ed-animsm-rm-tag', text: `RM:${smp.rootMotion}` }));
           }
           metaWrap.appendChild(sampleRow);
         }
@@ -77,9 +73,9 @@ export function renderAnimSMLeftPanel(container, editor) {
         const clipRow = el('div', { className: 'ed-animsm-sample-row' },
           el('span', { className: 'ed-animsm-sample-clip', text: st.clip })
         );
-        if (st.rootMotion && st.rootMotion !== 'NONE') {
-          const tag = st.rootMotionUsage === 'DRIVE_VELOCITY' ? 'RM:Drive' : 'RM:Speed';
-          clipRow.appendChild(el('span', { className: 'ed-animsm-rm-tag', text: tag, title: `${st.rootMotionUsage} (${st.rootMotion})` }));
+        if (st.rmPolicy || (st.rootMotion && st.rootMotion !== 'NONE')) {
+          const tag = st.rmPolicy ? `RM:${st.rmPolicy}` : `RM:${st.rootMotion}`;
+          clipRow.appendChild(el('span', { className: 'ed-animsm-rm-tag', text: tag, title: st.rootMotion }));
         }
         metaWrap.appendChild(clipRow);
       }
@@ -92,43 +88,9 @@ export function renderAnimSMLeftPanel(container, editor) {
     }
   }
 
-  // Montage 快速试播
-  const clipOpts = editor.allClipNames.length > 0 ? editor.allClipNames : ['(none)'];
-  let selectedClip = clipOpts[0];
-  const maskNames = ['fullBody', ...Array.from(sm?._boneMasks?.keys() || [])];
-  let selectedSlot = maskNames[0];
-
-  const montageSec = createSection('Montage Quick Test',
-    createFieldRow('Clip', createSelect(clipOpts, selectedClip, (v) => { selectedClip = v; })),
-    createFieldRow('Slot / Mask', createSelect(maskNames, selectedSlot, (v) => { selectedSlot = v; })),
-    el('div', { className: 'ed-btn-row' },
-      createButton('Play Montage', async () => {
-        if (!sm || selectedClip === '(none)') return;
-        try {
-          await sm.playMontageAsync(selectedClip, {
-            slot: selectedSlot === 'fullBody' ? 'fullBody' : selectedSlot,
-            mask: selectedSlot === 'fullBody' ? null : selectedSlot,
-            fadeIn: 0.08,
-            fadeOut: 0.15,
-          });
-          editor.refreshDynamicPanels();
-        } catch (err) {
-          editor.app.setStatus(`Montage failed: ${err.message}`);
-          console.error(err);
-        }
-      }, { variant: 'accent' }),
-      createButton('Stop', () => {
-        if (!sm) return;
-        sm.stopMontage(selectedSlot === 'fullBody' ? 'fullBody' : selectedSlot, 0.1);
-        editor.refreshDynamicPanels();
-      })
-    )
-  );
-
   const pathLabel = el('div', { className: 'ed-kv', text: editor.animSMPath || '-' });
-  container.appendChild(createSection('AnimSM Script', pathLabel, actionsRow));
-  container.appendChild(createSection('States (Click = Force / ● = Break)', statesWrap));
-  container.appendChild(montageSec);
+  container.appendChild(createSection('AnimSM Script (Read-Only)', pathLabel, actionsRow));
+  container.appendChild(createSection('States (Live / ● = Break)', statesWrap));
 
   return {
     updateDynamic(nextSnap) {
@@ -150,68 +112,27 @@ export function renderAnimSMRightPanel(container, editor) {
   const stackBody = el('div', { className: 'ed-animsm-stack-list' });
   container.appendChild(createSection('Live Blend Stack', stackHeader, stackBody));
 
-  // Parameters Console
-  const paramControls = new Map();
-  const paramSec = createSection('Parameters (Blackboard)');
+  // Parameters (Read-Only Live Monitor)
+  const paramValueEls = new Map();
+  const paramSec = createSection('Parameters (Live Read-Only)');
   if (snap && snap.params.length > 0) {
+    const grid = el('div', { className: 'ed-animsm-snap-grid' });
+    const formatVal = (p) => {
+      if (p.type === 'float') return Number(p.value).toFixed(2);
+      if (p.type === 'int') return String(Math.round(Number(p.value) || 0));
+      return String(p.value);
+    };
     for (const p of snap.params) {
-      let ctrlEl = null;
-      if (p.type === 'bool') {
-        const cb = createCheckbox(Boolean(p.value), (v) => {
-          sm.set(p.name, v, true);
-          editor.refreshDynamicPanels();
-        });
-        paramControls.set(p.name, { type: 'bool', input: cb });
-        ctrlEl = cb;
-      } else if (p.type === 'trigger') {
-        const btn = createButton('Trigger', () => {
-          sm.trigger(p.name, true);
-          editor.refreshDynamicPanels();
-        }, { variant: 'accent' });
-        paramControls.set(p.name, { type: 'trigger', btn });
-        ctrlEl = btn;
-      } else if (p.type === 'float' || p.type === 'int') {
-        const min = p.min !== undefined ? p.min : 0;
-        const max = p.max !== undefined ? p.max : 10;
-        const step = p.type === 'int' ? 1 : Math.max(0.01, (max - min) / 100);
-        const rangeInput = el('input', {
-          type: 'range',
-          className: 'ed-animsm-range',
-          value: String(p.value),
-          step: String(step),
-          min: String(min),
-          max: String(max),
-        });
-        const applyVal = (raw) => {
-          const val = p.type === 'int' ? Math.round(Number(raw) || 0) : (Number(raw) || 0);
-          sm.set(p.name, val, true);
-          const actual = sm.get(p.name);
-          numInput.value = p.type === 'int' ? String(Math.round(actual)) : Number(actual).toFixed(3);
-          rangeInput.value = String(actual);
-        };
-        const numInput = createNumberInput(p.value, { step, min, max, onChange: applyVal });
-        rangeInput.addEventListener('input', () => applyVal(rangeInput.value));
-
-        const rowWrap = el('div', { className: 'ed-animsm-num-wrap' }, rangeInput, numInput);
-        const fieldRow = createFieldRow(p.name, rowWrap);
-        paramSec.appendChild(fieldRow);
-        paramControls.set(p.name, { type: p.type, numInput, rangeInput });
-        continue;
-      } else {
-        const txtInput = el('input', {
-          type: 'text',
-          className: 'ed-input',
-          value: String(p.value ?? ''),
-        });
-        txtInput.addEventListener('change', () => sm.set(p.name, txtInput.value, true));
-        paramControls.set(p.name, { type: 'string', input: txtInput });
-        ctrlEl = txtInput;
-      }
-
-      if (ctrlEl) {
-        paramSec.appendChild(createFieldRow(p.name, ctrlEl));
-      }
+      const valEl = el('span', { className: 'ed-animsm-snap-v', text: formatVal(p) });
+      grid.appendChild(
+        el('div', { className: 'ed-animsm-snap-row' },
+          el('span', { className: 'ed-animsm-snap-k', text: p.name }),
+          valEl
+        )
+      );
+      paramValueEls.set(p.name, { type: p.type, valEl });
     }
+    paramSec.appendChild(grid);
   } else {
     paramSec.appendChild(el('div', { className: 'ed-kv', text: 'No params declared' }));
   }
@@ -246,9 +167,7 @@ export function renderAnimSMRightPanel(container, editor) {
       if (Array.isArray(nextSnap.activeClips) && nextSnap.activeClips.length > 0) {
         stackBody.appendChild(el('div', { className: 'ed-animsm-subhead', text: 'Active GPU Clips' }));
         for (const c of nextSnap.activeClips) {
-          const rmBadge = c.rootMotion && c.rootMotion !== 'NONE'
-            ? ` [${c.rootMotionUsage === 'DRIVE_VELOCITY' ? 'RM:Drive' : 'RM:Speed'}]`
-            : '';
+          const rmBadge = c.rootMotion && c.rootMotion !== 'NONE' ? ` [RM:${c.rootMotion}]` : '';
           const meta = `${c.time.toFixed(2)}s/${c.duration.toFixed(2)}s${rmBadge}`;
           stackBody.appendChild(renderBar(c.clip, c.weight, meta, 'is-clip'));
         }
@@ -263,15 +182,16 @@ export function renderAnimSMRightPanel(container, editor) {
         stackBody.appendChild(renderBar(`Layer: ${l.clip}`, l.weight, `${l.time.toFixed(2)}s`, 'is-layer'));
       }
 
-      // 同步非手动焦点下的参数显示
+      // 同步只读参数实时值
       for (const p of nextSnap.params) {
-        const ctrl = paramControls.get(p.name);
-        if (!ctrl) continue;
-        if (ctrl.type === 'bool') {
-          ctrl.input.checked = Boolean(p.value);
-        } else if ((ctrl.type === 'float' || ctrl.type === 'int') && document.activeElement !== ctrl.numInput && document.activeElement !== ctrl.rangeInput) {
-          ctrl.numInput.value = String(Number(p.value).toFixed(ctrl.type === 'int' ? 0 : 2));
-          ctrl.rangeInput.value = String(p.value);
+        const slot = paramValueEls.get(p.name);
+        if (!slot) continue;
+        if (slot.type === 'float') {
+          slot.valEl.textContent = Number(p.value).toFixed(2);
+        } else if (slot.type === 'int') {
+          slot.valEl.textContent = String(Math.round(Number(p.value) || 0));
+        } else {
+          slot.valEl.textContent = String(p.value);
         }
       }
     },

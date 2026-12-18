@@ -18,37 +18,39 @@ export default class PlayerChildAnimSM {
     attack:      { type: 'trigger' },
   };
 
-  entry = 'locomotion';
+  entry = 'idle';
 
+  // 左右脚 syncMarkers 与 rootMotion 均从同目录侧车 Move.anim.json 自动加载
   states = {
-    // 匀速循环移动：Wait / Walk / Run 走 Speed Matching（按 actualSpeed / ctx.refSpeed 自动缩放播速）
-    locomotion: {
-      type: 'blend1d',
-      param: 'speed',
-      samples: [
-        [0.0, 'Wait'],
-        [2.0, 'Move_Walk'],
-        [4.5, 'Move_Run'],
-      ],
-      speedMatch: { param: 'speed', minRate: 0.55, maxRate: 2.2, minSpeed: 0.05 },
-      tags: ['ground'],
+    // 1. 待机
+    idle: {
+      clip: 'Wait',
+      loop: true,
+      tags: ['ground', 'idle'],
     },
-    // 起步：Start Distance Matching（按已走距离反查 rootMotionTrack.cumDist，限制 maxRate 保留前摇）
-    run_start: {
-      clip: 'Move_Run_St_FL020_FromWait',
+    // 2. 起步（不走 Distance Matching，由 Root Motion 直接驱动位移，播完后经 Sync.marker 切入 walk loop）
+    walk_start: {
+      clip: 'Move_Walk_St_FL020',
       loop: false,
-      distanceMatch: { mode: 'start', speedParam: 'speed', minRate: 0.6, maxRate: 1.8 },
+      driveVelocity: true,
       tags: ['ground', 'start'],
     },
-    // 停步（左/右脚）：入场按 Sync Marker 选脚，帧推进走 Stop Distance Matching（按 v^2 / 2a 剩余距离反查）
-    run_stop_l: {
-      clip: 'Move_Run_Ed_FootL',
+    // 3. 步行循环（按 actualSpeed / ctx.refSpeed 执行 Speed Matching）
+    walk: {
+      clip: 'Move_Walk',
+      loop: true,
+      speedMatch: { param: 'speed', minRate: 0.55, maxRate: 2.2, minSpeed: 0.05 },
+      tags: ['ground', 'move'],
+    },
+    // 4. 停步（按离开 walk 时的左右脚 Sync Marker 选脚，帧推进走 Stop Distance Matching）
+    walk_stop_l: {
+      clip: 'Move_Walk_Ed_FootL',
       loop: false,
       distanceMatch: { mode: 'stop', speedParam: 'speed', decelParam: 'groundDecel', maxRate: 2.0, settleRate: 1.0 },
       tags: ['ground', 'stop'],
     },
-    run_stop_r: {
-      clip: 'Move_Run_Ed_FootR',
+    walk_stop_r: {
+      clip: 'Move_Walk_Ed_FootR',
       loop: false,
       distanceMatch: { mode: 'stop', speedParam: 'speed', decelParam: 'groundDecel', maxRate: 2.0, settleRate: 1.0 },
       tags: ['ground', 'stop'],
@@ -56,22 +58,6 @@ export default class PlayerChildAnimSM {
     jump_start: { clip: 'Jump', loop: false, tags: ['air'], onEnter: 'onJumpEnter' },
     fall:       { clip: 'Fall_FootL', loop: true, tags: ['air'] },
     attack_1:   { clip: 'Sword_Attack_Horizontal1_From_L', loop: false, tags: ['combat', 'ground'] },
-  };
-
-  // 左右脚相位标记：用于 Start->Run 相位对齐（Sync.marker）与 Run->Stop 选脚（Cond.marker）
-  syncMarkers = {
-    Move_Walk: [
-      { at: 0.0, name: 'foot_l' },
-      { at: 0.5, name: 'foot_r' },
-    ],
-    Move_Run: [
-      { at: 0.0, name: 'foot_l' },
-      { at: 0.5, name: 'foot_r' },
-    ],
-    Move_Run_St_FL020_FromWait: [
-      { at: 0.0, name: 'foot_l' },
-      { at: 0.6, name: 'foot_r' },
-    ],
   };
 
   notifies = {
@@ -89,23 +75,26 @@ export default class PlayerChildAnimSM {
       { fromTag: 'ground', to: 'jump_start', priority: 10, when: Cond.triggered('jump'),    duration: 0.10, curve: Blend.easeOutCubic },
       { fromTag: 'ground', to: 'attack_1',   priority: 5,  when: Cond.triggered('attack'),  duration: 0.08, curve: Blend.linear },
 
-      // 停步被新输入立刻打断（保持跟手，不发黏）
-      { fromTag: 'stop', to: 'locomotion', priority: 8, when: Cond.isTrue('hasInput'), duration: 0.10, curve: Blend.easeOutCubic },
-      { fromTag: 'stop', to: 'locomotion', priority: 2, when: Cond.exitTime(0.95),     duration: 0.12, curve: Blend.smoothstep },
+      // 停步被新输入立刻打断（保持跟手）
+      { fromTag: 'stop', to: 'walk', priority: 8, when: Cond.isTrue('hasInput'), duration: 0.10, curve: Blend.easeOutCubic },
+      { fromTag: 'stop', to: 'idle', priority: 2, when: Cond.exitTime(0.95),     duration: 0.12, curve: Blend.smoothstep },
 
-      // 静止起步：进 Start Distance Matching，结束时按 Sync.marker 对齐落脚切入 locomotion
-      { from: 'locomotion', to: 'run_start',  priority: 4, when: Cond.and(Cond.isTrue('hasInput'), Cond.lt('speed', 0.4)), duration: 0.08, curve: Blend.easeOutQuad },
-      { from: 'run_start',  to: 'locomotion', priority: 4, when: Cond.or(Cond.exitTime(0.85), Cond.gte('speed', 4.2)),     duration: 0.12, sync: Sync.marker },
-      { from: 'run_start',  to: 'locomotion', priority: 3, when: Cond.and(Cond.isFalse('hasInput'), Cond.lt('speed', 0.2)), duration: 0.12, curve: Blend.smoothstep },
+      // Idle -> Walk Start -> Walk Loop（Start 播完后经 Sync.marker 切入 Walk Loop 的 Speed Matching）
+      { from: 'idle',       to: 'walk_start', priority: 4, when: Cond.isTrue('hasInput'),  duration: 0.08, curve: Blend.easeOutQuad },
+      { from: 'walk_start', to: 'walk',       priority: 4, when: Cond.exitTime(0.85),      duration: 0.12, sync: Sync.marker },
+      { from: 'walk_start', to: 'idle',       priority: 3, when: Cond.and(Cond.isFalse('hasInput'), Cond.lt('speed', 0.25)), duration: 0.12, curve: Blend.smoothstep },
 
-      // 跑步急停：按当前 Sync Marker 选左/右脚停步 Clip，入场自动走 Stop Distance Matching 计算 startOffset
-      { from: 'locomotion', to: 'run_stop_l', priority: 4, when: Cond.and(Cond.isFalse('hasInput'), Cond.gt('speed', 1.2), Cond.marker('foot_l')), duration: 0.10, curve: Blend.easeOutQuad },
-      { from: 'locomotion', to: 'run_stop_r', priority: 4, when: Cond.and(Cond.isFalse('hasInput'), Cond.gt('speed', 1.2), Cond.marker('foot_r')), duration: 0.10, curve: Blend.easeOutQuad },
+      // Walk Loop -> Walk Stop（按左右脚 Sync Marker 选 FootL / FootR）
+      { from: 'walk', to: 'walk_stop_l', priority: 4, when: Cond.and(Cond.isFalse('hasInput'), Cond.gt('speed', 0.25), Cond.marker('foot_l')), duration: 0.10, curve: Blend.easeOutQuad },
+      { from: 'walk', to: 'walk_stop_r', priority: 4, when: Cond.and(Cond.isFalse('hasInput'), Cond.gt('speed', 0.25), Cond.marker('foot_r')), duration: 0.10, curve: Blend.easeOutQuad },
+      { from: 'walk', to: 'idle',        priority: 3, when: Cond.isFalse('hasInput'), duration: 0.12, curve: Blend.smoothstep },
 
       // 空中与攻击返回
-      { from: 'jump_start', to: 'fall',       when: Cond.exitTime(0.85),       duration: 0.15, curve: Blend.smoothstep },
-      { fromTag: 'air',     to: 'locomotion', when: Cond.isTrue('isGrounded'), duration: 0.12, sync: Sync.normalized },
-      { from: 'attack_1',   to: 'locomotion', when: 'canCancelAttack',         duration: 0.15, curve: 'attackCancelCurve' },
+      { from: 'jump_start', to: 'fall', when: Cond.exitTime(0.85), duration: 0.15, curve: Blend.smoothstep },
+      { fromTag: 'air',     to: 'walk', priority: 3, when: Cond.and(Cond.isTrue('isGrounded'), Cond.isTrue('hasInput')),  duration: 0.12, sync: Sync.normalized },
+      { fromTag: 'air',     to: 'idle', priority: 2, when: Cond.and(Cond.isTrue('isGrounded'), Cond.isFalse('hasInput')), duration: 0.12, curve: Blend.smoothstep },
+      { from: 'attack_1',   to: 'walk', priority: 3, when: 'canCancelAttackToWalk', duration: 0.15, curve: 'attackCancelCurve' },
+      { from: 'attack_1',   to: 'idle', priority: 2, when: 'canCancelAttack',       duration: 0.15, curve: 'attackCancelCurve' },
     ];
   }
 
@@ -125,6 +114,10 @@ export default class PlayerChildAnimSM {
   canCancelAttack(ctx) {
     return ctx.normalizedTime >= 0.95
         || (ctx.normalizedTime >= 0.65 && this.sm.get('speed') > 0.3);
+  }
+
+  canCancelAttackToWalk(ctx) {
+    return this.canCancelAttack(ctx) && Boolean(this.sm.get('hasInput'));
   }
 
   attackCancelCurve(t) {

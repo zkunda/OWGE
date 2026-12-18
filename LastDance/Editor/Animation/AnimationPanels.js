@@ -109,18 +109,10 @@ export function renderAnimRightPanel(container, editor) {
   const refSpeed = editor.previewAnim?.currentClip?.rootMotionTrack?.refSpeed ?? 0;
   const rmChildren = [
     el('div', { className: 'ed-kv', text: `Clip: ${clipName}` }),
-    createFieldRow('Root Motion', createSelect(
-      [
-        { value: 'OFF', label: 'Off (关闭)' },
-        { value: 'MATCH_SPEED', label: 'Match Speed (适配播放速度)' },
-        { value: 'DRIVE_VELOCITY', label: 'Drive Displacement (控制位移)' },
-      ],
-      cfg.usage,
-      (v) => updateCfg({ usage: v, enabled: v !== 'OFF' })
-    )),
+    createFieldRow('Enabled', createCheckbox(cfg.enabled, (v) => updateCfg({ enabled: v }))),
   ];
 
-  if (cfg.usage !== 'OFF') {
+  if (cfg.enabled) {
     rmChildren.push(
       createFieldRow('Extract Mode', createSelect(
         ['FULL_3D', 'XZ_ONLY', 'XZ_YAW'],
@@ -132,24 +124,55 @@ export function renderAnimRightPanel(container, editor) {
         typeof cfg.rootBone === 'number' ? (skel?.jointNames?.[cfg.rootBone] ?? boneOptions[0]?.value) : cfg.rootBone,
         (v) => updateCfg({ rootBone: v })
       )),
+      createFieldRow('Use Gravity', createCheckbox(cfg.useGravity, (v) => updateCfg({ useGravity: v }))),
       el('div', { className: 'ed-kv', text: `Ref Speed (1x): ${refSpeed.toFixed(2)} m/s` })
     );
-    if (cfg.usage === 'DRIVE_VELOCITY') {
-      rmChildren.push(
-        createFieldRow('Use Gravity', createCheckbox(cfg.useGravity, (v) => updateCfg({ useGravity: v })))
-      );
-    }
   }
 
   rmChildren.push(
     el('div', {
       className: 'ed-hint',
-      text: 'Match Speed：由 KCC 加速度控速，Root Motion 提供参考步速自动缩放播速（仅适合走/跑等位移接近匀速的循环动作；停步、起步等剧烈变速动作不适用，易在末段定格或脚滑）；Drive Displacement：由 Root Motion 直接覆写位移速度。保存后写入同目录 *.anim.json。',
+      text: '开启后以 frame0 为基准剥离根骨并烘焙位移/步速轨道；具体用法（driveVelocity / speedMatch / distanceMatch）由 *.animSM.js 决定。保存后写入同目录 *.anim.json。',
     })
   );
 
   const rmSec = createSection('Root Motion (*.anim.json)', ...rmChildren);
   container.appendChild(rmSec);
+
+  // Sync Markers 编辑与自动检测区（随 clip 一起写入 *.anim.json）
+  const markers = editor.getCurrentSyncMarkers();
+  const markerListEl = el('div', { className: 'ed-anim-marker-list' });
+  if (markers.length === 0) {
+    markerListEl.appendChild(el('div', { className: 'ed-kv', text: 'No sync markers (click Auto Detect or + foot_l / + foot_r)' }));
+  } else {
+    markers.forEach((m, idx) => {
+      const jumpBtn = el('button', {
+        type: 'button',
+        className: `ed-anim-marker-jump ${m.name === 'foot_r' ? 'is-r' : 'is-l'}`,
+        text: `${m.name} @ ${m.at.toFixed(3)}`,
+        title: 'Click to seek to this marker frame',
+        onClick: () => editor.seekToNormalizedTime(m.at),
+      });
+      const delBtn = el('button', {
+        type: 'button',
+        className: 'ed-anim-marker-del',
+        text: '×',
+        title: 'Remove marker',
+        onClick: () => editor.removeSyncMarker(idx),
+      });
+      markerListEl.appendChild(el('div', { className: 'ed-anim-marker-row' }, jumpBtn, delBtn));
+    });
+  }
+
+  const syncSec = createSection('Sync Markers (*.anim.json)',
+    el('div', { className: 'ed-toolbar-row' },
+      createButton('Auto Detect Feet', () => editor.autoDetectFootSyncMarkers(), { variant: 'accent' }),
+      createButton('+ foot_l', () => editor.addSyncMarkerAtCurrentTime('foot_l')),
+      createButton('+ foot_r', () => editor.addSyncMarkerAtCurrentTime('foot_r'))
+    ),
+    markerListEl
+  );
+  container.appendChild(syncSec);
 
   const previewSec = createSection('In-Place Preview Controls',
     createFieldRow('Apply Root Motion', createCheckbox(editor.applyRootMotionPreview, (v) => {
@@ -216,9 +239,26 @@ export function renderAnimBottomTimeline(container, editor) {
     if (editor.previewAnim) editor.previewAnim.loop = v;
   });
 
+  const markers = editor.getCurrentSyncMarkers();
+  const markerTrack = el('div', { className: 'ed-timeline-markers' });
+  for (const m of markers) {
+    const tick = el('button', {
+      type: 'button',
+      className: `ed-timeline-tick ${m.name === 'foot_r' ? 'is-r' : 'is-l'}`,
+      style: { left: `${(m.at * 100).toFixed(2)}%` },
+      title: `${m.name} @ ${m.at.toFixed(3)} (click to seek)`,
+      onClick: () => {
+        playBtn.textContent = 'Play';
+        editor.seekToNormalizedTime(m.at);
+      },
+    });
+    markerTrack.appendChild(tick);
+  }
+  const sliderWrap = el('div', { className: 'ed-timeline-slider-wrap' }, markerTrack, slider);
+
   const bar = el('div', { className: 'ed-timeline' },
     playBtn,
-    slider,
+    sliderWrap,
     timeLabel,
     el('span', { className: 'ed-label-inline', text: 'Speed' }),
     speedSel,

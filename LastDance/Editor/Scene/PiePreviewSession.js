@@ -12,6 +12,12 @@ import { AnimSM } from '../../src/anim/AnimSM.js';
 import { createBlackboard } from '../../src/scene/EntityBlackboard.js';
 import { FrameworkMode, createFramework } from '../../src/framework/FrameworkFactory.js';
 import { ClientType } from '../../../shared/protocol/Codec.js';
+import { exportClipCatalog } from '../../src/anim/ClipCatalog.js';
+import {
+  renderAnimSMLeftPanel,
+  renderAnimSMRightPanel,
+  renderAnimSMBottomCallstack,
+} from '../AnimSM/AnimSMPanels.js';
 
 export async function createEditorPieSession(host) {
   const { gpu, resources, renderer, sceneWorkspace, activeResourceEditor } = host;
@@ -191,15 +197,124 @@ export async function createEditorPieSession(host) {
     throw err;
   }
 
+  let animDebugActive = false;
+  let debugLeftCtrl = null;
+  let debugRightCtrl = null;
+  let debugBottomCtrl = null;
+  let debugUiAccum = 0;
+
+  const debugHost = {
+    app,
+    animSM: playerAnimSM,
+    animSMPath: charObj?.animSMPath || null,
+    lastBreakpointEntry: null,
+    refreshDynamicPanels() {
+      if (!playerAnimSM || !animDebugActive) return;
+      const snap = playerAnimSM.getDebugSnapshot();
+      debugLeftCtrl?.updateDynamic?.(snap);
+      debugRightCtrl?.updateDynamic?.(snap);
+      debugBottomCtrl?.updateDynamic?.(snap);
+    },
+    stepOnce() {
+      if (!playerAnimSM) return;
+      playerAnimSM.update(1 / 60, { forceStep: true });
+      this.refreshDynamicPanels();
+    },
+    async reloadScript() {
+      if (!playerAnimSM || !this.animSMPath) return;
+      try {
+        const NewClass = await resources.reloadAnimSM(this.animSMPath);
+        playerAnimSM.hotReload(NewClass);
+        mountAnimSMDebugPanels();
+        app.setStatus?.(`PIE | Reloaded AnimSM: ${this.animSMPath}`);
+      } catch (err) {
+        app.setStatus?.(`PIE | Reload failed: ${err.message}`);
+        console.error(err);
+      }
+    },
+    async copyClipCatalog() {
+      if (!charObj?.glbAsset) return;
+      const json = JSON.stringify(exportClipCatalog(charObj.glbAsset), null, 2);
+      try {
+        await navigator.clipboard?.writeText(json);
+        app.setStatus?.('PIE | Copied ClipCatalog to clipboard');
+      } catch {
+        console.log('[ClipCatalog]', json);
+      }
+    },
+    closeDebug() {
+      setAnimSMDebugEnabled(false);
+    },
+  };
+
+  if (playerAnimSM) {
+    playerAnimSM.onBreakpointHit = (entry) => {
+      debugHost.lastBreakpointEntry = entry;
+      debugHost.refreshDynamicPanels();
+    };
+  }
+
+  function mountAnimSMDebugPanels() {
+    if (!playerAnimSM || !app.dom) return;
+    debugBottomCtrl?.dispose?.();
+    debugLeftCtrl = renderAnimSMLeftPanel(app.dom.leftPanelEl, debugHost);
+    debugRightCtrl = renderAnimSMRightPanel(app.dom.rightPanelEl, debugHost);
+    debugBottomCtrl = renderAnimSMBottomCallstack(app.dom.bottomPanelEl, debugHost);
+    app.dom.bottomPanelEl?.classList.remove('ed-hidden');
+    debugHost.refreshDynamicPanels();
+  }
+
+  function setAnimSMDebugEnabled(enabled) {
+    if (!playerAnimSM) return false;
+    const next = Boolean(enabled);
+    if (next === animDebugActive) return animDebugActive;
+    animDebugActive = next;
+    playerAnimSM.debugEnabled = next;
+    if (next) {
+      debugUiAccum = 0;
+      mountAnimSMDebugPanels();
+      app.setStatus?.(`PIE | Live AnimSM Debug: ${debugHost.animSMPath || 'Active'}`);
+    } else {
+      playerAnimSM.setPaused(false);
+      debugBottomCtrl?.dispose?.();
+      debugBottomCtrl = null;
+      debugLeftCtrl = null;
+      debugRightCtrl = null;
+      app.dom?.bottomPanelEl?.classList.add('ed-hidden');
+      sceneWorkspace?.refreshPanels?.();
+    }
+    app._updateHeaderUI?.();
+    return animDebugActive;
+  }
+
   return {
     framework,
+    playerAnimSM,
+    hasAnimSM: Boolean(playerAnimSM),
+    isAnimSMDebugActive() {
+      return animDebugActive;
+    },
+    setAnimSMDebugEnabled,
+    toggleAnimSMDebug() {
+      return setAnimSMDebugEnabled(!animDebugActive);
+    },
     update(_timeSec, deltaSec, aspect) {
       framework.update(deltaSec, aspect);
+      if (animDebugActive) {
+        debugUiAccum += deltaSec;
+        if (debugUiAccum >= 0.05) {
+          debugUiAccum = 0;
+          debugHost.refreshDynamicPanels();
+        }
+      }
     },
     getFrameView() {
       return { scene: pieScene, cameras: [framework.camera] };
     },
     async dispose() {
+      if (animDebugActive) {
+        setAnimSMDebugEnabled(false);
+      }
       framework.dispose();
       playerBlackboard?.dispose?.();
       playerAnim?.dispose();

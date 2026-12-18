@@ -12,7 +12,8 @@ import { ResourceEditor } from '../Core/ResourceEditor.js';
 import { FileIO } from '../Core/FileIO.js';
 import { Lines3D } from '../../src/scene/Lines3D.js';
 import { Quat } from '../../src/math/Math.js';
-import { getAnimSidecarPath } from '../../src/resource/AnimationResourceStore.js';
+import { getAnimSidecarPath, normalizeSyncMarkers } from '../../src/resource/AnimationResourceStore.js';
+import { detectFootSyncMarkers } from './FootSyncDetector.js';
 import {
   renderAnimLeftPanel,
   renderAnimRightPanel,
@@ -54,7 +55,7 @@ export class AnimationResourceEditor extends ResourceEditor {
     this._tmpQuat = new Float32Array(4);
     this._tmpVec = new Float32Array(3);
 
-    /** @type {Map<string, Map<string, object>>} sourcePath -> (clipName -> rootMotionCfg) */
+    /** @type {Map<string, Map<string, { rootMotion?: object, syncMarkers?: Array<{at: number, name: string}> }>>} */
     this.modifiedBySource = new Map();
     this._leftListView = null;
     this._timelineControls = null;
@@ -139,17 +140,11 @@ export class AnimationResourceEditor extends ResourceEditor {
     const raw = this.currentGlbAnim?.extras?.rootMotion || null;
     const skel = this.glbAsset?.skeletons?.[0];
     const defaultBone = skel?.jointNames?.[0] || 0;
-    let usage = 'OFF';
-    if (raw && typeof raw === 'object') {
-      if (raw.usage === 'OFF' || raw.usage === 'MATCH_SPEED' || raw.usage === 'DRIVE_VELOCITY') {
-        usage = raw.usage;
-      } else if (raw.enabled !== false && raw.mode !== 'NONE' && (raw.enabled === true || Boolean(raw.mode))) {
-        usage = 'MATCH_SPEED';
-      }
-    }
+    const enabled = Boolean(
+      raw && raw.enabled !== false && raw.usage !== 'OFF' && (raw.mode ? raw.mode !== 'NONE' : Boolean(raw.enabled))
+    );
     return {
-      usage,
-      enabled: usage !== 'OFF',
+      enabled,
       mode: raw?.mode && raw.mode !== 'NONE' ? raw.mode : 'FULL_3D',
       rootBone: raw?.rootBone ?? defaultBone,
       useGravity: raw?.useGravity !== undefined ? Boolean(raw.useGravity) : true,
@@ -180,12 +175,8 @@ export class AnimationResourceEditor extends ResourceEditor {
   applyRootMotionConfig(nextCfg) {
     if (!this.currentGlbAnim || !this.previewAnim || !this.selectedClipName) return;
 
-    const usage = (nextCfg.usage === 'DRIVE_VELOCITY' || nextCfg.usage === 'MATCH_SPEED' || nextCfg.usage === 'OFF')
-      ? nextCfg.usage
-      : (nextCfg.enabled ? 'MATCH_SPEED' : 'OFF');
-    const enabled = usage !== 'OFF';
+    const enabled = Boolean(nextCfg.enabled);
     const normalized = {
-      usage,
       enabled,
       mode: enabled ? (nextCfg.mode && nextCfg.mode !== 'NONE' ? nextCfg.mode : 'FULL_3D') : 'NONE',
       rootBone: nextCfg.rootBone ?? 0,
@@ -198,14 +189,7 @@ export class AnimationResourceEditor extends ResourceEditor {
     this.currentGlbAnim.extras = { ...prevExtras, rootMotion: normalized };
 
     // 记录待保存的源文件路径
-    const sourcePath = this.currentGlbAnim._sourcePath
-      || this.targetObject?.vfsPath
-      || '__local__';
-    if (!this.modifiedBySource.has(sourcePath)) {
-      this.modifiedBySource.set(sourcePath, new Map());
-    }
-    this.modifiedBySource.get(sourcePath).set(this.selectedClipName, normalized);
-    this.dirty = true;
+    this._recordClipPatch(this.selectedClipName, { rootMotion: normalized });
 
     // 立即按新配置重烘焙（不保留旧时间位以清晰看到 frame0 起点）
     const curTime = this.previewAnim.clipATime || 0;
@@ -221,6 +205,78 @@ export class AnimationResourceEditor extends ResourceEditor {
     this._rebuildTrajectoryLines();
     this.refreshUI();
     this.app._updateHeaderUI();
+  }
+
+  _recordClipPatch(clipName, patch) {
+    if (!this.currentGlbAnim || !clipName) return;
+    const sourcePath = this.currentGlbAnim._sourcePath
+      || this.targetObject?.vfsPath
+      || '__local__';
+    if (!this.modifiedBySource.has(sourcePath)) {
+      this.modifiedBySource.set(sourcePath, new Map());
+    }
+    const map = this.modifiedBySource.get(sourcePath);
+    const prev = map.get(clipName) || {};
+    map.set(clipName, { ...prev, ...patch });
+    this.dirty = true;
+  }
+
+  getCurrentSyncMarkers() {
+    const raw = this.currentGlbAnim?.extras?.syncMarkers ?? this.previewAnim?.currentClip?.syncMarkers ?? null;
+    return normalizeSyncMarkers(raw) || [];
+  }
+
+  applySyncMarkers(nextMarkers) {
+    if (!this.currentGlbAnim || !this.selectedClipName) return;
+    const normalized = normalizeSyncMarkers(nextMarkers) || [];
+    const prevExtras = (this.currentGlbAnim.extras && typeof this.currentGlbAnim.extras === 'object')
+      ? this.currentGlbAnim.extras
+      : {};
+    this.currentGlbAnim.extras = { ...prevExtras, syncMarkers: normalized };
+    if (this.previewAnim?.currentClip) {
+      this.previewAnim.currentClip.syncMarkers = normalized.length > 0 ? normalized : null;
+    }
+    this._recordClipPatch(this.selectedClipName, { syncMarkers: normalized });
+    this.refreshUI();
+    this.app._updateHeaderUI();
+  }
+
+  addSyncMarkerAtCurrentTime(name) {
+    if (!this.previewAnim?.currentClip || !name) return;
+    const dur = this.previewAnim.currentClip.duration || 0;
+    if (!(dur > 1e-5)) return;
+    const raw = this.previewAnim.clipATime / dur;
+    const norm = raw - Math.floor(raw);
+    const list = [...this.getCurrentSyncMarkers(), { at: Number(norm.toFixed(4)), name }];
+    this.applySyncMarkers(list);
+  }
+
+  removeSyncMarker(index) {
+    const list = this.getCurrentSyncMarkers().filter((_, i) => i !== index);
+    this.applySyncMarkers(list);
+  }
+
+  autoDetectFootSyncMarkers() {
+    const skel = this.glbAsset?.skeletons?.[0];
+    if (!skel || !this.currentGlbAnim) return;
+    const detected = detectFootSyncMarkers(skel, this.currentGlbAnim, {
+      sourceNodes: this.currentGlbAnim._sourceNodes ?? null,
+    });
+    if (detected.length === 0) {
+      this.app.setStatus('Auto-detect: could not find left/right foot bones');
+      return;
+    }
+    this.applySyncMarkers(detected);
+    this.app.setStatus(`Detected sync markers: ${detected.map((m) => `${m.name}@${m.at}`).join(', ')}`);
+  }
+
+  seekToNormalizedTime(norm) {
+    if (!this.previewAnim?.currentClip) return;
+    const dur = this.previewAnim.currentClip.duration || 0;
+    if (!(dur > 1e-5)) return;
+    this.previewAnim.playing = false;
+    this.previewAnim.clipATime = Math.max(0, Math.min(dur, norm * dur));
+    this._timelineControls?.syncTime(this.previewAnim);
   }
 
   _rebuildTrajectoryLines() {
@@ -328,17 +384,27 @@ export class AnimationResourceEditor extends ResourceEditor {
       }
 
       let patchedCount = 0;
-      for (const [clipName, rmCfg] of clipPatchMap.entries()) {
+      for (const [clipName, clipPatch] of clipPatchMap.entries()) {
         const prevClip = (doc.clips[clipName] && typeof doc.clips[clipName] === 'object')
-          ? doc.clips[clipName]
+          ? { ...doc.clips[clipName] }
           : {};
-        const cleanRm = {
-          usage: rmCfg.usage || (rmCfg.enabled ? 'MATCH_SPEED' : 'OFF'),
-          mode: rmCfg.mode || 'NONE',
-          rootBone: rmCfg.rootBone ?? 0,
-          useGravity: rmCfg.useGravity !== undefined ? Boolean(rmCfg.useGravity) : true,
-        };
-        doc.clips[clipName] = { ...prevClip, rootMotion: cleanRm };
+        if (clipPatch.rootMotion) {
+          const rmCfg = clipPatch.rootMotion;
+          prevClip.rootMotion = {
+            enabled: Boolean(rmCfg.enabled),
+            mode: rmCfg.enabled ? (rmCfg.mode && rmCfg.mode !== 'NONE' ? rmCfg.mode : 'FULL_3D') : 'NONE',
+            rootBone: rmCfg.rootBone ?? 0,
+            useGravity: rmCfg.useGravity !== undefined ? Boolean(rmCfg.useGravity) : true,
+          };
+        }
+        if (clipPatch.syncMarkers !== undefined) {
+          if (Array.isArray(clipPatch.syncMarkers) && clipPatch.syncMarkers.length > 0) {
+            prevClip.syncMarkers = clipPatch.syncMarkers;
+          } else {
+            delete prevClip.syncMarkers;
+          }
+        }
+        doc.clips[clipName] = prevClip;
         patchedCount++;
       }
 

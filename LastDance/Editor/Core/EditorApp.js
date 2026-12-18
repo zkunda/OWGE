@@ -255,6 +255,11 @@ export class EditorApp {
    */
   async openResourceEditor(editorId, context = {}) {
     if (this.pieSession) {
+      // 游戏运行中点击 Debug StateMachine 时，直接挂载实时只读 AnimSM 监视面板，无需退出 PIE
+      if (editorId === 'animsm' && this.pieSession.hasAnimSM) {
+        this.pieSession.setAnimSMDebugEnabled?.(true);
+        return true;
+      }
       if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
         const confirmed = window.confirm('当前正在运行游戏，进入资源编辑模式将退出游戏，是否继续？');
         if (!confirmed) return false;

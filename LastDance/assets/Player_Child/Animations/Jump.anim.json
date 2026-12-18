@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "type": "anim",
+  "clips": {
+    "Jump": {
+      "rootMotion": {
+        "enabled": true,
+        "mode": "FULL_3D",
+        "rootBone": "Root",
+        "useGravity": true
+      }
+    }
+  }
+}

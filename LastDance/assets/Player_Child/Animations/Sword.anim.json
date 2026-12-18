@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "type": "anim",
+  "clips": {
+    "Sword_Attack_Horizontal1_From_L": {
+      "rootMotion": {
+        "enabled": true,
+        "mode": "FULL_3D",
+        "rootBone": "Root",
+        "useGravity": true
+      }
+    }
+  }
+}

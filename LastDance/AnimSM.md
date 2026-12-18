@@ -141,7 +141,7 @@ export default class PlayerChildAnimSM {
 | `params` | 否 | 黑板参数声明。支持 `type`: `'float' \| 'int' \| 'bool' \| 'trigger' \| 'string'`，可选 `value`（默认值）、`min`、`max`、`options`。 |
 | `entry` | **是** | 初始进入的状态名，必须存在于 `states` 中。 |
 | `states` | **是** | 扁平状态字典，键为状态名。支持两种类型：`type: 'clip'`（默认，字段 `clip`, `loop=true`）与 `type: 'blend1d'`（字段 `param`, `samples: [val, clipName][]`, `loop=true`）。公共可选字段：`speed`（播速倍率数字/方法名/函数）、`startOffset`（进场起始时间秒数/方法名/函数）、`speedMatch`（匀速循环步速匹配配置）、`distanceMatch`（起步/停步距离匹配配置）、`driveVelocity`（是否覆写 KCC 速度，`null` 继承资产 `usage`）、`tags: string[]`、`onEnter`、`onUpdate`、`onExit`。 |
-| `syncMarkers` | 否 | 按 Clip 名称挂载的相位标记表：`{ [clipName]: [{ at: number, name: string }] }`（`at ∈ [0, 1)`）。用于 `Start → Run` 对齐左右脚相位（`Sync.marker`）与 `Run → Stop` 选脚（`Cond.marker`）。 |
+| `syncMarkers` | 否 | 可选的状态机级相位标记覆写表：`{ [clipName]: [{ at: number, name: string }] }`（`at ∈ [0, 1)`）。**推荐直接写在资产侧车 `*.anim.json` 的 `clips.<name>.syncMarkers` 中**（引擎自动加载到 `clip.syncMarkers`），此处仅作特殊覆写。用于 `Start → Run` 对齐左右脚相位（`Sync.marker`）与 `Run → Stop` 选脚（`Cond.marker`）。 |
 | `transitions` | 否 | 过渡规则数组。来源支持 `from: string`、`fromTag: string` 或 `any: true`（任意状态，默认不自切除非 `allowSelf: true`）；目标 `to: string`；可选 `priority`（默认 `0`，大者优先）、`when`（条件函数/方法名）、`duration`（秒，默认 `0.15`）、`curve`（曲线函数/方法名，默认 `Blend.linear`）、`sync`（相位同步函数/方法名，默认 `Sync.reset`）。 |
 | `layers` | 否 | 分层叠加数组。每项 `{ name, mask, clip, loop=true, speed=1, weight }`，`mask` 对应 `static meta.boneMasks` 中的遮罩名，`weight` 为数字/函数/方法名（结果钳制在 `[0, 1]`）。 |
 | `notifies` | 否 | 按 Clip 名称挂载的时间轴事件表：`{ [clipName]: [{ at: number, call: string \| Function }] }`。`at` 为归一化进度 `[0, 1]`（或当 `unit: 'sec'` 时为秒数）；跨帧越过 `at` 时触发（含循环回绕检测）。 |

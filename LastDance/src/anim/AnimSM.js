@@ -291,7 +291,7 @@ export class AnimSM {
         name,
         type,
         loop,
-        driveVelocity: def.driveVelocity !== undefined && def.driveVelocity !== null ? Boolean(def.driveVelocity) : null,
+        driveVelocity: Boolean(def.driveVelocity),
         tags: Array.isArray(def.tags) ? def.tags : [],
         speedValue: typeof def.speed === 'number' ? def.speed : 1.0,
         speedFn: typeof def.speed === 'number' ? null : resolveCallable(script, def.speed),
@@ -538,33 +538,14 @@ export class AnimSM {
   }
 
   /**
-   * 当前活跃状态或全身 Montage 是否应由 Root Motion 直接覆写 KCC 速度：
-   * 1. 状态或 Montage 显式配置了 `driveVelocity: true/false` 时优先遵守；
-   * 2. 否则自动读取当前主导动作资产的 `rootMotionTrack.usage === 'DRIVE_VELOCITY'`；
-   * 3. 默认（`MATCH_SPEED` / `OFF`）返回 `false`，由 KCC 加速度控速。
+   * 当前活跃状态或全身 Montage 是否声明由 Root Motion 直接覆写 KCC 速度（由 `*.animSM.js` 唯一决定）。
    */
   get shouldDriveVelocity() {
     if (this._fullBodyMontage && this._fullBodyMontage.weight > 1e-4) {
-      if (this._fullBodyMontage.driveVelocity !== null) {
-        return this._fullBodyMontage.driveVelocity;
-      }
-      return this._fullBodyMontage.clip?.rootMotionTrack?.usage === 'DRIVE_VELOCITY';
+      return Boolean(this._fullBodyMontage.driveVelocity);
     }
     const top = this._blendStack[this._blendStack.length - 1];
-    if (top?.state?.driveVelocity !== null && top?.state?.driveVelocity !== undefined) {
-      return top.state.driveVelocity;
-    }
-    let dominantClip = null;
-    let dominantWeight = -1;
-    for (let i = 0; i < this._blendPlan.baseCount; i++) {
-      const w = this._blendPlan.baseWeights[i];
-      const c = this._blendPlan.baseClips[i];
-      if (c && w > dominantWeight) {
-        dominantWeight = w;
-        dominantClip = c;
-      }
-    }
-    return dominantClip?.rootMotionTrack?.usage === 'DRIVE_VELOCITY';
+    return Boolean(top?.state?.driveVelocity);
   }
 
   _getHorizontalScale() {
@@ -606,22 +587,36 @@ export class AnimSM {
     return 0;
   }
 
-  _getStatePrimaryClipName(state) {
+  _getStatePrimaryClip(state) {
     if (!state) return null;
-    if (state.type === 'clip') return state.clipName;
+    if (state.type === 'clip') return { name: state.clipName, clip: state.clip };
     if (state.type === 'blend1d' && Array.isArray(state.samples) && state.samples.length > 0) {
       const val = Number(this.get(state.param)) || 0;
       const samples = state.samples;
-      if (samples.length === 1 || val <= samples[0].value) return samples[0].clipName;
-      if (val >= samples[samples.length - 1].value) return samples[samples.length - 1].clipName;
+      if (samples.length === 1 || val <= samples[0].value) {
+        return { name: samples[0].clipName, clip: samples[0].clip };
+      }
+      if (val >= samples[samples.length - 1].value) {
+        const last = samples[samples.length - 1];
+        return { name: last.clipName, clip: last.clip };
+      }
       let idx = 0;
       while (idx + 1 < samples.length && samples[idx + 1].value < val) idx++;
       const s0 = samples[idx];
       const s1 = samples[idx + 1];
       const alpha = (val - s0.value) / Math.max(1e-6, s1.value - s0.value);
-      return alpha >= 0.5 ? s1.clipName : s0.clipName;
+      const chosen = alpha >= 0.5 ? s1 : s0;
+      return { name: chosen.clipName, clip: chosen.clip };
     }
     return null;
+  }
+
+  _getClipSyncMarkers(clipName, clipObj) {
+    if (clipName && this._syncMarkers.has(clipName)) {
+      return this._syncMarkers.get(clipName);
+    }
+    const assetMarkers = clipObj?.syncMarkers;
+    return Array.isArray(assetMarkers) && assetMarkers.length > 0 ? assetMarkers : null;
   }
 
   _getEntryMarkerInfo(entry) {
@@ -629,8 +624,8 @@ export class AnimSM {
     out.marker = null;
     out.phase = 0;
     if (!entry || !entry.state || entry.duration <= 1e-5) return out;
-    const clipName = this._getStatePrimaryClipName(entry.state);
-    const markers = clipName ? this._syncMarkers.get(clipName) : null;
+    const primary = this._getStatePrimaryClip(entry.state);
+    const markers = primary ? this._getClipSyncMarkers(primary.name, primary.clip) : null;
     if (!markers || markers.length === 0) return out;
 
     const rawNorm = entry.time / entry.duration;
@@ -656,8 +651,8 @@ export class AnimSM {
   computeMarkerSyncTime(fromEntry, toState) {
     if (!fromEntry || !toState || toState.duration <= 1e-5) return 0;
     const info = this._getEntryMarkerInfo(fromEntry);
-    const toClipName = this._getStatePrimaryClipName(toState);
-    const toMarkers = toClipName ? this._syncMarkers.get(toClipName) : null;
+    const toPrimary = this._getStatePrimaryClip(toState);
+    const toMarkers = toPrimary ? this._getClipSyncMarkers(toPrimary.name, toPrimary.clip) : null;
     if (!info.marker || !toMarkers || toMarkers.length === 0) {
       return Sync.normalized(fromEntry, toState, this._ctx);
     }
@@ -890,7 +885,7 @@ export class AnimSM {
     fadeOut = 0.15,
     speed = 1.0,
     loop = false,
-    driveVelocity = null,
+    driveVelocity = false,
     onEnd = null,
   } = {}) {
     const clip = this._resolveClip(clipName, loop);
@@ -904,7 +899,7 @@ export class AnimSM {
       clipName,
       clip,
       slot,
-      driveVelocity: driveVelocity !== null && driveVelocity !== undefined ? Boolean(driveVelocity) : null,
+      driveVelocity: Boolean(driveVelocity),
       maskName: mask || (slot !== 'fullBody' ? slot : null),
       maskOffset: (mask || (slot !== 'fullBody' ? slot : null))
         ? (this._boneMasks.get(mask || slot) ?? INVALID_ID)
@@ -1422,21 +1417,24 @@ export class AnimSM {
 
     const stateDetails = [];
     for (const st of this._states.values()) {
+      let rmPolicy = null;
+      if (st.driveVelocity) rmPolicy = 'Drive';
+      else if (st.distanceMatch) rmPolicy = st.distanceMatch.mode === 'stop' ? 'DM:Stop' : 'DM:Start';
+      else if (st.speedMatch) rmPolicy = 'Speed';
       stateDetails.push({
         name: st.name,
         type: st.type,
         loop: st.loop,
         tags: st.tags,
+        rmPolicy,
         clip: st.type === 'clip' ? st.clipName : null,
         rootMotion: st.type === 'clip' ? (st.clip?.rootMotionTrack?.mode || 'NONE') : 'NONE',
-        rootMotionUsage: st.type === 'clip' ? (st.clip?.rootMotionTrack?.usage || 'OFF') : 'OFF',
         param: st.type === 'blend1d' ? st.param : null,
         samples: st.type === 'blend1d' && Array.isArray(st.samples)
           ? st.samples.map((s) => ({
               value: s.value,
               clip: s.clipName,
               rootMotion: s.clip?.rootMotionTrack?.mode || 'NONE',
-              rootMotionUsage: s.clip?.rootMotionTrack?.usage || 'OFF',
             }))
           : null,
       });
@@ -1452,7 +1450,6 @@ export class AnimSM {
         time: this._blendPlan.baseTimes[i],
         duration: c.duration || 0,
         rootMotion: c.rootMotionTrack?.mode || 'NONE',
-        rootMotionUsage: c.rootMotionTrack?.usage || 'OFF',
       });
     }
 

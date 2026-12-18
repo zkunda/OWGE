@@ -108,10 +108,13 @@ test('PlayerChild.prefab.json explicitly declares .glb + AnimSM and runs via Ent
 
   const mockClips = {
     Wait: { clipId: 0, duration: 1.0, loop: true },
-    Move_Dash: { clipId: 1, duration: 1.0, loop: true },
-    Jump: { clipId: 2, duration: 0.5, loop: false },
-    Fall_FootL: { clipId: 3, duration: 1.0, loop: true },
-    Sword_Attack_Horizontal1_From_L: { clipId: 4, duration: 1.0, loop: false },
+    Move_Walk_St_FL020: { clipId: 1, duration: 0.4, loop: false, syncMarkers: [{ at: 0, name: 'foot_l' }, { at: 0.6, name: 'foot_r' }] },
+    Move_Walk: { clipId: 2, duration: 1.4, loop: true, syncMarkers: [{ at: 0.4286, name: 'foot_l' }, { at: 0.9167, name: 'foot_r' }] },
+    Move_Walk_Ed_FootL: { clipId: 3, duration: 0.83, loop: false },
+    Move_Walk_Ed_FootR: { clipId: 4, duration: 0.83, loop: false },
+    Jump: { clipId: 5, duration: 0.5, loop: false },
+    Fall_FootL: { clipId: 6, duration: 1.0, loop: true },
+    Sword_Attack_Horizontal1_From_L: { clipId: 7, duration: 1.0, loop: false },
   };
 
   const sm = new AnimSM(SMClass, null, {
@@ -121,11 +124,24 @@ test('PlayerChild.prefab.json explicitly declares .glb + AnimSM and runs via Ent
   });
   sm.bindSource(bb);
 
-  bb.locomotion.speed = 4.0;
+  assert.equal(sm.activeStateName, 'idle');
+
+  bb.locomotion.hasInput = true;
+  bb.locomotion.speed = 2.0;
   bb.locomotion.isGrounded = true;
   sm.update(0.05);
-  assert.equal(sm.activeStateName, 'locomotion');
-  assert.equal(sm.get('speed'), 4.0);
+  assert.equal(sm.activeStateName, 'walk_start');
+  assert.equal(sm.get('speed'), 2.0);
+
+  // walk_start 播完后自动切入 walk loop
+  sm.update(0.35);
+  sm.update(0.05);
+  assert.equal(sm.activeStateName, 'walk');
+
+  // 松键停步进入 walk_stop_l 或 walk_stop_r
+  bb.locomotion.hasInput = false;
+  sm.update(0.05);
+  assert.ok(sm.activeStateName === 'walk_stop_l' || sm.activeStateName === 'walk_stop_r');
 
   bb.locomotion.attackRequested = true;
   sm.update(0.05);

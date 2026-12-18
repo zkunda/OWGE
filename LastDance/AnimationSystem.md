@@ -135,11 +135,10 @@ SkeletonBoneMeta (112 Bytes, 0 padding):
      ```json
      {
        "rootMotion": {
-         "usage": "MATCH_SPEED", // "OFF"（关闭）| "MATCH_SPEED"（适配播放速度）| "DRIVE_VELOCITY"（控制位移）
-         "enabled": true,        // 向后兼容旧资产；usage !== "OFF" 时为 true
+         "enabled": true,        // 是否剥离根骨并烘焙 rootMotionTrack（具体用法由 *.animSM.js 决定）
          "mode": "FULL_3D",      // "NONE" | "XZ_ONLY" | "XZ_YAW" | "FULL_3D"
          "rootBone": "Root",     // 骨骼名或索引，缺省 0
-         "useGravity": true      // 仅 DRIVE_VELOCITY + FULL_3D 下生效（false 时覆盖 Y 速度并关闭 KCC 重力）
+         "useGravity": true      // 仅 driveVelocity + FULL_3D 下生效（false 时覆盖 Y 速度并关闭 KCC 重力）
        }
      }
      ```
@@ -176,9 +175,9 @@ SkeletonBoneMeta (112 Bytes, 0 padding):
    - 烘焙阶段在 `clip.rootMotionTrack.refSpeed` 记录动作 `1.0x` 播速下的自然水平步速；`AnimSM` 每帧结合节点缩放 `localScale` 与 `blend1d` 采样权重算出当前状态的 `ctx.refSpeed`。
    - 当角色真实速度高于或低于动作参考步速时，状态机 `speed` 回调（如 `calcMoveSpeed(ctx)`）按 $\text{playRate} = \text{clamp}(\text{actualSpeed} / \text{ctx.refSpeed},\ \text{minRate},\ \text{maxRate})$ 动态缩放播速，实现**不牺牲操控响应的零脚滑**。
    - **适用边界（Tip）**：`MATCH_SPEED` 仅适用于**整段位移接近匀速**的循环移动动作（如 `Move_Walk`、`Move_Run`、`Move_Dash`）；对于停步（`Ed_*`）、起步（`St_*`）等剧烈加减速的非匀速动作，禁止用平均 `refSpeed` 调速（末段速度趋近 0 易定格且与非匀速曲线失配），应改用固定 `1.0x` 播速、Distance Matching 或 `DRIVE_VELOCITY`。
-3. **资产级用途声明与状态机覆写（`usage` / `driveVelocity`）**：
-   - Animation 编辑器以 3 态选项配置每个动作的 `extras.rootMotion.usage`：`OFF`（关闭）、`MATCH_SPEED`（适配播放速度，默认兼容仅有 `enabled: true` 的旧资产）、`DRIVE_VELOCITY`（控制位移，用于攻击突进、翻滚、攀爬等）；
-   - `AnimSM.shouldDriveVelocity` 优先读取状态/Montage 显式声明的 `driveVelocity: true/false`，未显式指定时自动读取当前主导动作的 `clip.rootMotionTrack.usage === 'DRIVE_VELOCITY'`，从而让资产配置一次生效且保留状态机级覆写能力。
+3. **单一真源分工（`*.anim.json` 提取数据，`*.animSM.js` 决定用法）**：
+   - `*.anim.json` 与 Animation 编辑器仅通过 `enabled` 开关决定是否剥离根骨并烘焙 `rootMotionTrack`（`pos / rot / refSpeed / cumDist`）；
+   - 运行时具体如何使用这份轨道完全由 `*.animSM.js` 状态字段唯一决定：`driveVelocity: true`（直接驱动 KCC 位移）、`speedMatch`（按参考步速缩放播速）、`distanceMatch`（按累计距离反查帧），避免资产与状态机双真源冲突。
 
 ### 5.2 单帧 GPU 调度时序（Single `GPUCommandEncoder`）
 ```text

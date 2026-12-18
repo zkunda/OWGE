@@ -4,31 +4,61 @@
   "clips": {
     "Move_Walk": {
       "rootMotion": {
-        "usage": "MATCH_SPEED",
+        "enabled": true,
         "mode": "FULL_3D",
         "rootBone": "Root",
         "useGravity": true
-      }
+      },
+      "syncMarkers": [
+        {
+          "at": 0.4286,
+          "name": "foot_l"
+        },
+        {
+          "at": 0.9167,
+          "name": "foot_r"
+        }
+      ]
     },
     "Move_Run": {
       "rootMotion": {
-        "usage": "MATCH_SPEED",
+        "enabled": true,
         "mode": "FULL_3D",
         "rootBone": "Root",
         "useGravity": true
-      }
+      },
+      "syncMarkers": [
+        {
+          "at": 0.3585,
+          "name": "foot_l"
+        },
+        {
+          "at": 0.8679,
+          "name": "foot_r"
+        }
+      ]
     },
     "Move_Run_St_FL020_FromWait": {
       "rootMotion": {
-        "usage": "MATCH_SPEED",
+        "enabled": true,
         "mode": "FULL_3D",
         "rootBone": "Root",
         "useGravity": true
-      }
+      },
+      "syncMarkers": [
+        {
+          "at": 0.12,
+          "name": "foot_l"
+        },
+        {
+          "at": 0.96,
+          "name": "foot_r"
+        }
+      ]
     },
     "Move_Run_Ed_FootL": {
       "rootMotion": {
-        "usage": "MATCH_SPEED",
+        "enabled": true,
         "mode": "FULL_3D",
         "rootBone": "Root",
         "useGravity": true
@@ -36,7 +66,53 @@
     },
     "Move_Run_Ed_FootR": {
       "rootMotion": {
-        "usage": "MATCH_SPEED",
+        "enabled": true,
+        "mode": "FULL_3D",
+        "rootBone": "Root",
+        "useGravity": true
+      }
+    },
+    "Move_Dash": {
+      "syncMarkers": [
+        {
+          "at": 0.2889,
+          "name": "foot_l"
+        },
+        {
+          "at": 0.9333,
+          "name": "foot_r"
+        }
+      ]
+    },
+    "Move_Walk_St_FL020": {
+      "rootMotion": {
+        "enabled": true,
+        "mode": "FULL_3D",
+        "rootBone": "Root",
+        "useGravity": true
+      },
+      "syncMarkers": [
+        {
+          "at": 0,
+          "name": "foot_l"
+        },
+        {
+          "at": 0.6,
+          "name": "foot_r"
+        }
+      ]
+    },
+    "Move_Walk_Ed_FootL": {
+      "rootMotion": {
+        "enabled": true,
+        "mode": "FULL_3D",
+        "rootBone": "Root",
+        "useGravity": true
+      }
+    },
+    "Move_Walk_Ed_FootR": {
+      "rootMotion": {
+        "enabled": true,
         "mode": "FULL_3D",
         "rootBone": "Root",
         "useGravity": true

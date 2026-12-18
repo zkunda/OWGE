@@ -14,9 +14,30 @@ import { parseGLB } from './GLBParser.js';
 const INVALID_ID = 0xFFFFFFFF;
 const CLIP_BLOCK_ALIGN = 256;
 const VALID_ROOT_MOTION_MODES = new Set(['NONE', 'XZ_ONLY', 'XZ_YAW', 'FULL_3D']);
-const VALID_ROOT_MOTION_USAGES = new Set(['OFF', 'MATCH_SPEED', 'DRIVE_VELOCITY']);
 
 export const ANIM_SIDECAR_SUFFIX = '.anim.json';
+
+/**
+ * 规范化动作同步标记列表（`at ∈ [0, 1)`，按 `at` 升序）。
+ * @param {Array<{ at: number, name: string }> | null | undefined} rawList
+ */
+export function normalizeSyncMarkers(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) return null;
+  const out = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const m = rawList[i];
+    if (!m || typeof m.name !== 'string' || !m.name.trim()) continue;
+    const rawAt = Number(m.at);
+    if (!Number.isFinite(rawAt)) continue;
+    let at = rawAt - Math.floor(rawAt);
+    if (at < 0) at += 1.0;
+    if (at >= 1.0 - 1e-6) at = 0;
+    out.push({ at: Number(at.toFixed(4)), name: m.name.trim() });
+  }
+  if (out.length === 0) return null;
+  out.sort((a, b) => a.at - b.at);
+  return out;
+}
 
 /**
  * 由 `.glb` / `.gltf` 逻辑路径推导同目录纯文本动画配置路径（如 `Move.glb` -> `Move.anim.json`）。
@@ -186,43 +207,22 @@ function slerpInto(out, outOff, values, off0, off1, alpha) {
 
 function resolveClipRootMotionConfig(glbAnim, skeleton, {
   rootMotionMode = null,
-  rootMotionUsage = null,
   rootBone = null,
   useGravity = undefined,
 } = {}) {
   const rawCfg = glbAnim?.extras?.rootMotion ?? glbAnim?.userData?.rootMotion ?? null;
 
-  let usage = 'OFF';
-  if (rootMotionUsage !== null && rootMotionUsage !== undefined && VALID_ROOT_MOTION_USAGES.has(rootMotionUsage)) {
-    usage = rootMotionUsage;
-  } else if (rawCfg && typeof rawCfg === 'object') {
-    if (typeof rawCfg.usage === 'string' && VALID_ROOT_MOTION_USAGES.has(rawCfg.usage)) {
-      usage = rawCfg.usage;
-    } else if (rawCfg.enabled === false || rawCfg.mode === 'NONE') {
-      usage = 'OFF';
-    } else if (rawCfg.enabled === true || (typeof rawCfg.mode === 'string' && VALID_ROOT_MOTION_MODES.has(rawCfg.mode))) {
-      usage = 'MATCH_SPEED';
-    }
-  }
-
   let mode = 'NONE';
   if (rootMotionMode !== null && rootMotionMode !== undefined) {
     mode = VALID_ROOT_MOTION_MODES.has(rootMotionMode) ? rootMotionMode : 'NONE';
-    if (mode === 'NONE') {
-      usage = 'OFF';
-    } else if (usage === 'OFF') {
-      usage = 'MATCH_SPEED';
-    }
-  } else if (usage === 'OFF') {
-    mode = 'NONE';
   } else if (rawCfg && typeof rawCfg === 'object') {
-    if (typeof rawCfg.mode === 'string' && VALID_ROOT_MOTION_MODES.has(rawCfg.mode) && rawCfg.mode !== 'NONE') {
+    if (rawCfg.enabled === false || rawCfg.usage === 'OFF') {
+      mode = 'NONE';
+    } else if (typeof rawCfg.mode === 'string' && VALID_ROOT_MOTION_MODES.has(rawCfg.mode)) {
       mode = rawCfg.mode;
-    } else {
+    } else if (rawCfg.enabled === true) {
       mode = 'FULL_3D';
     }
-  } else {
-    mode = 'FULL_3D';
   }
 
   let rootBoneIndex = 0;
@@ -241,7 +241,7 @@ function resolveClipRootMotionConfig(glbAnim, skeleton, {
     ? Boolean(useGravity)
     : (rawCfg && rawCfg.useGravity !== undefined ? Boolean(rawCfg.useGravity) : true);
 
-  return { usage, mode, rootBoneIndex, useGravity: resolvedGravity };
+  return { mode, rootBoneIndex, useGravity: resolvedGravity };
 }
 
 function quatConjMul(ax, ay, az, aw, bx, by, bz, bw) {
@@ -537,7 +537,6 @@ export class AnimationResourceStore {
     sampleRate = 30,
     loop = true,
     rootMotionMode = null,
-    rootMotionUsage = null,
     rootBone = null,
     useGravity = undefined,
     persistent = false,
@@ -565,11 +564,9 @@ export class AnimationResourceStore {
 
     const rmCfg = resolveClipRootMotionConfig(anim ?? glbAnim, skeleton, {
       rootMotionMode,
-      rootMotionUsage,
       rootBone,
       useGravity,
     });
-    const resolvedUsage = rmCfg.usage;
     const resolvedMode = rmCfg.mode;
     const rootBoneIndex = rmCfg.rootBoneIndex;
     const resolvedGravity = rmCfg.useGravity;
@@ -806,6 +803,8 @@ export class AnimationResourceStore {
       rootRefSpeed = Math.max(rootTotalDist, chordDist) / duration;
     }
 
+    const syncMarkers = normalizeSyncMarkers(anim?.extras?.syncMarkers ?? glbAnim?.extras?.syncMarkers ?? null);
+
     const clip = {
       clipId,
       key,
@@ -819,9 +818,9 @@ export class AnimationResourceStore {
       sampleRate: rate,
       duration,
       loop,
+      syncMarkers,
       rootMotionTrack: hasRootMotion
         ? {
-            usage: resolvedUsage,
             mode: resolvedMode,
             rootBoneIndex,
             useGravity: resolvedGravity,
@@ -851,7 +850,6 @@ export class AnimationResourceStore {
     sampleRate = 30,
     loop = true,
     rootMotionMode = null,
-    rootMotionUsage = null,
     rootBone = null,
     useGravity = undefined,
     persistent = false,
@@ -876,7 +874,7 @@ export class AnimationResourceStore {
     const rmCfg = resolveClipRootMotionConfig(glbAnim, skeleton, { rootMotionMode, rootBone, useGravity });
     const sourceKey = glbAnim?._sourcePath || glbAsset.path;
     const clipTag = glbAnim?._sourcePath ? `${glbAnim.name || idx}@${idx}` : `${idx}`;
-    const key = `${sourceKey}#clip:${clipTag}:${sampleRate}:${loop ? 1 : 0}:${rmCfg.usage}:${rmCfg.mode}:${rmCfg.rootBoneIndex}:${rmCfg.useGravity ? 1 : 0}`;
+    const key = `${sourceKey}#clip:${clipTag}:${sampleRate}:${loop ? 1 : 0}:${rmCfg.mode}:${rmCfg.rootBoneIndex}:${rmCfg.useGravity ? 1 : 0}`;
     const existing = rm._clipCache.get(key);
     if (existing && !existing.disposed) return existing;
 
@@ -888,7 +886,6 @@ export class AnimationResourceStore {
       sourceNodes: glbAnim?._sourceNodes ?? null,
       sampleRate,
       loop,
-      rootMotionUsage: rmCfg.usage,
       rootMotionMode: rmCfg.mode,
       rootBone: rmCfg.rootBoneIndex,
       useGravity: rmCfg.useGravity,
@@ -900,7 +897,6 @@ export class AnimationResourceStore {
     sampleRate = 30,
     loop = true,
     rootMotionMode = null,
-    rootMotionUsage = null,
     rootBone = null,
     useGravity = undefined,
     persistent = false,
