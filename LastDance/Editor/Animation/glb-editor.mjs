@@ -3,11 +3,11 @@
  * OWGE GLBEditor CLI
  *
  * 用法：
- *   node utils/GLBEditor/glb-editor.mjs inspect <input.glb> [--list-meshes] [--list-anims] [--prefix-stats]
- *   node utils/GLBEditor/glb-editor.mjs extract-mesh <input.glb> -o <out.glb> [--meshes <indices>]
- *   node utils/GLBEditor/glb-editor.mjs extract-anims <input.glb> -o <out.glb> [--match <pat>] [--indices <0,1,5-9>] [--names <a,b>]
- *   node utils/GLBEditor/glb-editor.mjs split-anims <input.glb> -o <outDir> [--by-prefix | --by-count <N> | --each | --config <groups.json>] [--min-group-size <N>]
- *   node utils/GLBEditor/glb-editor.mjs split <input.glb> -o <outDir> [--mesh-name <file.glb>] [--by-prefix | --by-count <N> | --each | --config <groups.json>] [--min-group-size <N>]
+ *   node LastDance/Editor/Animation/glb-editor.mjs inspect <input.glb> [--list-meshes] [--list-anims] [--prefix-stats]
+ *   node LastDance/Editor/Animation/glb-editor.mjs extract-mesh <input.glb> -o <out.glb> [--meshes <indices>]
+ *   node LastDance/Editor/Animation/glb-editor.mjs extract-anims <input.glb> -o <out.glb> [--match <pat>] [--indices <0,1,5-9>] [--names <a,b>]
+ *   node LastDance/Editor/Animation/glb-editor.mjs split-anims <input.glb> -o <outDir> [--by-prefix | --by-count <N> | --each | --config <groups.json>] [--min-group-size <N>]
+ *   node LastDance/Editor/Animation/glb-editor.mjs split <input.glb> -o <outDir> [--mesh-name <file.glb>] [--by-prefix | --by-count <N> | --each | --config <groups.json>] [--min-group-size <N>]
  */
 
 import fs from 'node:fs';
@@ -56,7 +56,7 @@ function printHelp() {
   console.log(`OWGE GLBEditor — Mesh 与动画无损拆分/分组工具（纯 Node ESM，零依赖）
 
 用法:
-  node utils/GLBEditor/glb-editor.mjs <command> <input.glb> [options]
+  node LastDance/Editor/Animation/glb-editor.mjs <command> <input.glb> [options]
 
 命令:
   inspect <input.glb>       查看模型/骨架/贴图/动画概况
