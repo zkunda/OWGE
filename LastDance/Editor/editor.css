@@ -900,19 +900,6 @@ input[type="number"].ed-input {
 }
 
 /* === Project Picker Modal === */
-.ed-project-btn {
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  border-color: #3a4a5e;
-  background: #1a232e;
-  color: #cfe3fa;
-}
-.ed-project-btn:hover {
-  border-color: #5ea3f5;
-  background: #213042;
-}
 .ed-project-modal {
   max-width: 620px;
   min-height: 360px;

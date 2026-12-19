@@ -90,18 +90,6 @@ export class EditorApp {
     this.projectPickerModal.open();
   }
 
-  _updateProjectButton() {
-    const btn = this.dom.projectBtnEl;
-    if (!btn) return;
-    if (!ProjectPickerModal.isSupported()) {
-      btn.classList.add('ed-hidden');
-      return;
-    }
-    const label = this.activeProject?.name || 'Project';
-    btn.textContent = `Project: ${label} ▾`;
-    btn.classList.remove('ed-hidden');
-  }
-
   async init() {
     this.setStatus('Initializing WebGPU...');
     this.gpu = await GPUContext.create(this.dom.canvas);
@@ -124,7 +112,6 @@ export class EditorApp {
         console.warn('[EditorApp] Failed to read active project:', err.message);
       }
     }
-    this._updateProjectButton();
     if (!localFS && typeof window !== 'undefined' && /^https?:$/i.test(window.location?.protocol || '')) {
       try {
         await this.resources.mountWebAssets();

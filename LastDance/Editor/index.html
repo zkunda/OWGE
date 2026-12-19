@@ -14,7 +14,6 @@
   <div id="ed-shell">
     <header id="ed-topbar">
       <div class="ed-brand">LastDance Editor</div>
-      <button id="btn-project-picker" class="ed-btn ed-project-btn ed-hidden" title="Switch Project (Cmd/Ctrl+Shift+O)">Project ▾</button>
       <div id="ed-breadcrumb" class="ed-breadcrumb">Scene Workspace</div>
       <div class="ed-top-actions">
         <button id="btn-save-resource" class="ed-btn ed-btn-primary ed-hidden">Save Resource</button>
@@ -55,7 +54,6 @@
       rightPanelEl: document.getElementById('ed-right'),
       bottomPanelEl: document.getElementById('ed-bottom'),
       breadcrumbEl: document.getElementById('ed-breadcrumb'),
-      projectBtnEl: document.getElementById('btn-project-picker'),
       statusEl: document.getElementById('ed-status'),
       playBtnEl: document.getElementById('btn-play'),
       playModeSelectEl: document.getElementById('sel-play-mode'),
@@ -81,10 +79,6 @@
       app.setPieFactory(createEditorPieSession);
 
       await sceneWorkspace.init();
-
-      document.getElementById('btn-project-picker')?.addEventListener('click', () => {
-        app.openProjectPicker();
-      });
 
       if (window.electronAPI?.onMenuAction) {
         window.electronAPI.onMenuAction(async (action) => {
