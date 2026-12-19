@@ -141,6 +141,7 @@ export class StandaloneFramework {
     }
 
     const kccCfg = loaded.kccConfig || null;
+    this.showCapsule = kccCfg?.showCapsule !== false;
     this.runSpeed = kccCfg?.runSpeed ?? this._defaultKccConfig.runSpeed;
     this.sprintSpeed = kccCfg?.sprintSpeed ?? this._defaultKccConfig.sprintSpeed;
     this.groundAccel = kccCfg?.groundAccel ?? this._defaultKccConfig.groundAccel;
@@ -172,7 +173,7 @@ export class StandaloneFramework {
       this.kccFilter = crashcat.filter.create(world.settings.layers);
 
       if (gpu) {
-        this.kccLines = new Lines3D(gpu, { label: 'Framework_KCCLines', depthTest: true });
+        this.kccLines = new Lines3D(gpu, { label: 'Framework_KCCLines', depthTest: true, visible: this.showCapsule });
         await this.kccLines.init();
         scene.addForwardRenderable(this.kccLines);
 
@@ -255,15 +256,32 @@ export class StandaloneFramework {
     const dirX = fwdX * fwd + rightX * right;
     const dirZ = fwdZ * fwd + rightZ * right;
 
+    let angleDiffDeg = 0;
+    let rawAngleDiffRad = 0;
     if (len > 0.01 && this.playerNodeId !== INVALID_ID) {
       const targetYaw = Math.atan2(dirX, dirZ);
       let diff = targetYaw - this.facingYaw;
       while (diff > Math.PI) diff -= Math.PI * 2;
       while (diff < -Math.PI) diff += Math.PI * 2;
-      this.facingYaw += diff * Math.min(1, dt * 14);
-      scene.setLocalTransform(this.playerNodeId, {
-        rot: Quat.fromEulerXYZ(this._qTmp, 0, this.facingYaw, 0),
-      });
+      rawAngleDiffRad = diff;
+      angleDiffDeg = (diff * 180) / Math.PI;
+
+      // 若当前状态机状态显式声明 driveYaw: true（如 Start / Brake_180），由动画 Root Δyaw 驱动转身，避免代码抢转
+      const topEntry = this.playerAnimSM?._blendStack?.[this.playerAnimSM._blendStack.length - 1];
+      const animDrivesYaw = Boolean(topEntry?.state?.driveYaw);
+      if (!animDrivesYaw) {
+        // 帧率无关指数阻尼 + 归一化，避免卡顿帧 Math.min(1, dt * 14) = 1.0 造成单帧瞬移朝向
+        const turnAlpha = 1.0 - Math.exp(-10.0 * Math.max(0, dt));
+        const maxTurnStep = 10.0 * Math.max(0, dt); // 上限约 573°/s，保持小/中角度转向手感一致
+        const rawStep = diff * turnAlpha;
+        const step = Math.abs(rawStep) > maxTurnStep ? Math.sign(rawStep) * maxTurnStep : rawStep;
+        this.facingYaw += step;
+        while (this.facingYaw > Math.PI) this.facingYaw -= Math.PI * 2;
+        while (this.facingYaw < -Math.PI) this.facingYaw += Math.PI * 2;
+        scene.setLocalTransform(this.playerNodeId, {
+          rot: Quat.fromEulerXYZ(this._qTmp, 0, this.facingYaw, 0),
+        });
+      }
     }
 
     let pos = this.spawnPos;
@@ -319,6 +337,10 @@ export class StandaloneFramework {
         loco.speed = actualSpeed;
         loco.desiredSpeed = len > 0.01 ? desiredSpeed : 0;
         loco.hasInput = len > 0.01;
+        loco.leftStickLength = Math.min(1, len);
+        loco.radDiffDirAndLeftStick = angleDiffDeg;
+        loco.angleDiffDeg = angleDiffDeg;
+        loco.steer = Math.max(-1, Math.min(1, angleDiffDeg / 90));
         loco.groundDecel = this.groundDecel;
         loco.isGrounded = onGroundBefore;
         loco.moveDir[0] = dirX;
@@ -346,6 +368,29 @@ export class StandaloneFramework {
           this.playerBlackboard.anim.mode = 'NONE';
         }
 
+        // 消费 Brake_180 等 GPU Root+Skl_Root 同帧求值动作退出时一次性提交的朝向增量
+        if (this.playerAnimSM.pendingFacingYawDelta) {
+          this.facingYaw += this.playerAnimSM.pendingFacingYawDelta;
+          this.playerAnimSM.pendingFacingYawDelta = 0;
+          while (this.facingYaw > Math.PI) this.facingYaw -= Math.PI * 2;
+          while (this.facingYaw < -Math.PI) this.facingYaw += Math.PI * 2;
+          scene.setLocalTransform(this.playerNodeId, {
+            rot: Quat.fromEulerXYZ(this._qTmp, 0, this.facingYaw, 0),
+          });
+        }
+
+        // 若当前状态声明 driveYaw: true，即使不覆写水平速度也让动画 Root Δyaw 驱动角色朝向
+        const activeTop = this.playerAnimSM._blendStack?.[this.playerAnimSM._blendStack.length - 1];
+        const animDrivesYaw = Boolean(activeTop?.state?.driveYaw);
+        if (hasRmVel && !this.playerAnimSM.shouldDriveVelocity && animDrivesYaw && Math.abs(rm.yaw) > 1e-6) {
+          this.facingYaw += rm.yaw;
+          while (this.facingYaw > Math.PI) this.facingYaw -= Math.PI * 2;
+          while (this.facingYaw < -Math.PI) this.facingYaw += Math.PI * 2;
+          scene.setLocalTransform(this.playerNodeId, {
+            rot: Quat.fromEulerXYZ(this._qTmp, 0, this.facingYaw, 0),
+          });
+        }
+
         // 仅当状态或 Montage 显式声明 driveVelocity: true 或资产 usage === 'DRIVE_VELOCITY' 时，由 Root Motion 覆写 KCC 速度
         if (hasRmVel && this.playerAnimSM.shouldDriveVelocity) {
           useRmOverride = true;
@@ -355,8 +400,11 @@ export class StandaloneFramework {
           this.velX = this._tmpRmVel[0];
           this.velZ = this._tmpRmVel[2];
           loco.speed = Math.hypot(this.velX, this.velZ);
-          if (Math.abs(rm.yaw) > 1e-6) {
+          // 仅在 XZ_YAW / FULL_3D 剥离了 Root Yaw 时才累加 rm.yaw；XZ_ONLY 下 Root Yaw 留在 GPU 同帧求值
+          if (rmMode !== 'XZ_ONLY' && rmMode !== 'NONE' && Math.abs(rm.yaw) > 1e-6) {
             this.facingYaw += rm.yaw;
+            while (this.facingYaw > Math.PI) this.facingYaw -= Math.PI * 2;
+            while (this.facingYaw < -Math.PI) this.facingYaw += Math.PI * 2;
             scene.setLocalTransform(this.playerNodeId, {
               rot: Quat.fromEulerXYZ(this._qTmp, 0, this.facingYaw, 0),
             });
@@ -368,8 +416,11 @@ export class StandaloneFramework {
           useRmOverride = true;
           rmGravity = rm.useGravity;
           rmMode = rm.mode;
-          if (Math.abs(rm.yaw) > 1e-6) {
+          // 仅在 XZ_YAW / FULL_3D 剥离了 Root Yaw 时才累加 rm.yaw；XZ_ONLY 下 Root Yaw 留在 GPU 同帧求值
+          if (rmMode !== 'XZ_ONLY' && rmMode !== 'NONE' && Math.abs(rm.yaw) > 1e-6) {
             this.facingYaw += rm.yaw;
+            while (this.facingYaw > Math.PI) this.facingYaw -= Math.PI * 2;
+            while (this.facingYaw < -Math.PI) this.facingYaw += Math.PI * 2;
             scene.setLocalTransform(this.playerNodeId, {
               rot: Quat.fromEulerXYZ(this._qTmp, 0, this.facingYaw, 0),
             });
@@ -414,25 +465,82 @@ export class StandaloneFramework {
     this.camera.updateMatrices(aspect);
   }
 
-  _updateKccDebugLines(crashcat, onGround, p) {
-    if (!this.kccLines || !this.character) return;
-    crashcat.kcc.getCenterOfMassTransform(this.character, this._tmpComPos, this._tmpComQuat);
-    const dbg = crashcat.debug.shape(this.character.shape, this._tmpComPos, this._tmpComQuat, {
+  setShowCapsule(visible) {
+    this.showCapsule = Boolean(visible);
+    if (this.kccLines) {
+      this.kccLines.visible = this.showCapsule;
+    }
+  }
+
+  _drawKccDebugLines(crashcat, comPos, comQuat, basePos, facingYaw, onGround) {
+    if (!this.kccLines || !this.character || !this.showCapsule) return;
+    const dbg = crashcat.debug.shape(this.character.shape, comPos, comQuat, {
       color: onGround ? [0.2, 1.0, 0.45] : [1.0, 0.78, 0.2],
     });
-    const arrowY = p[1] + 0.9;
-    const ax = p[0] + Math.sin(this.facingYaw) * 0.95;
-    const az = p[2] + Math.cos(this.facingYaw) * 0.95;
+    const arrowY = basePos[1] + 0.9;
+    const ax = basePos[0] + Math.sin(facingYaw) * 0.95;
+    const az = basePos[2] + Math.cos(facingYaw) * 0.95;
 
     const verts = new Float32Array(dbg.vertices.length + 6);
     verts.set(dbg.vertices, 0);
-    verts.set([p[0], arrowY, p[2], ax, arrowY, az], dbg.vertices.length);
+    verts.set([basePos[0], arrowY, basePos[2], ax, arrowY, az], dbg.vertices.length);
 
     const cols = new Float32Array(dbg.colors.length + 6);
     cols.set(dbg.colors, 0);
     cols.set([1.0, 0.35, 0.25, 1.0, 0.35, 0.25], dbg.colors.length);
 
     this.kccLines.setLines(verts, cols, dbg.numLines + 1);
+  }
+
+  _updateKccDebugLines(crashcat, onGround, p) {
+    if (!this.kccLines || !this.character || !this.showCapsule) return;
+    crashcat.kcc.getCenterOfMassTransform(this.character, this._tmpComPos, this._tmpComQuat);
+    this._drawKccDebugLines(crashcat, this._tmpComPos, this._tmpComQuat, p, this.facingYaw, onGround);
+  }
+
+  /**
+   * 在不修改物理 KCC 状态的前提下，按指定角色世界姿态刷新胶囊体调试线框与朝向箭头（如回放模式）。
+   * @param {ArrayLike<number>} pos
+   * @param {ArrayLike<number> | null} [rot]
+   * @param {boolean} [onGround=true]
+   */
+  syncKccDebugFromPose(pos, rot = null, onGround = true) {
+    const crashcat = this.loaded?.physics?.crashcat;
+    if (!crashcat || !this.kccLines || !this.character || !this.showCapsule || !pos) return;
+    const cq = this.character.quaternion;
+    const off = this.character.shapeOffset;
+    if (cq && off) {
+      const qx = cq[0], qy = cq[1], qz = cq[2], qw = cq[3];
+      const ox = off[0], oy = off[1], oz = off[2];
+      const tx = 2 * (qy * oz - qz * oy);
+      const ty = 2 * (qz * ox - qx * oz);
+      const tz = 2 * (qx * oy - qy * ox);
+      this._tmpComPos[0] = pos[0] + ox + qw * tx + (qy * tz - qz * ty);
+      this._tmpComPos[1] = pos[1] + oy + qw * ty + (qz * tx - qx * tz);
+      this._tmpComPos[2] = pos[2] + oz + qw * tz + (qx * ty - qy * tx);
+      this._tmpComQuat[0] = qx;
+      this._tmpComQuat[1] = qy;
+      this._tmpComQuat[2] = qz;
+      this._tmpComQuat[3] = qw;
+    } else {
+      this._tmpComPos[0] = pos[0];
+      this._tmpComPos[1] = pos[1];
+      this._tmpComPos[2] = pos[2];
+      this._tmpComQuat[0] = 0;
+      this._tmpComQuat[1] = 0;
+      this._tmpComQuat[2] = 0;
+      this._tmpComQuat[3] = 1;
+    }
+
+    let facingYaw = this.facingYaw;
+    if (rot) {
+      const qx = rot[0], qy = rot[1], qz = rot[2], qw = rot[3];
+      const fx = 2 * (qx * qz + qw * qy);
+      const fz = 1 - 2 * (qx * qx + qy * qy);
+      facingYaw = Math.atan2(fx, fz);
+    }
+
+    this._drawKccDebugLines(crashcat, this._tmpComPos, this._tmpComQuat, pos, facingYaw, onGround);
   }
 
   getPlayerPosition() {

@@ -247,6 +247,20 @@ function renderObjectPropertyTab(container, workspace) {
               className: 'ed-kv',
               text: `air: accel=${compVal.airAccel ?? 10.0} | decel=${compVal.airDecel ?? 4.0} m/s²`,
             }));
+            const showCapsuleInput = el('input', {
+              type: 'checkbox',
+              checked: compVal.showCapsule !== false,
+              onChange: (e) => {
+                const next = Boolean(e.target?.checked);
+                compVal.showCapsule = next;
+                if (obj?.kccConfig) obj.kccConfig.showCapsule = next;
+                workspace.app?.pieSession?.framework?.setShowCapsule?.(next);
+              },
+            });
+            card.appendChild(el('label', { className: 'ed-kv ed-checkbox-row' },
+              showCapsuleInput,
+              el('span', { text: 'Show Capsule' })
+            ));
           } else if (compName === 'particle') {
             card.appendChild(el('div', { className: 'ed-kv', text: `effect: ${compVal.effect ?? '-'}` }));
           } else if (compName === 'pointLight') {
