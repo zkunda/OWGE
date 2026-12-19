@@ -28,9 +28,9 @@ export default class PlayerChildAnimSM {
       loop: true,
       tags: ['ground', 'idle'],
     },
-    // 2. 起步（不走 Distance Matching，由 Root Motion 直接驱动位移，播完后经 Sync.marker 切入 walk loop）
+    // 2. 起步占位（Move_Walk_St_FL020 等为带转向角起步，后续接入按夹角选择/混合的方向起步）
     walk_start: {
-      clip: 'Move_Walk_St_FL020',
+      clip: 'Move_Walk',
       loop: false,
       driveVelocity: true,
       tags: ['ground', 'start'],
@@ -79,8 +79,8 @@ export default class PlayerChildAnimSM {
       { fromTag: 'stop', to: 'walk', priority: 8, when: Cond.isTrue('hasInput'), duration: 0.10, curve: Blend.easeOutCubic },
       { fromTag: 'stop', to: 'idle', priority: 2, when: Cond.exitTime(0.95),     duration: 0.12, curve: Blend.smoothstep },
 
-      // Idle -> Walk Start -> Walk Loop（Start 播完后经 Sync.marker 切入 Walk Loop 的 Speed Matching）
-      { from: 'idle',       to: 'walk_start', priority: 4, when: Cond.isTrue('hasInput'),  duration: 0.08, curve: Blend.easeOutQuad },
+      // Idle -> Walk Loop（暂跳过 walk_start 占位，后续接入方向起步时恢复 idle -> walk_start -> walk）
+      { from: 'idle',       to: 'walk',       priority: 4, when: Cond.isTrue('hasInput'),  duration: 0.12, curve: Blend.easeOutQuad },
       { from: 'walk_start', to: 'walk',       priority: 4, when: Cond.exitTime(0.85),      duration: 0.12, sync: Sync.marker },
       { from: 'walk_start', to: 'idle',       priority: 3, when: Cond.and(Cond.isFalse('hasInput'), Cond.lt('speed', 0.25)), duration: 0.12, curve: Blend.smoothstep },
 

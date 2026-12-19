@@ -108,7 +108,6 @@ test('PlayerChild.prefab.json explicitly declares .glb + AnimSM and runs via Ent
 
   const mockClips = {
     Wait: { clipId: 0, duration: 1.0, loop: true },
-    Move_Walk_St_FL020: { clipId: 1, duration: 0.4, loop: false, syncMarkers: [{ at: 0, name: 'foot_l' }, { at: 0.6, name: 'foot_r' }] },
     Move_Walk: { clipId: 2, duration: 1.4, loop: true, syncMarkers: [{ at: 0.4286, name: 'foot_l' }, { at: 0.9167, name: 'foot_r' }] },
     Move_Walk_Ed_FootL: { clipId: 3, duration: 0.83, loop: false },
     Move_Walk_Ed_FootR: { clipId: 4, duration: 0.83, loop: false },
@@ -130,13 +129,12 @@ test('PlayerChild.prefab.json explicitly declares .glb + AnimSM and runs via Ent
   bb.locomotion.speed = 2.0;
   bb.locomotion.isGrounded = true;
   sm.update(0.05);
-  assert.equal(sm.activeStateName, 'walk_start');
-  assert.equal(sm.get('speed'), 2.0);
-
-  // walk_start 播完后自动切入 walk loop
-  sm.update(0.35);
-  sm.update(0.05);
   assert.equal(sm.activeStateName, 'walk');
+  assert.equal(sm.get('speed'), 2.0);
+  assert.ok(sm.script.states.walk_start, 'walk_start placeholder state should remain defined');
+
+  // 推进一段时间以经过 foot sync marker
+  sm.update(0.5);
 
   // 松键停步进入 walk_stop_l 或 walk_stop_r
   bb.locomotion.hasInput = false;
