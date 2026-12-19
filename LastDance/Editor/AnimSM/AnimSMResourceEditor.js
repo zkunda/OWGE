@@ -24,6 +24,11 @@ function collectBlueprintClipNames(BlueprintClass, smInstance) {
   const states = smInstance?.script?.states || {};
   for (const sDef of Object.values(states)) {
     if (sDef?.clip) names.add(sDef.clip);
+    if (Array.isArray(sDef?.clips)) {
+      for (const c of sDef.clips) {
+        if (c) names.add(c);
+      }
+    }
     if (Array.isArray(sDef?.samples)) {
       for (const sample of sDef.samples) {
         const c = Array.isArray(sample) ? sample[1] : sample?.clip;

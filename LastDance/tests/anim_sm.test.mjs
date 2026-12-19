@@ -453,3 +453,106 @@ test('AnimSM supports startOffset, Sync.marker, Speed Matching, and Start/Stop D
   assert.ok(sm._blendStack[0].time > tBeforeSettle + 0.05, 'Stop animation should settle at 1.0x when speed hits 0');
   assert.equal(sm._blendStack[0].playRate, 1.0);
 });
+
+test('AnimSM supports selector states (clip name or index) and dynamic transition.to', () => {
+  const applied = [];
+  const gpuMock = {
+    applyBlendPlan(plan) {
+      applied.push({
+        count: plan.baseCount,
+        clip0: plan.baseClips[0]?.label || null,
+        weight0: plan.baseWeights[0],
+      });
+      return null;
+    },
+  };
+
+  const clips = {
+    Wait: { clipId: 0, label: 'Wait', duration: 1.0, loop: true },
+    Walk: { clipId: 1, label: 'Walk', duration: 1.0, loop: true },
+    Run: { clipId: 2, label: 'Run', duration: 0.8, loop: true },
+    StopA: { clipId: 3, label: 'StopA', duration: 0.4, loop: false },
+    StopB: { clipId: 4, label: 'StopB', duration: 0.5, loop: false },
+    StopC: { clipId: 5, label: 'StopC', duration: 0.6, loop: false },
+  };
+
+  class SelectorAndDynamicToSM {
+    params = {
+      tier: { type: 'string', value: 'walk' },
+      stopBucket: { type: 'int', value: 0 },
+      moving: { type: 'bool', value: false },
+      useNameSelect: { type: 'bool', value: false },
+    };
+    entry = 'idle';
+    states = {
+      idle: { clip: 'Wait', loop: true },
+      move_walk: { clip: 'Walk', loop: true, tags: ['move'] },
+      move_run: { clip: 'Run', loop: true, tags: ['move'] },
+      stop: {
+        type: 'selector',
+        clips: ['StopA', 'StopB', 'StopC'],
+        select: 'pickStopClip',
+        loop: false,
+      },
+    };
+    constructor({ Cond }) {
+      this.transitions = [
+        { from: 'idle', to: (ctx) => `move_${ctx.get('tier')}`, when: Cond.isTrue('moving'), duration: 0 },
+        { fromTag: 'move', to: (ctx) => `move_${ctx.get('tier')}`, when: Cond.isTrue('moving'), duration: 0 },
+        { fromTag: 'move', to: 'stop', when: Cond.isFalse('moving'), duration: 0 },
+        { from: 'stop', to: 'idle', when: Cond.exitTime(0.95), duration: 0 },
+      ];
+    }
+    pickStopClip(ctx) {
+      if (ctx.get('useNameSelect')) return 'StopC';
+      return ctx.get('stopBucket');
+    }
+  }
+
+  const sm = new AnimSM(SelectorAndDynamicToSM, gpuMock, {
+    validate: true,
+    clipResolver: (name) => clips[name] || null,
+  });
+
+  // 1. Dynamic to: idle -> move_run
+  sm.set('tier', 'run');
+  sm.set('moving', true);
+  sm.update(0.05);
+  assert.equal(sm.activeStateName, 'move_run');
+  assert.equal(applied[applied.length - 1].clip0, 'Run');
+
+  // 2. Dynamic to same state does not self-transition when allowSelf is false
+  const prevTime = sm._blendStack[0].time;
+  sm.update(0.05);
+  assert.equal(sm.activeStateName, 'move_run');
+  assert.ok(sm._blendStack[0].time > prevTime);
+
+  // 3. Dynamic to: move_run -> move_walk
+  sm.set('tier', 'walk');
+  sm.update(0.05);
+  assert.equal(sm.activeStateName, 'move_walk');
+  assert.equal(applied[applied.length - 1].clip0, 'Walk');
+
+  // 4. Selector state picking by index (1 -> StopB, duration 0.5)
+  sm.set('stopBucket', 1);
+  sm.set('moving', false);
+  sm.update(0.05);
+  assert.equal(sm.activeStateName, 'stop');
+  assert.equal(sm._blendStack[0].selectedClipName, 'StopB');
+  assert.equal(sm._blendStack[0].duration, 0.5);
+  assert.equal(applied[applied.length - 1].clip0, 'StopB');
+
+  // 5. Return to idle, move, then selector picking by clip name ('StopC', duration 0.6)
+  sm.update(0.5);
+  sm.update(0.02);
+  assert.equal(sm.activeStateName, 'idle');
+  sm.set('moving', true);
+  sm.update(0.05);
+  sm.set('useNameSelect', true);
+  sm.set('moving', false);
+  sm.update(0.05);
+  assert.equal(sm.activeStateName, 'stop');
+  assert.equal(sm._blendStack[0].selectedClipName, 'StopC');
+  assert.equal(sm._blendStack[0].duration, 0.6);
+  assert.equal(applied[applied.length - 1].clip0, 'StopC');
+});

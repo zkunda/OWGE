@@ -104,8 +104,10 @@ export function buildDebugSnapshot(sm) {
       loop: st.loop,
       tags: st.tags,
       rmPolicy,
-      clip: st.type === 'clip' ? st.clipName : null,
-      rootMotion: st.type === 'clip' ? (st.clip?.rootMotionTrack?.mode || 'NONE') : 'NONE',
+      clip: st.type === 'clip' ? st.clipName : (st.type === 'selector' ? `${st.selectorClips?.length || 0} clips` : null),
+      rootMotion: st.type === 'clip'
+        ? (st.clip?.rootMotionTrack?.mode || 'NONE')
+        : (st.type === 'selector' ? (st.selectorClips?.[0]?.clip?.rootMotionTrack?.mode || 'NONE') : 'NONE'),
       param: st.type === 'blend1d' ? st.param : null,
       samples: st.type === 'blend1d' && Array.isArray(st.samples)
         ? st.samples.map((s) => ({

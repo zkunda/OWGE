@@ -62,11 +62,15 @@ export function getHorizontalScale(gpuAnim) {
   return 1.0;
 }
 
-export function computeStateRefSpeed(sm, state) {
+export function computeStateRefSpeed(sm, state, entry = null) {
   if (!state) return 0;
   const scale = getHorizontalScale(sm.gpuAnim);
   if (state.type === 'clip') {
     return (state.clip?.rootMotionTrack?.refSpeed || 0) * scale;
+  }
+  if (state.type === 'selector') {
+    const clip = entry?.selectedClip ?? state.selectorClips?.[0]?.clip;
+    return (clip?.rootMotionTrack?.refSpeed || 0) * scale;
   }
   if (state.type === 'blend1d' && Array.isArray(state.samples) && state.samples.length > 0) {
     const val = Number(sm.get(state.param)) || 0;
@@ -90,9 +94,16 @@ export function computeStateRefSpeed(sm, state) {
   return 0;
 }
 
-export function getStatePrimaryClip(sm, state) {
+export function getStatePrimaryClip(sm, state, entry = null) {
   if (!state) return null;
   if (state.type === 'clip') return { name: state.clipName, clip: state.clip };
+  if (state.type === 'selector') {
+    if (entry?.selectedClipName || entry?.selectedClip) {
+      return { name: entry.selectedClipName, clip: entry.selectedClip };
+    }
+    const first = state.selectorClips?.[0];
+    return first ? { name: first.clipName, clip: first.clip } : null;
+  }
   if (state.type === 'blend1d' && Array.isArray(state.samples) && state.samples.length > 0) {
     const val = Number(sm.get(state.param)) || 0;
     const samples = state.samples;
@@ -127,7 +138,7 @@ export function getEntryMarkerInfo(sm, entry, outScratch) {
   out.marker = null;
   out.phase = 0;
   if (!entry || !entry.state || entry.duration <= 1e-5) return out;
-  const primary = getStatePrimaryClip(sm, entry.state);
+  const primary = getStatePrimaryClip(sm, entry.state, entry);
   const markers = primary ? getClipSyncMarkers(sm, primary.name, primary.clip) : null;
   if (!markers || markers.length === 0) return out;
 
@@ -172,9 +183,10 @@ export function computeMarkerSyncTime(sm, fromEntry, toState) {
   return targetNorm * toState.duration;
 }
 
-export function computeStopMatchTime(sm, state, speedParam = 'speed', decelParam = 'groundDecel') {
-  if (!state || state.type !== 'clip') return 0;
-  const track = state.clip?.rootMotionTrack;
+export function computeStopMatchTime(sm, state, speedParam = 'speed', decelParam = 'groundDecel', clipOverride = null) {
+  if (!state) return 0;
+  const clip = clipOverride ?? (state.type === 'clip' ? state.clip : null);
+  const track = clip?.rootMotionTrack;
   if (!track?.cumDist || !(track.totalDist > 1e-5)) return 0;
   const spd = Math.max(0, Number(sm.get(speedParam)) || 0);
   const rawDecel = Number(sm.get(decelParam));
@@ -190,7 +202,8 @@ export function computeStopMatchTime(sm, state, speedParam = 'speed', decelParam
 export function advanceEntryTime(sm, entry, dt) {
   const st = entry.state;
   const dm = st.distanceMatch;
-  const dmTrack = dm && st.type === 'clip' ? st.clip?.rootMotionTrack : null;
+  const dmClip = st.type === 'selector' ? entry.selectedClip : (st.type === 'clip' ? st.clip : null);
+  const dmTrack = dm ? dmClip?.rootMotionTrack : null;
   if (dm && dmTrack?.cumDist && dmTrack.totalDist > 1e-5 && dt > 1e-6) {
     const scale = Math.max(1e-4, getHorizontalScale(sm.gpuAnim));
     const spd = Math.max(0, Number(sm.get(dm.speedParam)) || 0);
@@ -247,6 +260,9 @@ export function queryEntryHoldEvent(sm, entry, type, foot = null) {
   const st = entry.state;
   if (st.type === 'clip') {
     return isHoldEventActive(st.clip?.holdEvents, phase, type, foot);
+  }
+  if (st.type === 'selector') {
+    return isHoldEventActive(entry.selectedClip?.holdEvents, phase, type, foot);
   }
   if (st.type === 'blend1d' && st.samples?.length > 0) {
     const val = Number(sm.get(st.param)) || 0;

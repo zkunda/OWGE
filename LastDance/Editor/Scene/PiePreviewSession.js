@@ -119,6 +119,9 @@ export async function createEditorPieSession(host) {
       const clipNames = new Set();
       for (const sDef of Object.values(probe.script?.states || {})) {
         if (sDef?.clip) clipNames.add(sDef.clip);
+        for (const c of sDef?.clips || []) {
+          if (c) clipNames.add(c);
+        }
         for (const s of sDef?.samples || []) {
           const c = Array.isArray(s) ? s[1] : s?.clip;
           if (c) clipNames.add(c);

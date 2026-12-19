@@ -127,6 +127,24 @@ export function validateAnimSM(script, { skeleton = null, clipNames = null } = {
           }
         }
       }
+    } else if (type === 'selector') {
+      if (!Array.isArray(sDef.clips) || sDef.clips.length === 0) {
+        errors.push(`states.${sName}: selector requires non-empty "clips" array.`);
+      } else {
+        for (let i = 0; i < sDef.clips.length; i++) {
+          const c = sDef.clips[i];
+          if (typeof c !== 'string' || !c) {
+            errors.push(`states.${sName}.clips[${i}]: clip name must be a non-empty string.`);
+          } else if (clipSet && !clipSet.has(c)) {
+            errors.push(`states.${sName}.clips[${i}]: clip "${c}" not found in skeleton/GLB assets.`);
+          }
+        }
+      }
+      if (sDef.select === undefined || sDef.select === null) {
+        errors.push(`states.${sName}: selector requires "select" function or method name.`);
+      } else {
+        checkCallableOrMethod(script, sDef.select, `states.${sName}.select`, errors);
+      }
     } else {
       errors.push(`states.${sName}: unsupported state type "${type}".`);
     }
@@ -167,7 +185,10 @@ export function validateAnimSM(script, { skeleton = null, clipNames = null } = {
       errors.push(`${prefix}: transition must be an object.`);
       continue;
     }
-    if (typeof tr.to !== 'string' || !stateNames.has(tr.to)) {
+    const isDynamicTo = typeof tr.to === 'function' || (typeof tr.to === 'string' && !stateNames.has(tr.to) && typeof script[tr.to] === 'function');
+    if (isDynamicTo) {
+      checkCallableOrMethod(script, tr.to, `${prefix}.to`, errors);
+    } else if (typeof tr.to !== 'string' || !stateNames.has(tr.to)) {
       errors.push(`${prefix}.to: state "${tr.to}" does not exist.`);
     }
 
@@ -195,7 +216,16 @@ export function validateAnimSM(script, { skeleton = null, clipNames = null } = {
     checkCallableOrMethod(script, tr.curve, `${prefix}.curve`, errors);
     checkCallableOrMethod(script, tr.sync, `${prefix}.sync`, errors);
 
-    if (stateNames.has(tr.to)) {
+    if (isDynamicTo) {
+      const targets = Array.isArray(tr.toTargets) ? tr.toTargets : Array.from(stateNames);
+      for (const src of sources) {
+        for (const tgt of targets) {
+          if (stateNames.has(tgt) && (src !== tgt || tr.allowSelf)) {
+            adj.get(src).add(tgt);
+          }
+        }
+      }
+    } else if (stateNames.has(tr.to)) {
       for (const src of sources) {
         if (src !== tr.to || tr.allowSelf) {
           adj.get(src).add(tr.to);

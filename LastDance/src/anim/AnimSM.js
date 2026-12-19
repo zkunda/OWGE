@@ -144,18 +144,37 @@ export class AnimSM {
     return null;
   }
 
+  _resolveSelectorClip(state) {
+    if (!state || state.type !== 'selector' || !Array.isArray(state.selectorClips) || state.selectorClips.length === 0) {
+      return null;
+    }
+    const raw = state.selectFn ? state.selectFn(this._ctx) : 0;
+    let picked = null;
+    if (typeof raw === 'string') {
+      picked = state.selectorClipMap?.get(raw) || null;
+    } else if (typeof raw === 'number' && Number.isFinite(raw)) {
+      const idx = Math.max(0, Math.min(state.selectorClips.length - 1, Math.floor(raw)));
+      picked = state.selectorClips[idx] || null;
+    }
+    return picked || state.selectorClips[0];
+  }
+
   _enterInitialState() {
     this._blendStack.length = 0;
     const entryName = this.script.entry;
     const state = this._states.get(entryName);
     if (!state) return;
 
+    this._syncCtxForEntry(null, 0);
+    const picked = state.type === 'selector' ? this._resolveSelectorClip(state) : null;
     this._blendStack.push({
       stateName: entryName,
       state,
+      selectedClipName: picked ? picked.clipName : null,
+      selectedClip: picked ? picked.clip : null,
       time: 0,
       prevTime: 0,
-      duration: state.duration,
+      duration: picked ? picked.duration : state.duration,
       playRate: 1.0,
       dmDistance: 0,
       currentWeight: 1.0,
@@ -265,8 +284,8 @@ export class AnimSM {
     return computeMarkerSyncTime(this, fromEntry, toState);
   }
 
-  computeStopMatchTime(state, speedParam = 'speed', decelParam = 'groundDecel') {
-    return computeStopMatchTime(this, state, speedParam, decelParam);
+  computeStopMatchTime(state, speedParam = 'speed', decelParam = 'groundDecel', clipOverride = null) {
+    return computeStopMatchTime(this, state, speedParam, decelParam, clipOverride);
   }
 
   _syncCtxForEntry(entry, dt) {
@@ -280,7 +299,7 @@ export class AnimSM {
     } else {
       ctx.normalizedTime = 0;
     }
-    ctx.refSpeed = entry ? computeStateRefSpeed(this, entry.state) : 0;
+    ctx.refSpeed = entry ? computeStateRefSpeed(this, entry.state, entry) : 0;
     ctx.playRate = entry ? (entry.playRate ?? 1.0) : 1.0;
     const mInfo = getEntryMarkerInfo(this, entry, this._markerScratch);
     ctx.activeMarker = mInfo.marker;
@@ -309,6 +328,8 @@ export class AnimSM {
       : 0;
 
     this._syncCtxForEntry(fromEntry, 0);
+    const picked = toState.type === 'selector' ? this._resolveSelectorClip(toState) : null;
+    const entryDuration = picked ? picked.duration : toState.duration;
     let startTime = 0;
     if (syncFn && !syncFn._isDefaultReset) {
       startTime = Number(syncFn(fromEntry, toState, this._ctx)) || 0;
@@ -320,7 +341,8 @@ export class AnimSM {
       startTime = this.computeStopMatchTime(
         toState,
         toState.distanceMatch.speedParam,
-        toState.distanceMatch.decelParam
+        toState.distanceMatch.decelParam,
+        picked ? picked.clip : null
       );
     }
     if (startTime < 0 || !Number.isFinite(startTime)) startTime = 0;
@@ -337,9 +359,11 @@ export class AnimSM {
       this._blendStack.push({
         stateName: targetStateName,
         state: toState,
+        selectedClipName: picked ? picked.clipName : null,
+        selectedClip: picked ? picked.clip : null,
         time: startTime,
         prevTime: startTime,
-        duration: toState.duration,
+        duration: entryDuration,
         playRate: 1.0,
         dmDistance: 0,
         currentWeight: 1.0,
@@ -375,9 +399,11 @@ export class AnimSM {
       this._blendStack.push({
         stateName: targetStateName,
         state: toState,
+        selectedClipName: picked ? picked.clipName : null,
+        selectedClip: picked ? picked.clip : null,
         time: startTime,
         prevTime: startTime,
-        duration: toState.duration,
+        duration: entryDuration,
         playRate: 1.0,
         dmDistance: 0,
         currentWeight: 0.0,
@@ -569,7 +595,7 @@ export class AnimSM {
 
     for (let i = 0; i < this._transitions.length; i++) {
       const tr = this._transitions[i];
-      if (!tr.allowSelf && tr.to === active.stateName) continue;
+      if (!tr.toFn && !tr.allowSelf && tr.to === active.stateName) continue;
 
       let matchesSource = false;
       if (tr.any) {
@@ -582,6 +608,10 @@ export class AnimSM {
       if (!matchesSource) continue;
 
       if (tr.whenFn(this._ctx)) {
+        const targetState = tr.toFn ? tr.toFn(this._ctx) : tr.to;
+        if (typeof targetState !== 'string' || !this._states.has(targetState)) continue;
+        if (!tr.allowSelf && targetState === active.stateName) continue;
+
         const consumed = tr.whenFn._consumesTriggers;
         if (consumed) {
           for (let c = 0; c < consumed.length; c++) {
@@ -589,12 +619,12 @@ export class AnimSM {
             if (p) p.value = false;
           }
         }
-        this._transitionTo(tr.to, {
+        this._transitionTo(targetState, {
           duration: tr.duration,
           curveFn: tr.curveFn,
           curveLabel: tr.curveLabel,
           syncFn: tr.syncFn,
-          rule: `transition #${tr.index} (${tr.fromTag ? `tag:${tr.fromTag}` : (tr.any ? 'any' : tr.from)} → ${tr.to})`,
+          rule: `transition #${tr.index} (${tr.fromTag ? `tag:${tr.fromTag}` : (tr.any ? 'any' : tr.from)} → ${targetState})`,
           condition: tr.whenLabel,
         });
         break;
@@ -737,6 +767,9 @@ export class AnimSM {
         if (st.type === 'clip') {
           this._pushRawClip(st.clip, entry.prevTime, entry.time, st.loop, w, st.ignoreRootMotion);
           this._collectClipNotifies(st.clipName, entry.prevTime, entry.time, st.duration, st.loop);
+        } else if (st.type === 'selector') {
+          this._pushRawClip(entry.selectedClip, entry.prevTime, entry.time, st.loop, w, st.ignoreRootMotion);
+          this._collectClipNotifies(entry.selectedClipName, entry.prevTime, entry.time, entry.duration, st.loop);
         } else if (st.type === 'blend1d' && st.samples.length > 0) {
           const val = Number(this.get(st.param)) || 0;
           const samples = st.samples;
@@ -876,13 +909,17 @@ export class AnimSM {
 
     if (prevStateName && this._states.has(prevStateName)) {
       const state = this._states.get(prevStateName);
+      this._syncCtxForEntry(null, 0);
+      const picked = state.type === 'selector' ? this._resolveSelectorClip(state) : null;
       this._blendStack.length = 0;
       this._blendStack.push({
         stateName: prevStateName,
         state,
+        selectedClipName: picked ? picked.clipName : null,
+        selectedClip: picked ? picked.clip : null,
         time: 0,
         prevTime: 0,
-        duration: state.duration,
+        duration: picked ? picked.duration : state.duration,
         playRate: 1.0,
         dmDistance: 0,
         currentWeight: 1.0,

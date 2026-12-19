@@ -157,6 +157,9 @@ export function compileAnimSMBlueprint(sm, BlueprintClass, preservedParams = nul
       clipName: null,
       param: def.param || null,
       samples: null,
+      selectorClips: null,
+      selectorClipMap: null,
+      selectFn: null,
     };
 
     if (type === 'clip') {
@@ -178,29 +181,48 @@ export function compileAnimSMBlueprint(sm, BlueprintClass, preservedParams = nul
         if (s.clip?.duration && s.clip.duration > maxDur) maxDur = s.clip.duration;
       }
       compiled.duration = Math.max(1e-4, maxDur || 1.0);
+    } else if (type === 'selector') {
+      const entries = (def.clips || []).map((cName) => {
+        const clip = sm._resolveClip(cName, loop);
+        return { clipName: cName, clip, duration: Math.max(1e-4, clip?.duration || 1.0) };
+      });
+      const clipMap = new Map();
+      let maxDur = 0;
+      for (const e of entries) {
+        clipMap.set(e.clipName, e);
+        if (e.duration > maxDur) maxDur = e.duration;
+      }
+      compiled.selectorClips = entries;
+      compiled.selectorClipMap = clipMap;
+      compiled.selectFn = resolveCallable(script, def.select);
+      compiled.duration = Math.max(1e-4, maxDur || 1.0);
     }
 
     sm._states.set(name, compiled);
   }
 
-  // 4. 编译过渡规则（按 priority 降序，保留声明顺序）
+  // 4. 编译过渡规则（按 priority 降序，保留声明顺序；支持静态状态名或动态 to(ctx)）
   const rawTrans = Array.isArray(script.transitions) ? script.transitions : [];
-  sm._transitions = rawTrans.map((tr, idx) => ({
-    index: idx,
-    from: tr.from || null,
-    fromTag: tr.fromTag || null,
-    any: Boolean(tr.any),
-    allowSelf: Boolean(tr.allowSelf),
-    to: tr.to,
-    priority: typeof tr.priority === 'number' ? tr.priority : 0,
-    duration: typeof tr.duration === 'number' ? Math.max(0, tr.duration) : 0.15,
-    whenFn: resolveCallable(script, tr.when) || (() => true),
-    whenLabel: getCallableLabel(tr.when, 'always'),
-    curveFn: resolveCallable(script, tr.curve) || Blend.linear,
-    curveLabel: getCallableLabel(tr.curve, 'Blend.linear'),
-    syncFn: resolveCallable(script, tr.sync) || Sync.reset,
-    syncLabel: getCallableLabel(tr.sync, 'Sync.reset'),
-  }));
+  sm._transitions = rawTrans.map((tr, idx) => {
+    const isStaticTo = typeof tr.to === 'string' && sm._states.has(tr.to);
+    return {
+      index: idx,
+      from: tr.from || null,
+      fromTag: tr.fromTag || null,
+      any: Boolean(tr.any),
+      allowSelf: Boolean(tr.allowSelf),
+      to: isStaticTo ? tr.to : null,
+      toFn: isStaticTo ? null : resolveCallable(script, tr.to),
+      priority: typeof tr.priority === 'number' ? tr.priority : 0,
+      duration: typeof tr.duration === 'number' ? Math.max(0, tr.duration) : 0.15,
+      whenFn: resolveCallable(script, tr.when) || (() => true),
+      whenLabel: getCallableLabel(tr.when, 'always'),
+      curveFn: resolveCallable(script, tr.curve) || Blend.linear,
+      curveLabel: getCallableLabel(tr.curve, 'Blend.linear'),
+      syncFn: resolveCallable(script, tr.sync) || Sync.reset,
+      syncLabel: getCallableLabel(tr.sync, 'Sync.reset'),
+    };
+  });
   sm._transitions.sort((a, b) => (b.priority - a.priority) || (a.index - b.index));
 
   // 5. 编译分层叠加
