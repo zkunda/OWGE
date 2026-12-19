@@ -10,7 +10,7 @@ import { ElectronLocalFileSystem } from './ElectronLocalFileSystem.js';
 import { ManifestManager } from './ManifestManager.js';
 import { TextureStore } from './TextureStore.js';
 import { MeshAndGLBLoader, createBoxMesh, createSphereMesh, createCylinderMesh } from './MeshAndGLBLoader.js';
-import { AnimationResourceStore, ClipPoseArenaAllocator } from './AnimationResourceStore.js';
+import { AnimationResourceStore, ClipPosePoolAllocator } from './AnimationResourceStore.js';
 import { loadAnimSMFromVFS } from '../anim/AnimSMLoader.js';
 import {
   MaterialStore,
@@ -72,7 +72,9 @@ export class ResourceManager {
     this.sharedSkeletonBuffer = null;
     this._skeletonCpuMirror = null;
 
-    this.clipPoseArena = new ClipPoseArenaAllocator(65536);
+    this.clipPosePool = new ClipPosePoolAllocator(65536);
+    /** LRU 空闲动画缓存预算（单位：LocalBonePose 数量；524288 ≈ 24 MB） */
+    this.clipCacheBudgetPoses = 524288;
     this.sharedClipPosesBuffer = null;
     this._clipPosesCapacity = 0;
     this.sharedClipMetaBuffer = null;
@@ -110,7 +112,7 @@ export class ResourceManager {
     };
 
     this._animStore.ensureSkeletonBuffer(this.skeletonSlabAllocator.totalCapacityBones);
-    this._animStore.ensureClipPosesBuffer(this.clipPoseArena.totalCapacityPoses);
+    this._animStore.ensureClipPosesBuffer(this.clipPosePool.totalCapacityPoses);
     this._animStore.ensureClipMetaBuffer(64);
     this._animStore.ensureBoneMaskBuffer(64);
   }

@@ -11,6 +11,7 @@
 
 import { Cond, Blend, Sync } from './AnimHelpers.js';
 import { validateAnimSM } from './AnimSMValidator.js';
+import { isHoldEventActive } from '../resource/AnimationResourceStore.js';
 
 const INVALID_ID = 0xFFFFFFFF;
 const MAX_STACK_DEPTH = 4;
@@ -163,6 +164,7 @@ export class AnimSM {
       baseTimes: new Float32Array(4),
       baseLoops: [true, true, true, true],
       baseWeights: new Float32Array(4),
+      baseRMWeights: new Float32Array(4),
       layerClip: null,
       layerTime: 0,
       layerWeight: 0,
@@ -320,6 +322,8 @@ export class AnimSM {
         onEnter: resolveCallable(script, def.onEnter),
         onUpdate: resolveCallable(script, def.onUpdate),
         onExit: resolveCallable(script, def.onExit),
+        ignoreRootMotion: Boolean(def.ignoreRootMotion),
+        driveYaw: Boolean(def.driveYaw),
         lastExitTime: 0,
         duration: 1.0,
         clip: null,
@@ -337,7 +341,8 @@ export class AnimSM {
           const val = Array.isArray(s) ? s[0] : s.value;
           const cName = Array.isArray(s) ? s[1] : s.clip;
           const clip = this._resolveClip(cName, loop);
-          return { value: val, clipName: cName, clip };
+          const ignoreRM = Boolean((!Array.isArray(s) && s?.ignoreRootMotion) || clip?.ignoreRootMotion);
+          return { value: val, clipName: cName, clip, ignoreRootMotion: ignoreRM };
         });
         rawSamples.sort((a, b) => a.value - b.value);
         compiled.samples = rawSamples;
@@ -1086,9 +1091,40 @@ export class AnimSM {
     return m;
   }
 
-  _pushRawClip(clip, prevTime, time, loop, weight) {
+  _pushRawClip(clip, prevTime, time, loop, weight, ignoreRootMotion = false) {
     if (!clip || !(weight > 1e-4)) return;
-    this._rawFlatClips.push({ clip, prevTime, time, loop, weight });
+    const ignoreRM = Boolean(ignoreRootMotion || clip.ignoreRootMotion);
+    this._rawFlatClips.push({ clip, prevTime, time, loop, weight, ignoreRM });
+  }
+
+  /**
+   * 查询当前活跃状态剪辑在当前归一化相位是否处于指定 Hold Event（如 `FloorContact`）区间内。
+   * @param {string} type
+   * @param {string | null} [foot]
+   */
+  queryHoldEvent(type, foot = null) {
+    if (!type || this._blendStack.length === 0) return false;
+    const top = this._blendStack[this._blendStack.length - 1];
+    const dur = Math.max(1e-4, top.duration || 1);
+    const phase = top.time / dur;
+    const st = top.state;
+    if (st.type === 'clip') {
+      return isHoldEventActive(st.clip?.holdEvents, phase, type, foot);
+    }
+    if (st.type === 'blend1d' && st.samples?.length > 0) {
+      const val = Number(this.get(st.param)) || 0;
+      let pick = st.samples[0];
+      let bestDist = Math.abs(pick.value - val);
+      for (let i = 1; i < st.samples.length; i++) {
+        const d = Math.abs(st.samples[i].value - val);
+        if (d < bestDist) {
+          bestDist = d;
+          pick = st.samples[i];
+        }
+      }
+      return isHoldEventActive(pick.clip?.holdEvents, phase, type, foot);
+    }
+    return false;
   }
 
   /**
@@ -1221,18 +1257,18 @@ export class AnimSM {
         if (w <= 1e-4) continue;
         const st = entry.state;
         if (st.type === 'clip') {
-          this._pushRawClip(st.clip, entry.prevTime, entry.time, st.loop, w);
+          this._pushRawClip(st.clip, entry.prevTime, entry.time, st.loop, w, st.ignoreRootMotion);
           this._collectClipNotifies(st.clipName, entry.prevTime, entry.time, st.duration, st.loop);
         } else if (st.type === 'blend1d' && st.samples.length > 0) {
           const val = Number(this.get(st.param)) || 0;
           const samples = st.samples;
           if (samples.length === 1 || val <= samples[0].value) {
             const s = samples[0];
-            this._pushRawClip(s.clip, entry.prevTime, entry.time, st.loop, w);
+            this._pushRawClip(s.clip, entry.prevTime, entry.time, st.loop, w, st.ignoreRootMotion || s.ignoreRootMotion);
             this._collectClipNotifies(s.clipName, entry.prevTime, entry.time, s.clip?.duration || st.duration, st.loop);
           } else if (val >= samples[samples.length - 1].value) {
             const s = samples[samples.length - 1];
-            this._pushRawClip(s.clip, entry.prevTime, entry.time, st.loop, w);
+            this._pushRawClip(s.clip, entry.prevTime, entry.time, st.loop, w, st.ignoreRootMotion || s.ignoreRootMotion);
             this._collectClipNotifies(s.clipName, entry.prevTime, entry.time, s.clip?.duration || st.duration, st.loop);
           } else {
             let idx = 0;
@@ -1241,8 +1277,8 @@ export class AnimSM {
             const s1 = samples[idx + 1];
             const span = Math.max(1e-6, s1.value - s0.value);
             const alpha = (val - s0.value) / span;
-            this._pushRawClip(s0.clip, entry.prevTime, entry.time, st.loop, w * (1 - alpha));
-            this._pushRawClip(s1.clip, entry.prevTime, entry.time, st.loop, w * alpha);
+            this._pushRawClip(s0.clip, entry.prevTime, entry.time, st.loop, w * (1 - alpha), st.ignoreRootMotion || s0.ignoreRootMotion);
+            this._pushRawClip(s1.clip, entry.prevTime, entry.time, st.loop, w * alpha, st.ignoreRootMotion || s1.ignoreRootMotion);
             if (1 - alpha >= 0.5) {
               this._collectClipNotifies(s0.clipName, entry.prevTime, entry.time, s0.clip?.duration || st.duration, st.loop);
             } else {
@@ -1278,13 +1314,16 @@ export class AnimSM {
         plan.basePrevTimes[i] = item.prevTime;
         plan.baseTimes[i] = item.time;
         plan.baseLoops[i] = item.loop;
-        plan.baseWeights[i] = item.weight * flatInv;
+        const normW = item.weight * flatInv;
+        plan.baseWeights[i] = normW;
+        plan.baseRMWeights[i] = item.ignoreRM ? 0 : normW;
       } else {
         plan.baseClips[i] = null;
         plan.basePrevTimes[i] = 0;
         plan.baseTimes[i] = 0;
         plan.baseLoops[i] = true;
         plan.baseWeights[i] = 0;
+        plan.baseRMWeights[i] = 0;
       }
     }
 

@@ -230,7 +230,7 @@ test('Native SubMesh merges primitives into one VB/IB, uses one SceneNode with c
   assert.ok(cullWgsl.includes('let bId = node.bucketId + s;'));
 });
 
-test('GPUAnimationSystem structs, WGSL shaders, ClipPoseArena coalescing, and encodeCompute pipeline', async () => {
+test('GPUAnimationSystem structs, WGSL shaders, ClipPosePool coalescing, and encodeCompute pipeline', async () => {
   assert.equal(AnimInstanceSchema.byteSize, 96);
   assert.equal(ClipMetaSchema.byteSize, 32);
   assert.equal(BoneSocketSchema.byteSize, 48);
@@ -287,9 +287,9 @@ test('GPUAnimationSystem structs, WGSL shaders, ClipPoseArena coalescing, and en
   assert.equal(clipA.poseOffset, 0);
   assert.equal(clipB.poseOffset, 256);
 
-  // Free clipA and verify ClipPoseArena coalescing / reuse
+  // Free clipA and verify ClipPosePool coalescing / reuse
   res.releaseAnimationClip(clipA, true);
-  assert.equal(res.clipPoseArena.allocatedPoses, 256);
+  assert.equal(res.clipPosePool.allocatedPoses, 256);
 
   const mesh = res.registerMesh({
     label: 'GpuMesh',
@@ -330,4 +330,47 @@ test('GPUAnimationSystem structs, WGSL shaders, ClipPoseArena coalescing, and en
   assert.equal(scene.animations.instances.length, 0);
   assert.equal(scene.animations.sockets.length, 0);
   assert.equal(scene.boneSlabAllocator.allocatedBones, 0);
+});
+
+test('AnimationResourceStore LRU keeps idle clips under budget and evicts least-recently-used first', () => {
+  const { gpu } = createMockGPU();
+  const res = new ResourceManager(gpu);
+  res.init();
+  res.clipCacheBudgetPoses = 512; // 最多保留 2 个 256-pose clip
+
+  const mkClip = (name) => {
+    const alloc = res.clipPosePool.alloc(256);
+    const clipId = res.animationClips.length;
+    const clip = {
+      clipId,
+      key: `lru:${name}`,
+      label: name,
+      poseOffset: alloc.offset,
+      alignedPoses: alloc.alignedPoses,
+      persistent: false,
+      refCount: 0,
+      disposed: false,
+    };
+    res.animationClips[clipId] = clip;
+    res._clipCache.set(clip.key, clip);
+    return clip;
+  };
+
+  const a = mkClip('A');
+  const b = mkClip('B');
+  res.releaseAnimationClip(a); // idle: [A]
+  res.releaseAnimationClip(b); // idle: [A, B], total = 512 (under budget)
+  assert.equal(a.disposed, false);
+  assert.equal(b.disposed, false);
+
+  // Touch A so B becomes least-recently-used
+  res.retainAnimationClip(a);
+  res.releaseAnimationClip(a); // idle: [B, A]
+
+  const c = mkClip('C');
+  res.releaseAnimationClip(c); // total = 768 > 512 -> evicts B, keeps A & C
+  assert.equal(b.disposed, true);
+  assert.equal(a.disposed, false);
+  assert.equal(c.disposed, false);
+  assert.equal(res.clipPosePool.allocatedPoses, 512);
 });

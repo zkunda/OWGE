@@ -40,6 +40,50 @@ export function normalizeSyncMarkers(rawList) {
 }
 
 /**
+ * 规范化持续区间型事件轨（如 FootLocking 所需的 `FloorContact` Hold Event）。
+ * 每项格式：`{ type: string, foot?: 'L' | 'R' | null, start: number, end: number }`（`start / end ∈ [0, 1]`，支持跨尾帧环绕 `start > end`）。
+ * @param {Array<{ type: string, foot?: string | null, start: number, end: number }> | null | undefined} rawList
+ */
+export function normalizeHoldEvents(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) return null;
+  const out = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const ev = rawList[i];
+    if (!ev || typeof ev.type !== 'string' || !ev.type.trim()) continue;
+    const s = Number(ev.start);
+    const e = Number(ev.end);
+    if (!Number.isFinite(s) || !Number.isFinite(e)) continue;
+    const start = Math.max(0, Math.min(1, s));
+    const end = Math.max(0, Math.min(1, e));
+    const foot = typeof ev.foot === 'string' && ev.foot.trim() ? ev.foot.trim().toUpperCase() : null;
+    out.push({ type: ev.type.trim(), foot, start, end });
+  }
+  return out.length > 0 ? out : null;
+}
+
+/**
+ * 查询归一化相位 `phase ∈ [0, 1)` 是否落在指定 Hold Event 区间内（支持跨尾帧环绕）。
+ */
+export function isHoldEventActive(holdEvents, phase, type, foot = null) {
+  if (!Array.isArray(holdEvents) || holdEvents.length === 0) return false;
+  let p = Number(phase) || 0;
+  p = p - Math.floor(p);
+  if (p < 0) p += 1.0;
+  const wantFoot = typeof foot === 'string' && foot.trim() ? foot.trim().toUpperCase() : null;
+  for (let i = 0; i < holdEvents.length; i++) {
+    const ev = holdEvents[i];
+    if (ev.type !== type) continue;
+    if (wantFoot !== null && ev.foot !== wantFoot) continue;
+    if (ev.start <= ev.end) {
+      if (p >= ev.start && p <= ev.end) return true;
+    } else {
+      if (p >= ev.start || p <= ev.end) return true;
+    }
+  }
+  return false;
+}
+
+/**
  * 由 `.glb` / `.gltf` 逻辑路径推导同目录纯文本动画配置路径（如 `Move.glb` -> `Move.anim.json`）。
  * @param {string} glbPath
  */
@@ -93,9 +137,9 @@ export async function applyAnimSidecarExtras(vfs, glbLogicalPath, animations) {
 }
 
 /**
- * 连续 Arena 空闲块合并分配器（用于 sharedClipPosesBuffer 帧表显存管理）
+ * 连续内存池空闲块合并分配器（用于 sharedClipPosesBuffer 帧表显存管理）
  */
-export class ClipPoseArenaAllocator {
+export class ClipPosePoolAllocator {
   constructor(initialPoses = 65536) {
     const cap = Math.max(CLIP_BLOCK_ALIGN, Math.ceil(initialPoses / CLIP_BLOCK_ALIGN) * CLIP_BLOCK_ALIGN);
     this.totalCapacityPoses = cap;
@@ -275,6 +319,8 @@ export class AnimationResourceStore {
    */
   constructor(rm) {
     this.rm = rm;
+    /** @type {Map<number, object>} refCount === 0 且非 persistent 的空闲 Clip（Map 插入序即 LRU 顺序：队头最久未用） */
+    this._lruIdleClips = new Map();
   }
 
   ensureSkeletonBuffer(capacityBones) {
@@ -545,6 +591,7 @@ export class AnimationResourceStore {
     if (key) {
       const existing = rm._clipCache.get(key);
       if (existing && !existing.disposed) {
+        this._lruIdleClips.delete(existing.clipId);
         return existing;
       }
     }
@@ -558,7 +605,16 @@ export class AnimationResourceStore {
     }
     const boneCount = skeleton.boneCount;
     const alignedBoneCount = Math.ceil(boneCount / 16) * 16;
-    const duration = anim && anim.duration > 0 ? anim.duration : 0;
+    const rawDuration = anim && anim.duration > 0 ? anim.duration : 0;
+    const rawScale = Number(
+      anim?.extras?.durationScale ??
+      glbAnim?.extras?.durationScale ??
+      anim?.extras?.timeScale ??
+      glbAnim?.extras?.timeScale ??
+      1.0
+    );
+    const durationScale = Number.isFinite(rawScale) && rawScale > 1e-4 ? rawScale : 1.0;
+    const duration = rawDuration * durationScale;
     const rate = Math.max(1, Number(sampleRate) || 30);
     const frameCount = duration > 1e-5 ? Math.max(2, Math.ceil(duration * rate) + 1) : 1;
 
@@ -609,7 +665,8 @@ export class AnimationResourceStore {
     const restScale = skeleton.restScale;
 
     for (let f = 0; f < frameCount; f++) {
-      const t = frameCount > 1 ? Math.min(duration, f / rate) : 0;
+      const tNorm = frameCount > 1 ? Math.min(duration, f / rate) : 0;
+      const t = durationScale !== 1.0 ? Math.min(rawDuration, tNorm / durationScale) : tNorm;
       const frameBase = f * alignedBoneCount;
 
       for (let b = 0; b < boneCount; b++) {
@@ -751,8 +808,13 @@ export class AnimationResourceStore {
       }
     }
 
-    const alloc = rm.clipPoseArena.alloc(totalPoses);
-    this.ensureClipPosesBuffer(rm.clipPoseArena.totalCapacityPoses);
+    // 分配前若即将超出 LRU 预算，先淘汰最久未用的空闲 Clip 腾出连续空间
+    const budget = rm.clipCacheBudgetPoses ?? 524288;
+    if (rm.clipPosePool.allocatedPoses + totalPoses > budget && this._lruIdleClips.size > 0) {
+      this.evictIdleClipsToBudget(Math.max(0, budget - totalPoses));
+    }
+    const alloc = rm.clipPosePool.alloc(totalPoses);
+    this.ensureClipPosesBuffer(rm.clipPosePool.totalCapacityPoses);
 
     const clipId = rm._freeClipIds.length > 0 ? rm._freeClipIds.pop() : rm.animationClips.length;
     this.ensureClipMetaBuffer(clipId + 1);
@@ -804,6 +866,8 @@ export class AnimationResourceStore {
     }
 
     const syncMarkers = normalizeSyncMarkers(anim?.extras?.syncMarkers ?? glbAnim?.extras?.syncMarkers ?? null);
+    const holdEvents = normalizeHoldEvents(anim?.extras?.holdEvents ?? glbAnim?.extras?.holdEvents ?? null);
+    const ignoreRootMotion = Boolean(anim?.extras?.ignoreRootMotion ?? glbAnim?.extras?.ignoreRootMotion ?? false);
 
     const clip = {
       clipId,
@@ -817,8 +881,11 @@ export class AnimationResourceStore {
       frameCount,
       sampleRate: rate,
       duration,
+      durationScale,
       loop,
       syncMarkers,
+      holdEvents,
+      ignoreRootMotion,
       rootMotionTrack: hasRootMotion
         ? {
             mode: resolvedMode,
@@ -1120,9 +1187,44 @@ export class AnimationResourceStore {
     return entry;
   }
 
+  _disposeClipImmediate(clip) {
+    const rm = this.rm;
+    if (!clip || clip.disposed) return;
+    this._lruIdleClips.delete(clip.clipId);
+    clip.disposed = true;
+    if (clip.key && rm._clipCache.get(clip.key) === clip) {
+      rm._clipCache.delete(clip.key);
+    }
+    rm.animationClips[clip.clipId] = null;
+    rm._freeClipIds.push(clip.clipId);
+    rm.clipPosePool.free(clip.poseOffset, clip.alignedPoses);
+  }
+
+  /**
+   * 按 LRU 顺序淘汰 refCount === 0 的空闲 Clip，直至已分配姿态数 <= targetPoses。
+   * @param {number} [targetPoses]
+   * @returns {number} 实际淘汰的 Clip 数量
+   */
+  evictIdleClipsToBudget(targetPoses = this.rm.clipCacheBudgetPoses ?? 524288) {
+    const rm = this.rm;
+    let evicted = 0;
+    while (rm.clipPosePool.allocatedPoses > targetPoses && this._lruIdleClips.size > 0) {
+      const oldest = this._lruIdleClips.values().next().value;
+      if (!oldest) break;
+      this._lruIdleClips.delete(oldest.clipId);
+      if (oldest.disposed || oldest.persistent || oldest.refCount > 0) continue;
+      this._disposeClipImmediate(oldest);
+      evicted++;
+    }
+    return evicted;
+  }
+
   retainAnimationClip(clipOrId) {
     const clip = typeof clipOrId === 'number' ? this.rm.animationClips[clipOrId] : clipOrId;
-    if (clip && !clip.disposed) clip.refCount++;
+    if (clip && !clip.disposed) {
+      clip.refCount++;
+      this._lruIdleClips.delete(clip.clipId);
+    }
     return clip;
   }
 
@@ -1131,14 +1233,15 @@ export class AnimationResourceStore {
     const clip = typeof clipOrId === 'number' ? rm.animationClips[clipOrId] : clipOrId;
     if (!clip || clip.disposed) return;
     clip.refCount = Math.max(0, clip.refCount - 1);
-    if (force || (!clip.persistent && clip.refCount === 0)) {
-      clip.disposed = true;
-      if (clip.key && rm._clipCache.get(clip.key) === clip) {
-        rm._clipCache.delete(clip.key);
-      }
-      rm.animationClips[clip.clipId] = null;
-      rm._freeClipIds.push(clip.clipId);
-      rm.clipPoseArena.free(clip.poseOffset, clip.alignedPoses);
+    if (force) {
+      this._disposeClipImmediate(clip);
+      return;
+    }
+    if (!clip.persistent && clip.refCount === 0) {
+      // 放入 LRU 队尾（先删再插确保更新为最近使用），仅超出预算时才淘汰最久未用的空闲 Clip
+      this._lruIdleClips.delete(clip.clipId);
+      this._lruIdleClips.set(clip.clipId, clip);
+      this.evictIdleClipsToBudget(rm.clipCacheBudgetPoses ?? 524288);
     }
   }
 }

@@ -639,40 +639,43 @@ export class GPUAnimInstance {
       ? plan.layerMaskOffset
       : INVALID_ID;
 
-    // 同步多路 CPU Root Motion 增量合成
+    // 同步多路 CPU Root Motion 增量合成（支持 baseRMWeights 独立权重，用于屏蔽 Curve 等姿态层的 Root 位移）
     if (nextCount > 0 && deltaSec !== 0) {
       let accPx = 0, accPy = 0, accPz = 0;
       let accQx = 0, accQy = 0, accQz = 0, accQw = 0;
       let hasRefQ = false;
       let refQx = 0, refQy = 0, refQz = 0, refQw = 1;
       let hasAnyRM = false;
+      let rmWSum = 0;
       let dominantW = -1;
       let dominantTrack = null;
 
       for (let i = 0; i < nextCount; i++) {
         const w = this._baseClipWeights[i];
         if (!(w > 1e-4)) continue;
+        const rmW = plan.baseRMWeights ? plan.baseRMWeights[i] : w;
+        if (!(rmW > 1e-4)) continue;
         const clip = this._baseClips[i];
         const track = clip?.rootMotionTrack || null;
+        if (!track) continue;
         const loop = plan.baseLoops ? Boolean(plan.baseLoops[i]) : (clip?.loop ?? true);
         const prevT = plan.basePrevTimes ? plan.basePrevTimes[i] : this._baseClipTimes[i];
         const currT = this._baseClipTimes[i];
         const hit = sampleRootTrackDelta(track, prevT, currT, loop, this._rmTmpSlotPos, this._rmTmpSlotRot);
+        if (!hit) continue;
 
-        let qx = 0, qy = 0, qz = 0, qw = 1;
-        if (hit) {
-          hasAnyRM = true;
-          accPx += this._rmTmpSlotPos[0] * w;
-          accPy += this._rmTmpSlotPos[1] * w;
-          accPz += this._rmTmpSlotPos[2] * w;
-          qx = this._rmTmpSlotRot[0];
-          qy = this._rmTmpSlotRot[1];
-          qz = this._rmTmpSlotRot[2];
-          qw = this._rmTmpSlotRot[3];
-          if (w > dominantW) {
-            dominantW = w;
-            dominantTrack = track;
-          }
+        hasAnyRM = true;
+        rmWSum += rmW;
+        accPx += this._rmTmpSlotPos[0] * rmW;
+        accPy += this._rmTmpSlotPos[1] * rmW;
+        accPz += this._rmTmpSlotPos[2] * rmW;
+        let qx = this._rmTmpSlotRot[0];
+        let qy = this._rmTmpSlotRot[1];
+        let qz = this._rmTmpSlotRot[2];
+        let qw = this._rmTmpSlotRot[3];
+        if (rmW > dominantW) {
+          dominantW = rmW;
+          dominantTrack = track;
         }
         if (!hasRefQ) {
           refQx = qx; refQy = qy; refQz = qz; refQw = qw;
@@ -680,17 +683,18 @@ export class GPUAnimInstance {
         } else if (refQx * qx + refQy * qy + refQz * qz + refQw * qw < 0) {
           qx = -qx; qy = -qy; qz = -qz; qw = -qw;
         }
-        accQx += qx * w;
-        accQy += qy * w;
-        accQz += qz * w;
-        accQw += qw * w;
+        accQx += qx * rmW;
+        accQy += qy * rmW;
+        accQz += qz * rmW;
+        accQw += qw * rmW;
       }
 
-      if (hasAnyRM && dominantTrack) {
+      if (hasAnyRM && dominantTrack && rmWSum > 1e-6) {
+        const invRmW = 1.0 / rmWSum;
         rm.active = true;
-        rm.pos[0] = accPx;
-        rm.pos[1] = accPy;
-        rm.pos[2] = accPz;
+        rm.pos[0] = accPx * invRmW;
+        rm.pos[1] = accPy * invRmW;
+        rm.pos[2] = accPz * invRmW;
         const qLen = Math.hypot(accQx, accQy, accQz, accQw);
         if (qLen > 1e-6) {
           rm.rot[0] = accQx / qLen;
