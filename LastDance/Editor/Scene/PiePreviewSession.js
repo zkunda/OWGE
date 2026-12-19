@@ -216,6 +216,36 @@ export async function createEditorPieSession(host) {
   let replayRightCtrl = null;
   let replayUiAccum = 0;
   let lastRecSecShown = -1;
+  let savedEditorCam = null;
+
+  function snapshotOrbitCamera(ctrl) {
+    if (!ctrl) return null;
+    return {
+      position: new Float32Array(ctrl.position),
+      target: new Float32Array(ctrl.target),
+      yaw: ctrl.yaw,
+      pitch: ctrl.pitch,
+    };
+  }
+
+  function restoreOrbitCamera(ctrl, snap) {
+    if (!ctrl || !snap) return;
+    ctrl.position.set(snap.position);
+    ctrl.target.set(snap.target);
+    ctrl.yaw = snap.yaw;
+    ctrl.pitch = snap.pitch;
+  }
+
+  function syncReplayCapsule() {
+    if (!replayCtrl || !framework || playerNodeId === INVALID_ID) return;
+    const frame = replayCtrl.currentFrame;
+    const snap = frame?.objects?.find((o) => o.nodeId === playerNodeId);
+    if (!snap) return;
+    const onGround = typeof snap.animSM?.params?.isGrounded === 'boolean'
+      ? snap.animSM.params.isGrounded
+      : (framework.isOnGround?.() ?? true);
+    framework.syncKccDebugFromPose?.(snap.pos, snap.rot, onGround);
+  }
 
   function refreshReplayDebugPanels() {
     if (!replayCtrl || !playerAnimSM) return;
@@ -232,6 +262,10 @@ export async function createEditorPieSession(host) {
     replayRightCtrl = null;
     replayCtrl?.dispose?.();
     replayCtrl = null;
+    if (savedEditorCam && app.cameraCtrl) {
+      restoreOrbitCamera(app.cameraCtrl, savedEditorCam);
+    }
+    savedEditorCam = null;
   }
 
   function enterReplay(recording) {
@@ -242,8 +276,13 @@ export async function createEditorPieSession(host) {
     stopReplay();
     replayCtrl = new ReplayController(recording);
     replayCtrl.seekFrame(recording.frameCount - 1);
+    syncReplayCapsule();
     if (app.cameraCtrl) {
-      // 回放不录制相机：解锁自由 Orbit 相机方便绕到脚底检查
+      // 回放不录制相机：保持当前 PIE 镜头位置和朝向，再解锁自由 Orbit 相机方便绕到脚底检查
+      savedEditorCam = snapshotOrbitCamera(app.cameraCtrl);
+      if (framework?.camera) {
+        app.cameraCtrl.setLookAt(framework.camera.eyePos, framework.camera.targetPos);
+      }
       app.cameraCtrl.enabled = true;
     }
     if (playerAnimSM && app.dom) {
@@ -256,6 +295,7 @@ export async function createEditorPieSession(host) {
         app.stopPlay?.();
       },
       onFrameChange: () => {
+        syncReplayCapsule();
         refreshReplayDebugPanels();
       },
     });
@@ -410,6 +450,7 @@ export async function createEditorPieSession(host) {
         const changed = replayCtrl.update(deltaSec);
         app.cameraCtrl?.update?.(aspect, deltaSec);
         if (changed) {
+          syncReplayCapsule();
           replayUiAccum += deltaSec;
           if (replayUiAccum >= 0.03 || !replayCtrl.playing) {
             replayUiAccum = 0;

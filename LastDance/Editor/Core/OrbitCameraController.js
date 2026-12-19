@@ -304,6 +304,50 @@ export class OrbitCameraController {
     this.position[2] = pos[2] - fz * dist;
   }
 
+  /**
+   * 从世界空间 `(eye, target)` 同步相机位置、观察目标与 yaw/pitch（如从 PIE 相机无缝接管）。
+   * @param {ArrayLike<number>} eye
+   * @param {ArrayLike<number>} [target]
+   */
+  setLookAt(eye, target) {
+    if (!eye || eye.length < 3) return;
+    const ex = eye[0];
+    const ey = eye[1];
+    const ez = eye[2];
+    this.position[0] = ex;
+    this.position[1] = ey;
+    this.position[2] = ez;
+
+    if (target && target.length >= 3) {
+      const tx = target[0];
+      const ty = target[1];
+      const tz = target[2];
+      this.target[0] = tx;
+      this.target[1] = ty;
+      this.target[2] = tz;
+      this._orbitPivot[0] = tx;
+      this._orbitPivot[1] = ty;
+      this._orbitPivot[2] = tz;
+
+      const dx = tx - ex;
+      const dy = ty - ey;
+      const dz = tz - ez;
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist > 1e-6) {
+        const fx = dx / dist;
+        const fy = dy / dist;
+        const fz = dz / dist;
+        this.pitch = Math.max(-1.5, Math.min(1.5, Math.asin(Math.max(-1, Math.min(1, fy)))));
+        if (Math.hypot(fx, fz) > 1e-6) {
+          this.yaw = Math.atan2(-fx, -fz);
+        }
+      }
+    }
+
+    const [fx, fy, fz] = this._getForward();
+    this.camera.setLookAt([ex, ey, ez], [ex + fx, ey + fy, ez + fz]);
+  }
+
   update(aspect, dt = 0) {
     const [fx, fy, fz] = this._getForward();
     if (this._enabled && dt > 0 && this._keys.size > 0) {

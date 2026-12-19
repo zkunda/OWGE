@@ -155,8 +155,8 @@ html, body {
 }
 
 .ed-bottom {
-  height: 46px;
-  flex: 0 0 46px;
+  min-height: 46px;
+  flex: 0 0 auto;
   background: #050505;
   border-top: 1px solid #1f1f1f;
   padding: 0 12px;
@@ -1008,12 +1008,11 @@ input[type="number"].ed-input {
   color: #ffffff;
 }
 .ed-replay-panel {
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 12px;
-  background: #141414;
-  border-top: 1px solid #2c2c2c;
+  padding: 8px 0;
 }
 .ed-replay-toolbar {
   display: flex;

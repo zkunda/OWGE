@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { AnimRecorder, ReplayController } from '../Editor/Core/ReplaySession.js';
+import { OrbitCameraController } from '../Editor/Core/OrbitCameraController.js';
+import { StandaloneFramework } from '../src/framework/StandaloneFramework.js';
 
 function approx(actual, expected, eps = 1e-4, msg = '') {
   assert.ok(Math.abs(actual - expected) <= eps, `${msg} expected ${expected}, got ${actual}`);
@@ -126,4 +128,135 @@ test('AnimRecorder retains recorded clips until ReplayController.dispose()', () 
   const ctrl = new ReplayController(data);
   ctrl.dispose();
   assert.deepEqual(released, ['Move_Run', 'Wait']);
+});
+
+function createMockEventTarget() {
+  const listeners = new Map();
+  return {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = listeners.get(type);
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+    },
+  };
+}
+
+test('OrbitCameraController.setLookAt matches PIE camera eye and forward orientation', () => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  globalThis.window = createMockEventTarget();
+  globalThis.document = { activeElement: null };
+
+  try {
+    const ctrl = new OrbitCameraController(createMockEventTarget(), {
+      yaw: 0.65,
+      pitch: -0.32,
+      distance: 8.5,
+      target: [0, 1.0, 0],
+    });
+
+    const cases = [
+      { pos: [0, 0.05, 6], camYaw: 0, camPitch: 0.35, dist: 9 },
+      { pos: [4.2, 1.0, -3.5], camYaw: 1.25, camPitch: 0.42, dist: 7.5 },
+      { pos: [-8, 0.05, 12], camYaw: -2.1, camPitch: 0.15, dist: 11 },
+    ];
+
+    for (const c of cases) {
+      const cosP = Math.cos(c.camPitch);
+      const ty = c.pos[1] + 1.1;
+      const eye = [
+        c.pos[0] + c.dist * cosP * Math.sin(c.camYaw),
+        ty + c.dist * Math.sin(c.camPitch),
+        c.pos[2] + c.dist * cosP * Math.cos(c.camYaw),
+      ];
+      const target = [c.pos[0], ty, c.pos[2]];
+
+      ctrl.setLookAt(eye, target);
+      approx(ctrl.position[0], eye[0], 1e-4, 'eye x');
+      approx(ctrl.position[1], eye[1], 1e-4, 'eye y');
+      approx(ctrl.position[2], eye[2], 1e-4, 'eye z');
+
+      const [fx, fy, fz] = ctrl._getForward();
+      const expectedFx = (target[0] - eye[0]) / c.dist;
+      const expectedFy = (target[1] - eye[1]) / c.dist;
+      const expectedFz = (target[2] - eye[2]) / c.dist;
+      approx(fx, expectedFx, 1e-4, 'forward x');
+      approx(fy, expectedFy, 1e-4, 'forward y');
+      approx(fz, expectedFz, 1e-4, 'forward z');
+
+      ctrl.update(16 / 9, 0);
+      approx(ctrl.camera.eyePos[0], eye[0], 1e-4, 'camera eye x');
+      approx(ctrl.camera.eyePos[1], eye[1], 1e-4, 'camera eye y');
+      approx(ctrl.camera.eyePos[2], eye[2], 1e-4, 'camera eye z');
+    }
+
+    ctrl.dispose();
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+  }
+});
+
+test('StandaloneFramework.syncKccDebugFromPose updates capsule and arrow without mutating KCC', () => {
+  const fw = new StandaloneFramework();
+  let lastShapeCall = null;
+  let lastLines = null;
+
+  fw.showCapsule = true;
+  fw.loaded = {
+    physics: {
+      crashcat: {
+        debug: {
+          shape(_shape, comPos, comQuat, opts) {
+            lastShapeCall = {
+              comPos: [...comPos],
+              comQuat: [...comQuat],
+              color: [...opts.color],
+            };
+            return {
+              vertices: new Float32Array([0, 0, 0, 0, 1, 0]),
+              colors: new Float32Array([0, 1, 0, 0, 1, 0]),
+              numLines: 1,
+            };
+          },
+        },
+      },
+    },
+  };
+  fw.character = {
+    shape: {},
+    position: [0, 0.05, 6],
+    quaternion: [0, 0, 0, 1],
+    shapeOffset: [0, 0.8, 0],
+  };
+  fw.kccLines = {
+    setLines(verts, cols, numLines) {
+      lastLines = { verts, cols, numLines };
+    },
+  };
+
+  // Yaw = +90 deg => forward is (+1, 0, 0)
+  const yaw = Math.PI * 0.5;
+  const rot = [0, Math.sin(yaw * 0.5), 0, Math.cos(yaw * 0.5)];
+  fw.syncKccDebugFromPose([3.0, 2.0, -4.0], rot, false);
+
+  assert.deepEqual(fw.character.position, [0, 0.05, 6], 'KCC position must stay untouched');
+  approx(lastShapeCall.comPos[0], 3.0, 1e-5, 'com x');
+  approx(lastShapeCall.comPos[1], 2.8, 1e-5, 'com y includes shapeOffset');
+  approx(lastShapeCall.comPos[2], -4.0, 1e-5, 'com z');
+  assert.deepEqual(lastShapeCall.color, [1.0, 0.78, 0.2], 'airborne color');
+
+  // Arrow segment is appended after the 1 shape line (offset 6)
+  assert.equal(lastLines.numLines, 2);
+  approx(lastLines.verts[6], 3.0, 1e-5, 'arrow start x');
+  approx(lastLines.verts[7], 2.9, 1e-5, 'arrow start y');
+  approx(lastLines.verts[8], -4.0, 1e-5, 'arrow start z');
+  approx(lastLines.verts[9], 3.95, 1e-4, 'arrow end x');
+  approx(lastLines.verts[10], 2.9, 1e-5, 'arrow end y');
+  approx(lastLines.verts[11], -4.0, 1e-4, 'arrow end z');
 });
