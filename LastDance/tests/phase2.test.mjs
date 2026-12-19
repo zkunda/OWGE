@@ -17,6 +17,7 @@ import { LevelPageAllocator, INVALID_ID } from '../src/scene/LevelPageAllocator.
 import { Scene } from '../src/scene/Scene.js';
 import { Camera } from '../src/scene/Camera.js';
 import { Mat4, Quat } from '../src/math/Math.js';
+import { buildCullingWGSL } from '../src/shaders/compute/scene_compute.wgsl.js';
 
 test('All Phase 2 StructSchemas are 16-byte aligned with 0 wasted padding', () => {
   const schemas = [
@@ -184,4 +185,13 @@ test('Multi-Camera setup updates independent Reversed-Z matrices and shadowViewM
   assert.equal((shadowViewMask & (1 << 0)) !== 0, false);
   assert.equal((shadowViewMask & (1 << 1)) !== 0, false);
   assert.equal((shadowViewMask & (1 << 2)) !== 0, true);
+});
+
+test('Culling shader skips both main and shadow views when NODE_FLAG_VISIBLE is unset', () => {
+  const wgsl = buildCullingWGSL();
+  const csCullBody = wgsl.slice(wgsl.indexOf('fn cs_cull'));
+  const visibleCheckIdx = csCullBody.indexOf('(node.flags & NODE_FLAG_VISIBLE) == 0u');
+  const shadowCheckIdx = csCullBody.indexOf('NODE_FLAG_CAST_SHADOW');
+  assert.ok(visibleCheckIdx > 0, 'cs_cull should early-out when NODE_FLAG_VISIBLE is unset');
+  assert.ok(shadowCheckIdx > visibleCheckIdx, 'invisible nodes must be culled before shadow view evaluation');
 });

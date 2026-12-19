@@ -233,7 +233,11 @@ fn cs_cull(
     }
 
     let node = nodes[nodeId];
-    if ((node.flags & NODE_FLAG_ACTIVE) == 0u || node.bucketId == ENGINE_INVALID_ID) {
+    if (
+        (node.flags & NODE_FLAG_ACTIVE) == 0u ||
+        (node.flags & NODE_FLAG_VISIBLE) == 0u ||
+        node.bucketId == ENGINE_INVALID_ID
+    ) {
         nodeVisibility[nodeId] = 0u;
         return;
     }
@@ -244,14 +248,12 @@ fn cs_cull(
     let sz = length(node.worldMatrix[2].xyz);
     let worldRadius = node.localBounds.w * max(sx, max(sy, sz));
 
-    let canMain = (node.flags & NODE_FLAG_VISIBLE) != 0u;
     let canShadow = (node.flags & NODE_FLAG_CAST_SHADOW) != 0u;
 
     var visMask : u32 = 0u;
     let viewCount = min(uScene.viewCount, 32u);
     for (var i : u32 = 0u; i < viewCount; i++) {
         let isShadowView = (uCull.shadowViewMask & (1u << i)) != 0u;
-        if (!isShadowView && !canMain) { continue; }
         if (isShadowView && !canShadow) { continue; }
         if (engine_intersectsFrustum(frustums[i], worldCenter, worldRadius)) {
             visMask |= (1u << i);
