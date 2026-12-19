@@ -461,3 +461,109 @@ test('*.anim.json sidecar overrides embedded GLB extras cleanly', async () => {
   assert.equal(anims[0].extras.rootMotion.mode, 'XZ_ONLY');
   assert.equal(anims[1].extras, null);
 });
+
+test('bakeRootRotToChildren folds Root 180-deg flip into child bone and eliminates half-frame chord shrinkage', () => {
+  const { gpu, writes } = createMockGPU();
+  const res = new ResourceManager(gpu);
+  res.init();
+  const skel = createMockSkeleton();
+
+  const q0 = Quat.fromAxisAngle(new Float32Array(4), [0, 1, 0], 0);
+  const q90 = Quat.fromAxisAngle(new Float32Array(4), [0, 1, 0], Math.PI / 2);
+  const q180 = Quat.fromAxisAngle(new Float32Array(4), [0, 1, 0], Math.PI);
+  const qNeg90 = Quat.fromAxisAngle(new Float32Array(4), [0, 1, 0], -Math.PI / 2);
+
+  // 2 frames @ 10fps (duration 0.2s):
+  // Frame 0 (t=0.0): Root yaw=0,   Hips local pos=(0, 0.85, +0.25), rot=0   -> world pos=(0, 0.85, +0.25), yaw=0
+  // Frame 1 (t=0.1): Root yaw=90,  Hips local pos=(-0.25, 0.85, 0), rot=-90 -> world pos=(0, 0.85, +0.25), yaw=0
+  // Frame 2 (t=0.2): Root yaw=180, Hips local pos=(0, 0.85, -0.25), rot=0   -> world pos=(0, 0.85, +0.25), yaw=180
+  // Root also translates along -Z by -0.2m at frame 2.
+  const glbAnim = {
+    name: 'Brake180',
+    duration: 0.2,
+    extras: {
+      rootMotion: {
+        enabled: true,
+        mode: 'XZ_ONLY',
+        rootBone: 'Root',
+        useGravity: true,
+        bakeRootRotToChildren: true,
+      },
+    },
+    channels: [
+      {
+        targetNode: 0,
+        path: 'translation',
+        interpolation: 'LINEAR',
+        times: new Float32Array([0, 0.1, 0.2]),
+        values: new Float32Array([0, 0, 0, 0, 0, 0, 0, 0, -0.2]),
+      },
+      {
+        targetNode: 0,
+        path: 'rotation',
+        interpolation: 'LINEAR',
+        times: new Float32Array([0, 0.1, 0.2]),
+        values: new Float32Array([...q0, ...q90, ...q180]),
+      },
+      {
+        targetNode: 1,
+        path: 'translation',
+        interpolation: 'LINEAR',
+        times: new Float32Array([0, 0.1, 0.2]),
+        values: new Float32Array([0, 0.85, 0.25, -0.25, 0.85, 0, 0, 0.85, -0.25]),
+      },
+      {
+        targetNode: 1,
+        path: 'rotation',
+        interpolation: 'LINEAR',
+        times: new Float32Array([0, 0.1, 0.2]),
+        values: new Float32Array([...q0, ...qNeg90, ...q0]),
+      },
+    ],
+  };
+
+  writes.length = 0;
+  const clip = res.registerAnimationClip({
+    label: 'Brake180',
+    skeleton: skel,
+    glbAnim,
+    sampleRate: 10,
+    loop: false,
+  });
+
+  // Root motion XZ translation track is preserved
+  const track = clip.rootMotionTrack;
+  assert.ok(track);
+  assert.equal(track.mode, 'XZ_ONLY');
+  assert.ok(Math.abs(track.pos[2 * 3 + 2] - (-0.2)) < 1e-5);
+
+  const poseWrite = writes.find((w) => w.buffer === res.sharedClipPosesBuffer);
+  assert.ok(poseWrite);
+  const poseF32 = poseWrite.data;
+  const poseFloats = LocalBonePoseSchema.f32Length;
+
+  // Root baked rotation stays identity (frame0 baseRot) on all frames 0..2
+  for (let f = 0; f < 3; f++) {
+    const rOff = (f * clip.alignedBoneCount + 0) * poseFloats;
+    assert.ok(Math.abs(poseF32[rOff + 4]) < 1e-5, `f=${f} root qx`);
+    assert.ok(Math.abs(poseF32[rOff + 5]) < 1e-5, `f=${f} root qy`);
+    assert.ok(Math.abs(poseF32[rOff + 6]) < 1e-5, `f=${f} root qz`);
+    assert.ok(Math.abs(poseF32[rOff + 7] - 1) < 1e-5, `f=${f} root qw`);
+
+    // Hips baked position is consistently (0, 0.85, +0.25) across all 3 frames -> zero half-frame chord shrinkage!
+    const hOff = (f * clip.alignedBoneCount + 1) * poseFloats;
+    assert.ok(Math.abs(poseF32[hOff + 0] - 0) < 1e-4, `f=${f} hips x=${poseF32[hOff + 0]}`);
+    assert.ok(Math.abs(poseF32[hOff + 1] - 0.85) < 1e-4, `f=${f} hips y=${poseF32[hOff + 1]}`);
+    assert.ok(Math.abs(poseF32[hOff + 2] - 0.25) < 1e-4, `f=${f} hips z=${poseF32[hOff + 2]}`);
+  }
+
+  // At frame 2, Hips absorbed Root's 180-deg rotation -> |dot(hipsRot, q180)| === 1
+  const h2Off = (2 * clip.alignedBoneCount + 1) * poseFloats;
+  const dot180 = Math.abs(
+    poseF32[h2Off + 4] * q180[0] +
+    poseF32[h2Off + 5] * q180[1] +
+    poseF32[h2Off + 6] * q180[2] +
+    poseF32[h2Off + 7] * q180[3]
+  );
+  assert.ok(Math.abs(dot180 - 1) < 1e-4, `expected Hips frame2 rot ~ 180deg, dot=${dot180}`);
+});

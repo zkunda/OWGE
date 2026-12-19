@@ -125,7 +125,14 @@ export function renderAnimRightPanel(container, editor) {
         (v) => updateCfg({ rootBone: v })
       )),
       createFieldRow('Use Gravity', createCheckbox(cfg.useGravity, (v) => updateCfg({ useGravity: v }))),
+      ...(cfg.mode === 'XZ_ONLY'
+        ? [createFieldRow('Bake Root Rot → Children', createCheckbox(Boolean(cfg.bakeRootRotToChildren), (v) => updateCfg({ bakeRootRotToChildren: v })))]
+        : []),
       el('div', { className: 'ed-kv', text: `Ref Speed (1x): ${refSpeed.toFixed(2)} m/s` })
+    );
+  } else {
+    rmChildren.push(
+      createFieldRow('Bake Root Rot → Children', createCheckbox(Boolean(cfg.bakeRootRotToChildren), (v) => updateCfg({ bakeRootRotToChildren: v })))
     );
   }
 

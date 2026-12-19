@@ -148,6 +148,7 @@ export class AnimationResourceEditor extends ResourceEditor {
       mode: raw?.mode && raw.mode !== 'NONE' ? raw.mode : 'FULL_3D',
       rootBone: raw?.rootBone ?? defaultBone,
       useGravity: raw?.useGravity !== undefined ? Boolean(raw.useGravity) : true,
+      bakeRootRotToChildren: Boolean(raw?.bakeRootRotToChildren),
     };
   }
 
@@ -181,6 +182,7 @@ export class AnimationResourceEditor extends ResourceEditor {
       mode: enabled ? (nextCfg.mode && nextCfg.mode !== 'NONE' ? nextCfg.mode : 'FULL_3D') : 'NONE',
       rootBone: nextCfg.rootBone ?? 0,
       useGravity: nextCfg.useGravity !== undefined ? Boolean(nextCfg.useGravity) : true,
+      ...(nextCfg.bakeRootRotToChildren ? { bakeRootRotToChildren: true } : {}),
     };
 
     const prevExtras = (this.currentGlbAnim.extras && typeof this.currentGlbAnim.extras === 'object')
@@ -395,6 +397,7 @@ export class AnimationResourceEditor extends ResourceEditor {
             mode: rmCfg.enabled ? (rmCfg.mode && rmCfg.mode !== 'NONE' ? rmCfg.mode : 'FULL_3D') : 'NONE',
             rootBone: rmCfg.rootBone ?? 0,
             useGravity: rmCfg.useGravity !== undefined ? Boolean(rmCfg.useGravity) : true,
+            ...(rmCfg.bakeRootRotToChildren ? { bakeRootRotToChildren: true } : {}),
           };
         }
         if (clipPatch.syncMarkers !== undefined) {

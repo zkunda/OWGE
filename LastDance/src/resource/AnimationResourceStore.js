@@ -285,7 +285,22 @@ function resolveClipRootMotionConfig(glbAnim, skeleton, {
     ? Boolean(useGravity)
     : (rawCfg && rawCfg.useGravity !== undefined ? Boolean(rawCfg.useGravity) : true);
 
-  return { mode, rootBoneIndex, useGravity: resolvedGravity };
+  const bakeRootRotToChildren = rawCfg && typeof rawCfg === 'object'
+    ? Boolean(rawCfg.bakeRootRotToChildren)
+    : false;
+
+  return { mode, rootBoneIndex, useGravity: resolvedGravity, bakeRootRotToChildren };
+}
+
+function rotateVec3ByQuat(vx, vy, vz, qx, qy, qz, qw) {
+  const tx = 2 * (qy * vz - qz * vy);
+  const ty = 2 * (qz * vx - qx * vz);
+  const tz = 2 * (qx * vy - qy * vx);
+  return [
+    vx + qw * tx + (qy * tz - qz * ty),
+    vy + qw * ty + (qz * tx - qx * tz),
+    vz + qw * tz + (qx * ty - qy * tx),
+  ];
 }
 
 function quatConjMul(ax, ay, az, aw, bx, by, bz, bw) {
@@ -655,6 +670,17 @@ export class AnimationResourceStore {
     const poseData = new Float32Array(totalPoses * poseFloats);
 
     const hasRootMotion = resolvedMode !== 'NONE' && boneCount > 0;
+    const shouldBakeRootRotToChildren = Boolean(rmCfg.bakeRootRotToChildren)
+      && boneCount > 0
+      && (resolvedMode === 'XZ_ONLY' || resolvedMode === 'NONE');
+    const rootDirectChildren = [];
+    if (shouldBakeRootRotToChildren && skeleton.parentIndices) {
+      for (let b = 0; b < boneCount; b++) {
+        if (b !== rootBoneIndex && skeleton.parentIndices[b] === rootBoneIndex) {
+          rootDirectChildren.push(b);
+        }
+      }
+    }
     const rootPosTrack = hasRootMotion ? new Float32Array(frameCount * 3) : null;
     const rootRotTrack = hasRootMotion ? new Float32Array(frameCount * 4) : null;
     let basePosX = 0, basePosY = 0, basePosZ = 0;
@@ -745,7 +771,7 @@ export class AnimationResourceStore {
         }
       }
 
-      if (hasRootMotion) {
+      if (hasRootMotion || shouldBakeRootRotToChildren) {
         const rootDst = (frameBase + rootBoneIndex) * poseFloats;
         const rx = poseData[rootDst + 0];
         const ry = poseData[rootDst + 1];
@@ -766,44 +792,79 @@ export class AnimationResourceStore {
           baseRotW = qw / qLen;
         }
 
-        rootPosTrack[f * 3 + 0] = rx - basePosX;
-        rootPosTrack[f * 3 + 1] = resolvedMode === 'FULL_3D' ? (ry - basePosY) : 0;
-        rootPosTrack[f * 3 + 2] = rz - basePosZ;
+        if (hasRootMotion) {
+          rootPosTrack[f * 3 + 0] = rx - basePosX;
+          rootPosTrack[f * 3 + 1] = resolvedMode === 'FULL_3D' ? (ry - basePosY) : 0;
+          rootPosTrack[f * 3 + 2] = rz - basePosZ;
 
-        poseData[rootDst + 0] = basePosX;
-        poseData[rootDst + 2] = basePosZ;
+          poseData[rootDst + 0] = basePosX;
+          poseData[rootDst + 2] = basePosZ;
 
-        if (resolvedMode === 'FULL_3D') {
-          const [rqx, rqy, rqz, rqw] = quatConjMul(baseRotX, baseRotY, baseRotZ, baseRotW, qx, qy, qz, qw);
-          rootRotTrack[f * 4 + 0] = rqx;
-          rootRotTrack[f * 4 + 1] = rqy;
-          rootRotTrack[f * 4 + 2] = rqz;
-          rootRotTrack[f * 4 + 3] = rqw;
+          if (resolvedMode === 'FULL_3D') {
+            const [rqx, rqy, rqz, rqw] = quatConjMul(baseRotX, baseRotY, baseRotZ, baseRotW, qx, qy, qz, qw);
+            rootRotTrack[f * 4 + 0] = rqx;
+            rootRotTrack[f * 4 + 1] = rqy;
+            rootRotTrack[f * 4 + 2] = rqz;
+            rootRotTrack[f * 4 + 3] = rqw;
 
-          poseData[rootDst + 1] = basePosY;
+            poseData[rootDst + 1] = basePosY;
+            poseData[rootDst + 4] = baseRotX;
+            poseData[rootDst + 5] = baseRotY;
+            poseData[rootDst + 6] = baseRotZ;
+            poseData[rootDst + 7] = baseRotW;
+          } else if (resolvedMode === 'XZ_YAW') {
+            const [rqx, rqy, rqz, rqw] = quatConjMul(baseRotX, baseRotY, baseRotZ, baseRotW, qx, qy, qz, qw);
+            const [tyx, tyy, tyz, tyw] = extractTwistY(rqx, rqy, rqz, rqw);
+            rootRotTrack[f * 4 + 0] = tyx;
+            rootRotTrack[f * 4 + 1] = tyy;
+            rootRotTrack[f * 4 + 2] = tyz;
+            rootRotTrack[f * 4 + 3] = tyw;
+
+            const [sx, sy, sz, sw] = quatConjMul(tyx, tyy, tyz, tyw, rqx, rqy, rqz, rqw);
+            const [gx, gy, gz, gw] = quatMulRaw(baseRotX, baseRotY, baseRotZ, baseRotW, sx, sy, sz, sw);
+            poseData[rootDst + 4] = gx;
+            poseData[rootDst + 5] = gy;
+            poseData[rootDst + 6] = gz;
+            poseData[rootDst + 7] = gw;
+          } else {
+            rootRotTrack[f * 4 + 0] = 0;
+            rootRotTrack[f * 4 + 1] = 0;
+            rootRotTrack[f * 4 + 2] = 0;
+            rootRotTrack[f * 4 + 3] = 1;
+          }
+        }
+
+        if (shouldBakeRootRotToChildren && rootDirectChildren.length > 0) {
+          const [dqx, dqy, dqz, dqw] = quatConjMul(baseRotX, baseRotY, baseRotZ, baseRotW, qx, qy, qz, qw);
           poseData[rootDst + 4] = baseRotX;
           poseData[rootDst + 5] = baseRotY;
           poseData[rootDst + 6] = baseRotZ;
           poseData[rootDst + 7] = baseRotW;
-        } else if (resolvedMode === 'XZ_YAW') {
-          const [rqx, rqy, rqz, rqw] = quatConjMul(baseRotX, baseRotY, baseRotZ, baseRotW, qx, qy, qz, qw);
-          const [tyx, tyy, tyz, tyw] = extractTwistY(rqx, rqy, rqz, rqw);
-          rootRotTrack[f * 4 + 0] = tyx;
-          rootRotTrack[f * 4 + 1] = tyy;
-          rootRotTrack[f * 4 + 2] = tyz;
-          rootRotTrack[f * 4 + 3] = tyw;
 
-          const [sx, sy, sz, sw] = quatConjMul(tyx, tyy, tyz, tyw, rqx, rqy, rqz, rqw);
-          const [gx, gy, gz, gw] = quatMulRaw(baseRotX, baseRotY, baseRotZ, baseRotW, sx, sy, sz, sw);
-          poseData[rootDst + 4] = gx;
-          poseData[rootDst + 5] = gy;
-          poseData[rootDst + 6] = gz;
-          poseData[rootDst + 7] = gw;
-        } else {
-          rootRotTrack[f * 4 + 0] = 0;
-          rootRotTrack[f * 4 + 1] = 0;
-          rootRotTrack[f * 4 + 2] = 0;
-          rootRotTrack[f * 4 + 3] = 1;
+          for (let ci = 0; ci < rootDirectChildren.length; ci++) {
+            const cDst = (frameBase + rootDirectChildren[ci]) * poseFloats;
+            const [nx, ny, nz] = rotateVec3ByQuat(
+              poseData[cDst + 0],
+              poseData[cDst + 1],
+              poseData[cDst + 2],
+              dqx, dqy, dqz, dqw
+            );
+            poseData[cDst + 0] = nx;
+            poseData[cDst + 1] = ny;
+            poseData[cDst + 2] = nz;
+
+            const [nrx, nry, nrz, nrw] = quatMulRaw(
+              dqx, dqy, dqz, dqw,
+              poseData[cDst + 4],
+              poseData[cDst + 5],
+              poseData[cDst + 6],
+              poseData[cDst + 7]
+            );
+            poseData[cDst + 4] = nrx;
+            poseData[cDst + 5] = nry;
+            poseData[cDst + 6] = nrz;
+            poseData[cDst + 7] = nrw;
+          }
         }
       }
     }
@@ -941,7 +1002,7 @@ export class AnimationResourceStore {
     const rmCfg = resolveClipRootMotionConfig(glbAnim, skeleton, { rootMotionMode, rootBone, useGravity });
     const sourceKey = glbAnim?._sourcePath || glbAsset.path;
     const clipTag = glbAnim?._sourcePath ? `${glbAnim.name || idx}@${idx}` : `${idx}`;
-    const key = `${sourceKey}#clip:${clipTag}:${sampleRate}:${loop ? 1 : 0}:${rmCfg.mode}:${rmCfg.rootBoneIndex}:${rmCfg.useGravity ? 1 : 0}`;
+    const key = `${sourceKey}#clip:${clipTag}:${sampleRate}:${loop ? 1 : 0}:${rmCfg.mode}:${rmCfg.rootBoneIndex}:${rmCfg.useGravity ? 1 : 0}:${rmCfg.bakeRootRotToChildren ? 1 : 0}`;
     const existing = rm._clipCache.get(key);
     if (existing && !existing.disposed) return existing;
 
