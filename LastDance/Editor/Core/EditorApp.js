@@ -389,6 +389,20 @@ export class EditorApp {
       this.dom.playBtnEl.classList.toggle('ed-btn-accent', !inPie);
       this.dom.playBtnEl.disabled = !inPie && Boolean(resEd);
     }
+    if (this.dom.recordBtnEl) {
+      const isRec = Boolean(inPie && this.pieSession.isRecording?.());
+      const isRep = Boolean(inPie && this.pieSession.isReplaying?.());
+      if (isRec) {
+        const sec = Math.floor(this.pieSession.getRecordingElapsedSec?.() || 0);
+        const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+        const ss = String(sec % 60).padStart(2, '0');
+        this.dom.recordBtnEl.textContent = `■ Stop (${mm}:${ss})`;
+      } else {
+        this.dom.recordBtnEl.textContent = '● Rec';
+      }
+      this.dom.recordBtnEl.classList.toggle('is-recording', isRec);
+      this.dom.recordBtnEl.disabled = !inPie || isRep;
+    }
     if (this.dom.playModeSelectEl) {
       this.dom.playModeSelectEl.disabled = inPie;
     }
@@ -413,6 +427,9 @@ export class EditorApp {
       } else {
         this.startPlay();
       }
+    });
+    this.dom.recordBtnEl?.addEventListener('click', () => {
+      this.pieSession?.toggleRecording?.();
     });
     this.dom.playModeSelectEl?.addEventListener('change', (e) => {
       const val = e.target?.value;
@@ -453,6 +470,14 @@ export class EditorApp {
         e.preventDefault();
         if (this.pieSession) this.stopPlay();
         else this.startPlay();
+        return;
+      }
+
+      if (this.keybindings.matchesEvent('editor.recordToggle', e)) {
+        if (this.pieSession && !this.pieSession.isReplaying?.()) {
+          e.preventDefault();
+          this.pieSession.toggleRecording?.();
+        }
         return;
       }
 

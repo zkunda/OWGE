@@ -950,6 +950,11 @@ input[type="number"].ed-input {
   font-weight: 600;
   color: #ececec;
 }
+.ed-project-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
 .ed-project-badge {
   font-size: 10px;
   padding: 1px 6px;
@@ -957,6 +962,11 @@ input[type="number"].ed-input {
   background: #1b3a29;
   border: 1px solid #2f7a52;
   color: #7ee7a8;
+}
+.ed-project-badge-default {
+  background: #1b2f45;
+  border-color: #4f86c6;
+  color: #9ec5f8;
 }
 .ed-project-meta {
   font-size: 11px;
@@ -981,6 +991,58 @@ input[type="number"].ed-input {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* === Record Button & Replay Timeline Panel === */
+.ed-rec-btn {
+  border-color: #4a2a2a;
+  color: #f3b8b8;
+}
+.ed-rec-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ed-rec-btn.is-recording {
+  background: #6e1f1f;
+  border-color: #e5534b;
+  color: #ffffff;
+}
+.ed-replay-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  background: #141414;
+  border-top: 1px solid #2c2c2c;
+}
+.ed-replay-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ed-replay-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ed-replay-speed {
+  min-width: 62px;
+}
+.ed-replay-time {
+  margin-left: 6px;
+  font-size: 11px;
+  color: #c9d1d9;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.ed-replay-track {
+  display: flex;
+  align-items: center;
+}
+.ed-replay-slider {
+  width: 100%;
+  accent-color: #5ea3f5;
+  cursor: pointer;
 }
 
 .ed-animsm-bottom-wrap { display: flex; flex-direction: column; height: 220px; }

@@ -154,37 +154,29 @@ export function renderAnimSMRightPanel(container, editor) {
   return {
     updateDynamic(nextSnap) {
       if (!nextSnap) return;
-      const clipsSummary = Array.isArray(nextSnap.activeClips) && nextSnap.activeClips.length > 0
-        ? nextSnap.activeClips.map((c) => c.clip).join(' + ')
-        : '-';
-      stackHeader.textContent = `GPU Base: ${nextSnap.gpuBaseCount}/4  |  ${clipsSummary}`;
+      stackHeader.textContent = `GPU Base: ${nextSnap.gpuBaseCount}/4`;
 
       const rows = [];
-      for (const item of nextSnap.stack) {
-        const rateStr = item.playRate !== undefined ? ` ${Number(item.playRate).toFixed(2)}x` : '';
-        const markerStr = item.marker ? ` [${item.marker}]` : '';
-        rows.push({
-          label: item.state,
-          weight: item.weight,
-          meta: `${item.time.toFixed(2)}s/${item.duration.toFixed(2)}s${rateStr}${markerStr} ${item.fadingOut ? '[Out]' : '[Act]'}`,
-          cls: item.fadingOut ? 'is-out' : 'is-active',
-        });
+      if (Array.isArray(nextSnap.activeClips)) {
+        for (const c of nextSnap.activeClips) {
+          rows.push({
+            label: c.clip,
+            weight: c.weight,
+            cls: 'is-clip',
+          });
+        }
       }
-      if (nextSnap.fullBodyMontage) {
-        const m = nextSnap.fullBodyMontage;
+      if (nextSnap.fullBodyMontage && rows.length < FIXED_STACK_ROWS) {
         rows.push({
-          label: `Montage: ${m.clip}`,
-          weight: m.weight,
-          meta: `${m.time.toFixed(2)}s/${m.duration.toFixed(2)}s`,
+          label: `Montage: ${nextSnap.fullBodyMontage.clip}`,
+          weight: nextSnap.fullBodyMontage.weight,
           cls: 'is-montage',
         });
       }
-      if (nextSnap.activeLayer) {
-        const l = nextSnap.activeLayer;
+      if (nextSnap.activeLayer && rows.length < FIXED_STACK_ROWS) {
         rows.push({
-          label: `Layer: ${l.clip}`,
-          weight: l.weight,
-          meta: `${l.time.toFixed(2)}s`,
+          label: `Layer: ${nextSnap.activeLayer.clip}`,
+          weight: nextSnap.activeLayer.weight,
           cls: 'is-layer',
         });
       }
@@ -202,7 +194,7 @@ export function renderAnimSMRightPanel(container, editor) {
         const pct = Math.round(Math.max(0, Math.min(1, r.weight)) * 100);
         v.itemEl.className = `ed-animsm-bar-item ${r.cls}`;
         v.labelEl.textContent = r.label;
-        v.metaEl.textContent = `${pct}%  ${r.meta}`;
+        v.metaEl.textContent = `${pct}%`;
         v.fillEl.style.width = `${pct}%`;
       }
 

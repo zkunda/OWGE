@@ -23,6 +23,7 @@
           <option value="standalone">Standalone</option>
           <option value="net_client">Net Client</option>
         </select>
+        <button id="btn-record" class="ed-btn ed-rec-btn" title="Record / Stop Replay (F9)" disabled>● Rec</button>
         <button id="btn-play" class="ed-btn ed-btn-accent">▶ Play</button>
       </div>
     </header>
@@ -56,6 +57,7 @@
       breadcrumbEl: document.getElementById('ed-breadcrumb'),
       statusEl: document.getElementById('ed-status'),
       playBtnEl: document.getElementById('btn-play'),
+      recordBtnEl: document.getElementById('btn-record'),
       playModeSelectEl: document.getElementById('sel-play-mode'),
       exitResourceBtnEl: document.getElementById('btn-exit-resource'),
       saveResourceBtnEl: document.getElementById('btn-save-resource'),

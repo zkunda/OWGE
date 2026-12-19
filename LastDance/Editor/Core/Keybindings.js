@@ -18,6 +18,7 @@ export const DEFAULT_KEYBINDING_DEFS = [
   { id: 'editor.saveSceneAs', label: 'Save Scene As...', category: 'File', scope: 'global', defaultChord: 'CmdOrCtrl+Shift+KeyS' },
   { id: 'editor.settings', label: 'Settings (Keybindings)...', category: 'Edit', scope: 'global', defaultChord: 'CmdOrCtrl+Comma' },
   { id: 'editor.playToggle', label: 'Play / Stop (PIE)', category: 'Playback', scope: 'global', defaultChord: 'CmdOrCtrl+KeyP' },
+  { id: 'editor.recordToggle', label: 'Record / Stop Replay', category: 'Playback', scope: 'global', defaultChord: 'F9' },
   { id: 'editor.exitMode', label: 'Exit Resource Edit / Stop PIE', category: 'Playback', scope: 'global', defaultChord: 'Escape' },
   { id: 'viewport.focus', label: 'Focus Selected Object', category: 'Viewport', scope: 'viewport', defaultChord: 'KeyF' },
   { id: 'viewport.delete', label: 'Delete Selected Object', category: 'Viewport', scope: 'viewport', defaultChord: 'Delete' },

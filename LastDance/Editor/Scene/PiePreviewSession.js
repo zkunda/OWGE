@@ -18,6 +18,8 @@ import {
   renderAnimSMRightPanel,
   renderAnimSMBottomCallstack,
 } from '../AnimSM/AnimSMPanels.js';
+import { AnimRecorder, ReplayController } from '../Core/ReplaySession.js';
+import { renderReplayPanel } from '../Core/ReplayPanel.js';
 
 export async function createEditorPieSession(host) {
   const { gpu, resources, renderer, sceneWorkspace, activeResourceEditor } = host;
@@ -203,6 +205,85 @@ export async function createEditorPieSession(host) {
   let debugBottomCtrl = null;
   let debugUiAccum = 0;
 
+  const recorder = new AnimRecorder();
+  const animSMByNodeId = new Map();
+  if (playerAnimSM && playerNodeId !== INVALID_ID) {
+    animSMByNodeId.set(playerNodeId, playerAnimSM);
+  }
+  let replayCtrl = null;
+  let replayPanelCtrl = null;
+  let replayLeftCtrl = null;
+  let replayRightCtrl = null;
+  let replayUiAccum = 0;
+  let lastRecSecShown = -1;
+
+  function refreshReplayDebugPanels() {
+    if (!replayCtrl || !playerAnimSM) return;
+    const snap = replayCtrl.toDebugSnapshot(playerAnimSM, playerNodeId !== INVALID_ID ? playerNodeId : null);
+    if (!snap) return;
+    replayLeftCtrl?.updateDynamic?.(snap);
+    replayRightCtrl?.updateDynamic?.(snap);
+  }
+
+  function stopReplay() {
+    replayPanelCtrl?.dispose?.();
+    replayPanelCtrl = null;
+    replayLeftCtrl = null;
+    replayRightCtrl = null;
+    replayCtrl?.dispose?.();
+    replayCtrl = null;
+  }
+
+  function enterReplay(recording) {
+    if (!recording || recording.frameCount === 0) return false;
+    if (animDebugActive) {
+      setAnimSMDebugEnabled(false);
+    }
+    stopReplay();
+    replayCtrl = new ReplayController(recording);
+    replayCtrl.seekFrame(recording.frameCount - 1);
+    if (app.cameraCtrl) {
+      // 回放不录制相机：解锁自由 Orbit 相机方便绕到脚底检查
+      app.cameraCtrl.enabled = true;
+    }
+    if (playerAnimSM && app.dom) {
+      replayLeftCtrl = renderAnimSMLeftPanel(app.dom.leftPanelEl, debugHost);
+      replayRightCtrl = renderAnimSMRightPanel(app.dom.rightPanelEl, debugHost);
+      refreshReplayDebugPanels();
+    }
+    replayPanelCtrl = renderReplayPanel(app.dom?.bottomPanelEl, replayCtrl, {
+      onExit: () => {
+        app.stopPlay?.();
+      },
+      onFrameChange: () => {
+        refreshReplayDebugPanels();
+      },
+    });
+    app.setStatus?.(`Replay Mode (${recording.frameCount} frames, ${recording.durationSec.toFixed(2)}s) — Drag slider or use ←/→, Space, Esc`);
+    app._updateHeaderUI?.();
+    return true;
+  }
+
+  function toggleRecording() {
+    if (replayCtrl) {
+      return false;
+    }
+    if (!recorder.recording) {
+      recorder.start(pieScene, animSMByNodeId);
+      lastRecSecShown = -1;
+      app.setStatus?.('Recording animated objects... (Press F9 or Stop Rec to enter Replay)');
+      app._updateHeaderUI?.();
+      return true;
+    }
+    const recording = recorder.stop();
+    if (recording.frameCount === 0) {
+      app.setStatus?.('Recording stopped (0 frames captured)');
+      app._updateHeaderUI?.();
+      return false;
+    }
+    return enterReplay(recording);
+  }
+
   const debugHost = {
     app,
     animSM: playerAnimSM,
@@ -267,6 +348,22 @@ export async function createEditorPieSession(host) {
   function setAnimSMDebugEnabled(enabled) {
     if (!playerAnimSM) return false;
     const next = Boolean(enabled);
+    // 回放模式下只开关左右 Debug 面板，底部始终保留回放时间轴
+    if (replayCtrl) {
+      if (next) {
+        replayLeftCtrl = renderAnimSMLeftPanel(app.dom.leftPanelEl, debugHost);
+        replayRightCtrl = renderAnimSMRightPanel(app.dom.rightPanelEl, debugHost);
+        refreshReplayDebugPanels();
+        app.setStatus?.('Replay Mode: AnimSM debug panels synced to replay timeline.');
+      } else {
+        replayLeftCtrl = null;
+        replayRightCtrl = null;
+        sceneWorkspace?.refreshPanels?.();
+        app.setStatus?.('Replay Mode: Closed AnimSM debug panels.');
+      }
+      app._updateHeaderUI?.();
+      return Boolean(replayLeftCtrl || replayRightCtrl);
+    }
     if (next === animDebugActive) return animDebugActive;
     animDebugActive = next;
     playerAnimSM.debugEnabled = next;
@@ -294,12 +391,44 @@ export async function createEditorPieSession(host) {
     isAnimSMDebugActive() {
       return animDebugActive;
     },
+    isRecording() {
+      return recorder.recording;
+    },
+    getRecordingElapsedSec() {
+      return recorder.elapsedSec;
+    },
+    isReplaying() {
+      return Boolean(replayCtrl);
+    },
+    toggleRecording,
     setAnimSMDebugEnabled,
     toggleAnimSMDebug() {
       return setAnimSMDebugEnabled(!animDebugActive);
     },
     update(_timeSec, deltaSec, aspect) {
+      if (replayCtrl) {
+        const changed = replayCtrl.update(deltaSec);
+        app.cameraCtrl?.update?.(aspect, deltaSec);
+        if (changed) {
+          replayUiAccum += deltaSec;
+          if (replayUiAccum >= 0.03 || !replayCtrl.playing) {
+            replayUiAccum = 0;
+            replayPanelCtrl?.update?.();
+            refreshReplayDebugPanels();
+          }
+        }
+        return;
+      }
+
       framework.update(deltaSec, aspect);
+      if (recorder.recording) {
+        recorder.captureFrame(deltaSec);
+        const sec = Math.floor(recorder.elapsedSec);
+        if (sec !== lastRecSecShown) {
+          lastRecSecShown = sec;
+          app._updateHeaderUI?.();
+        }
+      }
       if (animDebugActive) {
         debugUiAccum += deltaSec;
         if (debugUiAccum >= 0.05) {
@@ -309,9 +438,18 @@ export async function createEditorPieSession(host) {
       }
     },
     getFrameView() {
+      if (replayCtrl && app.cameraCtrl) {
+        return { scene: pieScene, cameras: [app.cameraCtrl.camera] };
+      }
       return { scene: pieScene, cameras: [framework.camera] };
     },
     async dispose() {
+      const hadReplay = Boolean(replayCtrl);
+      recorder.clear();
+      stopReplay();
+      if (hadReplay) {
+        sceneWorkspace?.refreshPanels?.();
+      }
       if (animDebugActive) {
         setAnimSMDebugEnabled(false);
       }
