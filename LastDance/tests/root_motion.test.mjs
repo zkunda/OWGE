@@ -255,15 +255,16 @@ test('ResourceManager extracts FULL_3D root motion relative to frame0 and locks 
     track.rot[last * 4 + 3] * expectedRelRot[3]
   ) - 1.0) < 1e-4);
 
-  // GPU poseData for Hips (bone 1) is locked back to frame0 (0.1, 0.85, 0.2) and q0 across all frames
+  // GPU poseData for Hips (bone 1): stripped XZ is anchored to restPos.xz (0, 0) to prevent crossfade drift,
+  // while Y and rotation lock to frame0 (0.85, q0) across all frames
   const poseWrite = writes.find((w) => w.buffer === res.sharedClipPosesBuffer);
   assert.ok(poseWrite);
   const poseF32 = poseWrite.data;
   const poseFloats = LocalBonePoseSchema.f32Length;
   const lastHipsOff = (last * clip.alignedBoneCount + 1) * poseFloats;
-  assert.ok(Math.abs(poseF32[lastHipsOff + 0] - 0.1) < 1e-5);
+  assert.ok(Math.abs(poseF32[lastHipsOff + 0] - 0.0) < 1e-5);
   assert.ok(Math.abs(poseF32[lastHipsOff + 1] - 0.85) < 1e-5);
-  assert.ok(Math.abs(poseF32[lastHipsOff + 2] - 0.2) < 1e-5);
+  assert.ok(Math.abs(poseF32[lastHipsOff + 2] - 0.0) < 1e-5);
   assert.ok(Math.abs(poseF32[lastHipsOff + 5] - q0[1]) < 1e-5);
   assert.ok(Math.abs(poseF32[lastHipsOff + 7] - q0[3]) < 1e-5);
 });
@@ -566,4 +567,55 @@ test('bakeRootRotToChildren folds Root 180-deg flip into child bone and eliminat
     poseF32[h2Off + 7] * q180[3]
   );
   assert.ok(Math.abs(dot180 - 1) < 1e-4, `expected Hips frame2 rot ~ 180deg, dot=${dot180}`);
+});
+
+test('Stripped Root XZ locks to restPos.xz (0,0) when frame0 has non-zero offset (stop-to-wait drift fix)', () => {
+  const { gpu, writes } = createMockGPU();
+  const res = new ResourceManager(gpu);
+  res.init();
+  const skel = createMockSkeleton();
+
+  // Simulates Move_Run_Ed_FootL: Root starts at z=-0.100 and ends at z=0.000
+  const glbAnim = {
+    name: 'Move_Run_Ed_FootL',
+    duration: 0.4,
+    extras: {
+      rootMotion: { enabled: true, mode: 'FULL_3D', rootBone: 'Root', useGravity: true },
+    },
+    channels: [
+      {
+        targetNode: 0,
+        path: 'translation',
+        interpolation: 'LINEAR',
+        times: new Float32Array([0, 0.1, 0.4]),
+        values: new Float32Array([0, 0, -0.1, 0, 0, 0, 0, 0, 0]),
+      },
+    ],
+  };
+
+  writes.length = 0;
+  const clip = res.registerAnimationClip({
+    label: 'Move_Run_Ed_FootL',
+    skeleton: skel,
+    glbAnim,
+    sampleRate: 10,
+    loop: false,
+  });
+
+  // CPU rootMotionTrack still records relative delta (+0.1m) from frame0
+  const track = clip.rootMotionTrack;
+  assert.ok(track);
+  assert.ok(Math.abs(track.pos[0 * 3 + 2] - 0.0) < 1e-5);
+  assert.ok(Math.abs(track.pos[(track.frameCount - 1) * 3 + 2] - 0.1) < 1e-5);
+
+  // GPU poseData locks Root.xz to restPos (0, 0) on every frame so blending to Wait (0, 0) never drifts
+  const poseWrite = writes.find((w) => w.buffer === res.sharedClipPosesBuffer);
+  assert.ok(poseWrite);
+  const poseF32 = poseWrite.data;
+  const poseFloats = LocalBonePoseSchema.f32Length;
+  for (let f = 0; f < clip.frameCount; f++) {
+    const rOff = (f * clip.alignedBoneCount + 0) * poseFloats;
+    assert.ok(Math.abs(poseF32[rOff + 0]) < 1e-6, `f=${f} root x should be 0`);
+    assert.ok(Math.abs(poseF32[rOff + 2]) < 1e-6, `f=${f} root z should be 0`);
+  }
 });

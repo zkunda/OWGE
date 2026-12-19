@@ -797,8 +797,10 @@ export class AnimationResourceStore {
           rootPosTrack[f * 3 + 1] = resolvedMode === 'FULL_3D' ? (ry - basePosY) : 0;
           rootPosTrack[f * 3 + 2] = rz - basePosZ;
 
-          poseData[rootDst + 0] = basePosX;
-          poseData[rootDst + 2] = basePosZ;
+          // 水平 XZ 已剥离交给胶囊体驱动，GPU 姿态统一归位到 restPos.xz（胶囊体中心），
+          // 避免 frame0 带非零偏移（如 Move_Run_Ed_FootL 的 z=-0.1）在切入/过渡到 Wait 时产生前后漂移
+          poseData[rootDst + 0] = restPos[rootBoneIndex * 3 + 0];
+          poseData[rootDst + 2] = restPos[rootBoneIndex * 3 + 2];
 
           if (resolvedMode === 'FULL_3D') {
             const [rqx, rqy, rqz, rqw] = quatConjMul(baseRotX, baseRotY, baseRotZ, baseRotW, qx, qy, qz, qw);

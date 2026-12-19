@@ -145,7 +145,7 @@ SkeletonBoneMeta (112 Bytes, 0 padding):
      ```
    - **相对 `frame0` 的 Root Motion 剥离**：设第 0 帧目标根骨局部变换为 $(p_0, q_0)$：
      - CPU 轻轨 `clip.rootMotionTrack` 存储相对 `frame0` 的位移 $p_f - p_0$（`FULL_3D` 取全三轴，`XZ_ONLY`/`XZ_YAW` 取 `xz` 且 `y=0`）、相对旋转 $q_0^{-1} \cdot q_f$（第 0 帧恒为 `(0,0,0)` 与单位四元数 `(0,0,0,1)`），以及烘焙期预计算的 **参考水平步速** `refSpeed = hypot(endX, endZ) / duration`（`1.0x` 播速下的局部根骨水平速率，供 Locomotion 播放倍率匹配使用）；
-     - GPU 帧表里将该根骨被剥离的自由度锁回 **`frame0` 的 $(p_0, q_0)$**（`XZ_ONLY` 锁回 `p0.xz`；`XZ_YAW` 额外按 Swing-Twist 剥离相对 `q0` 的 Yaw 旋转；`FULL_3D` 锁回完整 `p0` 与 `q0`），保证无论根骨是原点 `Root` 还是带高度/倾角的 `Hips`，第 0 帧姿态与原动画 100% 一致、绝不陷地；
+     - GPU 帧表里将被剥离的水平 `XZ` 统一锁回 **`restPos.xz`**（对 `Root` 即胶囊体原点 `(0, 0)`，消除如 `Move_Run_Ed_FootL` 等 `frame0` 带非零水平偏移在过渡到 `Wait` 时产生的前后漂移）；`XZ_YAW` 额外按 Swing-Twist 剥离相对 `q0` 的 Yaw 旋转；`FULL_3D` 额外将 `Y` 与旋转锁回 `frame0` 的 `(p0.y, q0)`，保证根骨为 `Hips` 时第 0 帧高度不陷地；
      - 若开启 **`bakeRootRotToChildren: true`**（仅 `XZ_ONLY` / `NONE`）：在烘焙 `poseData` 上传显存前，逐帧取 $\Delta R = q_0^{-1} \cdot q_f$，将 `rootBone` 的烘焙旋转锁回 $q_0$，并对其所有直接子骨骼 $c$ 执行 $\text{pos}'_c = \Delta R \cdot \text{pos}_c$、$\text{rot}'_c = \Delta R \cdot \text{rot}_c$。每帧合成世界姿态与 `rootMotionTrack` 位移 100% 不变，适用于 `Brake_180` 等在极短帧数内翻转 `Root` 并由 `Skl_Root` 反向抵消的动画（退出切回常规循环动作时需配合 `duration: 0` 硬切 + 翻转实体 `facingYaw`）。
 
 ---
