@@ -110,7 +110,31 @@ function discoverProjects() {
   return list;
 }
 
+function getEditorConfigPath() {
+  return path.join(app.getPath('userData'), 'editor-settings.json');
+}
+
+function readEditorConfig() {
+  try {
+    const p = getEditorConfigPath();
+    if (!fs.existsSync(p)) return {};
+    return JSON.parse(fs.readFileSync(p, 'utf8')) || {};
+  } catch (err) {
+    console.warn('[EditorConfig] Failed to read editor-settings.json:', err.message);
+    return {};
+  }
+}
+
+function writeEditorConfig(patch) {
+  const cfg = { ...readEditorConfig(), ...patch };
+  const p = getEditorConfigPath();
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+  return cfg;
+}
+
 function resolveInitialProject() {
+  // 1. CLI 参数优先级最高
   for (let i = 0; i < process.argv.length; i++) {
     const arg = process.argv[i];
     if (arg.startsWith('--assets-dir=')) {
@@ -131,12 +155,21 @@ function resolveInitialProject() {
       if (match) return { id: match.id, assetsDir: path.resolve(match.assetsDir) };
     }
   }
+  // 2. 读取本地持久化的默认启动项目配置
+  const cfg = readEditorConfig();
+  if (typeof cfg.defaultProjectId === 'string' && cfg.defaultProjectId) {
+    const match = discoverProjects().find((p) => p.id === cfg.defaultProjectId && p.hasAssets);
+    if (match) return { id: match.id, assetsDir: path.resolve(match.assetsDir) };
+  }
+  if (typeof cfg.defaultAssetsDir === 'string' && cfg.defaultAssetsDir && fs.existsSync(cfg.defaultAssetsDir)) {
+    return { id: null, assetsDir: path.resolve(cfg.defaultAssetsDir) };
+  }
+  // 3. 回退到引擎内置演示项目
   return { id: 'LastDance', assetsDir: path.resolve(__dirname, 'LastDance', 'assets') };
 }
 
-const initialProject = resolveInitialProject();
-let lastDanceAssetsRoot = initialProject.assetsDir;
-let activeProjectId = initialProject.id;
+let lastDanceAssetsRoot = path.resolve(__dirname, 'LastDance', 'assets');
+let activeProjectId = 'LastDance';
 
 function getActiveProjectDescriptor() {
   const projects = discoverProjects();
@@ -347,6 +380,10 @@ function buildEditorApplicationMenu() {
 }
 
 app.whenReady().then(() => {
+    const initialProject = resolveInitialProject();
+    lastDanceAssetsRoot = initialProject.assetsDir;
+    activeProjectId = initialProject.id;
+
     if (isLastDance && !isLastDanceEditor) {
       Menu.setApplicationMenu(null);
     } else {
@@ -487,6 +524,35 @@ app.whenReady().then(() => {
       return getActiveProjectDescriptor();
     });
 
+    ipcMain.handle('projects:getDefault', async () => {
+      const cfg = readEditorConfig();
+      return {
+        defaultProjectId: cfg.defaultProjectId || null,
+        defaultAssetsDir: cfg.defaultAssetsDir || null,
+      };
+    });
+
+    ipcMain.handle('projects:setDefault', async (_event, target) => {
+      if (!target) {
+        writeEditorConfig({ defaultProjectId: null, defaultAssetsDir: null });
+        return { defaultProjectId: null, defaultAssetsDir: null };
+      }
+      if (typeof target === 'object' && typeof target.id === 'string' && target.id && !target.id.startsWith('custom:')) {
+        writeEditorConfig({ defaultProjectId: target.id, defaultAssetsDir: null });
+        return { defaultProjectId: target.id, defaultAssetsDir: null };
+      }
+      if (typeof target === 'object' && typeof target.assetsDir === 'string' && target.assetsDir.trim()) {
+        const dir = path.resolve(target.assetsDir.trim());
+        writeEditorConfig({ defaultProjectId: null, defaultAssetsDir: dir });
+        return { defaultProjectId: null, defaultAssetsDir: dir.replaceAll('\\', '/') };
+      }
+      if (typeof target === 'string' && target.trim()) {
+        writeEditorConfig({ defaultProjectId: target.trim(), defaultAssetsDir: null });
+        return { defaultProjectId: target.trim(), defaultAssetsDir: null };
+      }
+      return readEditorConfig();
+    });
+
     ipcMain.handle('projects:setActive', async (_event, target) => {
       let nextRoot = null;
       let nextId = null;
@@ -519,6 +585,14 @@ app.whenReady().then(() => {
 
       lastDanceAssetsRoot = nextRoot;
       activeProjectId = nextId;
+      const shouldPersist = !(target && typeof target === 'object' && target.setAsDefault === false);
+      if (shouldPersist) {
+        if (nextId) {
+          writeEditorConfig({ defaultProjectId: nextId, defaultAssetsDir: null });
+        } else {
+          writeEditorConfig({ defaultProjectId: null, defaultAssetsDir: nextRoot });
+        }
+      }
       const active = getActiveProjectDescriptor();
 
       const targetWin = BrowserWindow.getFocusedWindow() || mainWin;

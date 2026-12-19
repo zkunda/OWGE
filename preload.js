@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   stopBattleServer: () => ipcRenderer.invoke('battleServer:stop'),
   listProjects: () => ipcRenderer.invoke('projects:list'),
   getActiveProject: () => ipcRenderer.invoke('projects:getActive'),
+  getDefaultProject: () => ipcRenderer.invoke('projects:getDefault'),
+  setDefaultProject: (target) => ipcRenderer.invoke('projects:setDefault', target),
   setActiveProject: (target) => ipcRenderer.invoke('projects:setActive', target),
 });
 

@@ -16,10 +16,12 @@ export class ProjectPickerModal {
     this.isOpen = false;
     this.projects = [];
     this.activeProject = null;
+    this.defaultProjectId = null;
     this.selectedId = null;
     this._backdropEl = null;
     this._listEl = null;
     this._openBtn = null;
+    this._defaultBtn = null;
     this._onKeyDown = null;
   }
 
@@ -67,6 +69,7 @@ export class ProjectPickerModal {
     this._backdropEl = null;
     this._listEl = null;
     this._openBtn = null;
+    this._defaultBtn = null;
 
     if (this.app.cameraCtrl && !this.app.pieSession && !this.app.settingsModal?.isOpen) {
       this.app.cameraCtrl.enabled = true;
@@ -79,12 +82,16 @@ export class ProjectPickerModal {
     this._listEl.appendChild(el('div', { className: 'ed-project-empty', text: 'Scanning projects...' }));
 
     try {
-      const [projects, active] = await Promise.all([
+      const [projects, active, defCfg] = await Promise.all([
         window.electronAPI.listProjects(),
         window.electronAPI.getActiveProject(),
+        typeof window.electronAPI.getDefaultProject === 'function'
+          ? window.electronAPI.getDefaultProject()
+          : Promise.resolve({ defaultProjectId: null }),
       ]);
       this.projects = Array.isArray(projects) ? projects : [];
       this.activeProject = active || null;
+      this.defaultProjectId = defCfg?.defaultProjectId || null;
       this.selectedId = this.selectedId || active?.id || this.projects[0]?.id || null;
       this._renderList();
     } catch (err) {
@@ -96,6 +103,7 @@ export class ProjectPickerModal {
   _buildDOM() {
     const closeBtn = createButton('Close', () => this.close());
     const openFolderBtn = createButton('Open Folder...', () => this._openCustomFolder());
+    this._defaultBtn = createButton('Set as Default', () => this._setSelectedAsDefault());
     this._openBtn = createButton('Open Project', () => this._confirmSelection(), { variant: 'primary' });
     this._listEl = el('div', { className: 'ed-project-list' });
 
@@ -109,6 +117,7 @@ export class ProjectPickerModal {
         el('div', { className: 'ed-project-footer' },
           openFolderBtn,
           el('div', { className: 'ed-project-footer-right' },
+            this._defaultBtn,
             createButton('Cancel', () => this.close()),
             this._openBtn
           )
@@ -135,12 +144,17 @@ export class ProjectPickerModal {
 
     for (const proj of this.projects) {
       const isCurrent = this.activeProject && this.activeProject.id === proj.id;
+      const isDefault = this.defaultProjectId === proj.id;
       const isSelected = this.selectedId === proj.id;
       const sceneText = proj.defaultScene
         ? `Default Scene: ${proj.defaultScene}`
         : proj.hasAssets
         ? 'No default scene (*.scene.json not found)'
         : 'Assets folder missing';
+
+      const badges = [];
+      if (isDefault) badges.push(el('span', { className: 'ed-project-badge ed-project-badge-default', text: 'Default' }));
+      if (isCurrent) badges.push(el('span', { className: 'ed-project-badge', text: 'Current' }));
 
       const card = el('div', {
         className: `ed-project-card${isSelected ? ' is-selected' : ''}${isCurrent ? ' is-current' : ''}${!proj.hasAssets ? ' is-disabled' : ''}`,
@@ -156,7 +170,7 @@ export class ProjectPickerModal {
       },
         el('div', { className: 'ed-project-card-head' },
           el('span', { className: 'ed-project-name', text: proj.name }),
-          isCurrent ? el('span', { className: 'ed-project-badge', text: 'Current' }) : null
+          el('span', { className: 'ed-project-badges' }, ...badges)
         ),
         el('div', { className: 'ed-project-meta', text: proj.assetsDir }),
         el('div', { className: 'ed-project-meta ed-project-scene', text: sceneText })
@@ -167,6 +181,24 @@ export class ProjectPickerModal {
     const sel = this.projects.find((p) => p.id === this.selectedId);
     if (this._openBtn) {
       this._openBtn.disabled = !sel || !sel.hasAssets;
+    }
+    if (this._defaultBtn) {
+      this._defaultBtn.disabled = !sel || !sel.hasAssets || sel.id === this.defaultProjectId;
+      this._defaultBtn.textContent = sel && sel.id === this.defaultProjectId ? 'Is Default' : 'Set as Default';
+    }
+  }
+
+  async _setSelectedAsDefault() {
+    const sel = this.projects.find((p) => p.id === this.selectedId);
+    if (!sel || !sel.hasAssets || typeof window.electronAPI?.setDefaultProject !== 'function') return;
+    try {
+      const res = await window.electronAPI.setDefaultProject({ id: sel.id });
+      this.defaultProjectId = res?.defaultProjectId || sel.id;
+      this.app.setStatus(`Default startup project set to "${sel.name}".`);
+      this._renderList();
+    } catch (err) {
+      this.app.setStatus(`Failed to set default project: ${err.message}`);
+      console.error(err);
     }
   }
 
