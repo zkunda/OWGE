@@ -133,10 +133,23 @@ export class SceneWorkspace {
     const startupScene = typeof window !== 'undefined'
       ? new URLSearchParams(window.location.search || '').get('scene')
       : null;
+    const activeProject = this.app.activeProject || null;
 
     if (startupScene === 'net_arena') {
       await this.loadNetArenaScene();
-    } else {
+    } else if (activeProject?.defaultScene && resources.vfs.exists(activeProject.defaultScene)) {
+      try {
+        this.app.setStatus(`Loading default scene ${activeProject.defaultScene}...`);
+        const text = await resources.vfs.readText(activeProject.defaultScene);
+        const doc = JSON.parse(text);
+        this.sceneVfsPath = activeProject.defaultScene;
+        await this.loadSceneDoc(doc);
+        this.app.setStatus(`Loaded ${activeProject.name} — ${activeProject.defaultScene}`);
+      } catch (err) {
+        console.warn('[SceneWorkspace] Failed to auto-load project default scene:', err);
+        this.app.setStatus(`Failed to load ${activeProject.defaultScene}: ${err.message}`);
+      }
+    } else if (!activeProject || activeProject.isBuiltin) {
       // 参照台阶（方便原地编辑 Root Motion 时直接参照真实高度）
       this.addBox({ name: 'Ref_Step_0.3m', pos: [2.8, 0.15, 0], scale: [1.2, 0.3, 2.6] });
       this.addBox({ name: 'Ref_Step_0.6m', pos: [4.0, 0.30, 0], scale: [1.2, 0.6, 2.6] });
@@ -159,6 +172,8 @@ export class SceneWorkspace {
           console.warn('[SceneWorkspace] Failed to auto-load default GLB:', err);
         }
       }
+    } else {
+      this.app.setStatus(`Project "${activeProject.name}" loaded (no default scene found)`);
     }
 
     this.gizmos = new ViewportGizmos(gpu, this.scene);

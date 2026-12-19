@@ -17,6 +17,7 @@ import { DeferredRenderer } from '../../src/render/DeferredRenderer.js';
 import { OrbitCameraController } from './OrbitCameraController.js';
 import { KeybindingManager } from './Keybindings.js';
 import { SettingsModal } from './SettingsModal.js';
+import { ProjectPickerModal } from './ProjectPickerModal.js';
 
 export class EditorApp {
   /**
@@ -77,10 +78,28 @@ export class EditorApp {
     this._statusNodes = null;
     this.keybindings = new KeybindingManager();
     this.settingsModal = new SettingsModal(this);
+    this.projectPickerModal = new ProjectPickerModal(this);
+    this.activeProject = null;
   }
 
   openSettings() {
     this.settingsModal.open();
+  }
+
+  openProjectPicker() {
+    this.projectPickerModal.open();
+  }
+
+  _updateProjectButton() {
+    const btn = this.dom.projectBtnEl;
+    if (!btn) return;
+    if (!ProjectPickerModal.isSupported()) {
+      btn.classList.add('ed-hidden');
+      return;
+    }
+    const label = this.activeProject?.name || 'Project';
+    btn.textContent = `Project: ${label} ▾`;
+    btn.classList.remove('ed-hidden');
   }
 
   async init() {
@@ -98,6 +117,14 @@ export class EditorApp {
     this.resources.init();
 
     const localFS = await this.resources.mountElectronLocalFS();
+    if (localFS && typeof window !== 'undefined' && typeof window.electronAPI?.getActiveProject === 'function') {
+      try {
+        this.activeProject = await window.electronAPI.getActiveProject();
+      } catch (err) {
+        console.warn('[EditorApp] Failed to read active project:', err.message);
+      }
+    }
+    this._updateProjectButton();
     if (!localFS && typeof window !== 'undefined' && /^https?:$/i.test(window.location?.protocol || '')) {
       try {
         await this.resources.mountWebAssets();

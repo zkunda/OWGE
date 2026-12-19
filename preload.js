@@ -24,6 +24,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
   },
   startBattleServer: (options) => ipcRenderer.invoke('battleServer:start', options),
   stopBattleServer: () => ipcRenderer.invoke('battleServer:stop'),
+  listProjects: () => ipcRenderer.invoke('projects:list'),
+  getActiveProject: () => ipcRenderer.invoke('projects:getActive'),
+  setActiveProject: (target) => ipcRenderer.invoke('projects:setActive', target),
 });
 
 contextBridge.exposeInMainWorld('lastdanceFS', {

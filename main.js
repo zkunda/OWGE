@@ -17,20 +17,145 @@ const startupSceneArg = (() => {
   return null;
 })();
 
-function resolveAssetsRootArg() {
+function findSceneFiles(dirPath, relPrefix = '', results = []) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return results;
+  }
+  for (const entry of entries) {
+    if (entry.name === '.git' || entry.name === '.DS_Store') continue;
+    const full = path.join(dirPath, entry.name);
+    const logical = `${relPrefix}/${entry.name}`;
+    if (entry.isDirectory()) {
+      findSceneFiles(full, logical, results);
+    } else if (entry.isFile() && entry.name.endsWith('.scene.json')) {
+      results.push(logical);
+    }
+  }
+  return results.sort();
+}
+
+function readProjectJson(projectDir) {
+  const cfgPath = path.join(projectDir, 'project.json');
+  if (!fs.existsSync(cfgPath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  } catch (err) {
+    console.warn(`[Projects] Failed to parse ${cfgPath}:`, err.message);
+    return null;
+  }
+}
+
+function buildProjectEntry({ id, name, projectDir, assetsDir, isBuiltin = false }) {
+  const hasAssets = fs.existsSync(assetsDir);
+  const cfg = readProjectJson(projectDir);
+  const scenes = hasAssets ? findSceneFiles(assetsDir) : [];
+  let defaultScene = null;
+  if (typeof cfg?.defaultScene === 'string' && cfg.defaultScene.trim()) {
+    const raw = cfg.defaultScene.replaceAll('\\', '/').trim();
+    defaultScene = raw.startsWith('/') ? raw : `/${raw}`;
+  } else if (scenes.length > 0) {
+    const preferred = scenes.find((s) => /(^|\/)(default|main)\.scene\.json$/i.test(s));
+    defaultScene = preferred || scenes[0];
+  }
+  return {
+    id,
+    name: (typeof cfg?.name === 'string' && cfg.name.trim()) ? cfg.name.trim() : name,
+    projectDir: projectDir.replaceAll('\\', '/'),
+    assetsDir: assetsDir.replaceAll('\\', '/'),
+    hasAssets,
+    isBuiltin,
+    scenes,
+    defaultScene,
+  };
+}
+
+function discoverProjects() {
+  const list = [];
+  const builtinDir = path.resolve(__dirname, 'LastDance');
+  const builtinAssets = path.resolve(builtinDir, 'assets');
+  list.push(buildProjectEntry({
+    id: 'LastDance',
+    name: 'LastDance (Engine Demo)',
+    projectDir: builtinDir,
+    assetsDir: builtinAssets,
+    isBuiltin: true,
+  }));
+
+  const projectsRoot = path.resolve(__dirname, 'projects');
+  if (fs.existsSync(projectsRoot)) {
+    const entries = fs.readdirSync(projectsRoot, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const projDir = path.join(projectsRoot, entry.name);
+      const upperAssets = path.join(projDir, 'Assets');
+      const lowerAssets = path.join(projDir, 'assets');
+      const assetsDir = fs.existsSync(upperAssets)
+        ? upperAssets
+        : fs.existsSync(lowerAssets)
+        ? lowerAssets
+        : upperAssets;
+      list.push(buildProjectEntry({
+        id: entry.name,
+        name: entry.name,
+        projectDir: projDir,
+        assetsDir,
+        isBuiltin: false,
+      }));
+    }
+  }
+  return list;
+}
+
+function resolveInitialProject() {
   for (let i = 0; i < process.argv.length; i++) {
     const arg = process.argv[i];
     if (arg.startsWith('--assets-dir=')) {
-      return path.resolve(arg.slice('--assets-dir='.length));
+      const dir = path.resolve(arg.slice('--assets-dir='.length));
+      return { id: null, assetsDir: dir };
     }
     if (arg === '--assets-dir' && process.argv[i + 1]) {
-      return path.resolve(process.argv[i + 1]);
+      return { id: null, assetsDir: path.resolve(process.argv[i + 1]) };
+    }
+    if (arg.startsWith('--project=')) {
+      const pName = arg.slice('--project='.length);
+      const match = discoverProjects().find((p) => p.id === pName);
+      if (match) return { id: match.id, assetsDir: path.resolve(match.assetsDir) };
+    }
+    if (arg === '--project' && process.argv[i + 1]) {
+      const pName = process.argv[i + 1];
+      const match = discoverProjects().find((p) => p.id === pName);
+      if (match) return { id: match.id, assetsDir: path.resolve(match.assetsDir) };
     }
   }
-  return path.resolve(__dirname, 'LastDance', 'assets');
+  return { id: 'LastDance', assetsDir: path.resolve(__dirname, 'LastDance', 'assets') };
 }
 
-const lastDanceAssetsRoot = resolveAssetsRootArg();
+const initialProject = resolveInitialProject();
+let lastDanceAssetsRoot = initialProject.assetsDir;
+let activeProjectId = initialProject.id;
+
+function getActiveProjectDescriptor() {
+  const projects = discoverProjects();
+  const normRoot = lastDanceAssetsRoot.replaceAll('\\', '/');
+  const cmpRoot = process.platform === 'win32' ? normRoot.toLowerCase() : normRoot;
+  const matched = projects.find((p) => {
+    const cmp = process.platform === 'win32' ? p.assetsDir.toLowerCase() : p.assetsDir;
+    return cmp === cmpRoot || (activeProjectId && p.id === activeProjectId);
+  });
+  if (matched) return matched;
+  const folderName = path.basename(lastDanceAssetsRoot);
+  return buildProjectEntry({
+    id: `custom:${normRoot}`,
+    name: folderName || 'Custom Project',
+    projectDir: path.dirname(lastDanceAssetsRoot),
+    assetsDir: lastDanceAssetsRoot,
+    isBuiltin: false,
+  });
+}
 
 function resolveSafeVfsPath(logicalPath) {
   if (typeof logicalPath !== 'string' || logicalPath.includes('\0')) {
@@ -187,6 +312,8 @@ function buildEditorApplicationMenu() {
     {
       label: 'File',
       submenu: [
+        { label: 'Switch Project...', accelerator: 'CmdOrCtrl+Shift+O', click: () => sendAction('switch-project') },
+        { type: 'separator' },
         { label: 'Open Scene...', accelerator: 'CmdOrCtrl+O', click: () => sendAction('open-scene') },
         { label: 'Save Scene', accelerator: 'CmdOrCtrl+S', click: () => sendAction('save-scene') },
         { label: 'Save Scene As...', accelerator: 'CmdOrCtrl+Shift+S', click: () => sendAction('save-scene-as') },
@@ -349,6 +476,57 @@ app.whenReady().then(() => {
       } finally {
         await fh.close();
       }
+    });
+
+    // 项目发现与切换 IPC
+    ipcMain.handle('projects:list', async () => {
+      return discoverProjects();
+    });
+
+    ipcMain.handle('projects:getActive', async () => {
+      return getActiveProjectDescriptor();
+    });
+
+    ipcMain.handle('projects:setActive', async (_event, target) => {
+      let nextRoot = null;
+      let nextId = null;
+      if (target && typeof target === 'object') {
+        if (typeof target.id === 'string' && target.id) {
+          const match = discoverProjects().find((p) => p.id === target.id);
+          if (match) {
+            nextId = match.id;
+            nextRoot = path.resolve(match.assetsDir);
+          }
+        }
+        if (!nextRoot && typeof target.assetsDir === 'string' && target.assetsDir.trim()) {
+          nextRoot = path.resolve(target.assetsDir.trim());
+          nextId = null;
+        }
+      } else if (typeof target === 'string' && target.trim()) {
+        const match = discoverProjects().find((p) => p.id === target.trim());
+        if (match) {
+          nextId = match.id;
+          nextRoot = path.resolve(match.assetsDir);
+        } else {
+          nextRoot = path.resolve(target.trim());
+          nextId = null;
+        }
+      }
+
+      if (!nextRoot || !fs.existsSync(nextRoot)) {
+        throw new Error(`Project assets directory does not exist: ${nextRoot || String(target)}`);
+      }
+
+      lastDanceAssetsRoot = nextRoot;
+      activeProjectId = nextId;
+      const active = getActiveProjectDescriptor();
+
+      const targetWin = BrowserWindow.getFocusedWindow() || mainWin;
+      if (targetWin && !targetWin.isDestroyed()) {
+        const query = active.isBuiltin ? {} : { project: active.id };
+        await targetWin.loadFile('./LastDance/Editor/index.html', { query });
+      }
+      return active;
     });
 
     // 按需启停本地 Battle Server（供 Editor PIE Net Client 模式使用）
