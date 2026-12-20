@@ -20,6 +20,8 @@ const ICON_PATHS = {
   clips: '<path d="M2 13.3H14" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity="0.4"/><path d="M2.4 11.4Q5.72 1.37 9.97 5.65" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-dasharray="1.5 1.5" opacity="0.58"/><circle cx="3.67" cy="8.12" r="0.95" fill="currentColor" opacity="0.38"/><circle cx="6.63" cy="4.55" r="1.35" fill="currentColor" opacity="0.68"/><circle cx="11.5" cy="7.6" r="2.45" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="1.3"/>',
   // Skeleton：骨骼图标（45° 对角双髁骨节轮廓，呼应动画编辑器行业通用造型）
   skeleton: '<g transform="rotate(-45 8 8)"><path d="M4.76 6.95A1.6 1.6 0 1 0 2.62 7.75Q2.9 8 2.62 8.25A1.6 1.6 0 1 0 4.76 9.05L11.24 9.05A1.6 1.6 0 1 0 13.38 8.25Q13.1 8 13.38 7.75A1.6 1.6 0 1 0 11.24 6.95Z" fill="currentColor" fill-opacity="0.16" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></g>',
+  // Mesh：三角网格立方体图标（分面填充 + 三角剖分对角线，区分于普通 Object 立方体）
+  mesh: '<path d="M8 2L13.2 5L8 8L2.8 5Z" fill="currentColor" fill-opacity="0.22"/><path d="M2.8 5L8 8V14L2.8 11Z" fill="currentColor" fill-opacity="0.1"/><path d="M8 2L13.2 5V11L8 14L2.8 11V5Z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/><path d="M8 8V14M8 8L13.2 5M8 8L2.8 5" fill="none" stroke="currentColor" stroke-width="1.05" stroke-linejoin="round"/><path d="M2.8 5H13.2M2.8 11L8 8L13.2 11" fill="none" stroke="currentColor" stroke-width="0.85" stroke-linecap="round" opacity="0.58"/>',
 };
 
 /**

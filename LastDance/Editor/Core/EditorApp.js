@@ -63,7 +63,10 @@ export class EditorApp {
     this.fpsFrames = 0;
     this.lastFpsTime = this.startTime;
     this.currentFps = 0;
-    this._statusMessage = 'Ready';
+    this.maxLogs = 8;
+    this.logs = [];
+    this._logPanelEl = null;
+    this._unsavedDialogOpen = false;
     this._cpuUpdateAccumMs = 0;
     this._cpuRenderAccumMs = 0;
     this._cpuFrames = 0;
@@ -152,8 +155,57 @@ export class EditorApp {
   }
 
   setStatus(msg) {
-    this._statusMessage = msg;
-    this._renderStatus();
+    this.log(msg, 'info');
+  }
+
+  log(msg, level = 'info') {
+    const text = String(msg ?? '').trim();
+    if (!text) return;
+    const d = new Date();
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    this.logs.push({ time: `${hh}:${mm}:${ss}`, level, message: text });
+    while (this.logs.length > this.maxLogs) {
+      this.logs.shift();
+    }
+    this._renderLogPanel();
+  }
+
+  _ensureLogPanel() {
+    if (this._logPanelEl || typeof document === 'undefined') return this._logPanelEl;
+    const stage = this.dom.canvas?.parentElement || this.dom.statusEl?.parentElement;
+    if (!stage) return null;
+    const panel = document.createElement('div');
+    panel.className = 'ed-log-panel ed-hidden';
+    stage.appendChild(panel);
+    this._logPanelEl = panel;
+    return panel;
+  }
+
+  _renderLogPanel() {
+    const panel = this._ensureLogPanel();
+    if (!panel) return;
+    if (this.logs.length === 0) {
+      panel.classList.add('ed-hidden');
+      panel.textContent = '';
+      return;
+    }
+    panel.classList.remove('ed-hidden');
+    panel.textContent = '';
+    for (let i = 0; i < this.logs.length; i++) {
+      const entry = this.logs[i];
+      const row = document.createElement('div');
+      row.className = `ed-log-row is-${entry.level}`;
+      const timeEl = document.createElement('span');
+      timeEl.className = 'ed-log-time';
+      timeEl.textContent = entry.time;
+      const msgEl = document.createElement('span');
+      msgEl.className = 'ed-log-msg';
+      msgEl.textContent = entry.message;
+      row.append(timeEl, msgEl);
+      panel.appendChild(row);
+    }
   }
 
   _ensureStatusNodes() {
@@ -163,9 +215,6 @@ export class EditorApp {
 
     const mainRow = document.createElement('div');
     mainRow.className = 'ed-status-row';
-
-    const msgEl = document.createElement('span');
-    msgEl.className = 'ed-status-msg';
 
     const fpsEl = document.createElement('span');
     fpsEl.className = 'ed-status-metric';
@@ -183,13 +232,13 @@ export class EditorApp {
       return s;
     };
 
-    mainRow.append(msgEl, sep(), fpsEl, sep(), cpuEl, sep(), gpuEl);
+    mainRow.append(fpsEl, sep(), cpuEl, sep(), gpuEl);
 
     const subRow = document.createElement('div');
     subRow.className = 'ed-status-sub ed-hidden';
 
     el.append(mainRow, subRow);
-    this._statusNodes = { msgEl, fpsEl, cpuEl, gpuEl, subRow };
+    this._statusNodes = { fpsEl, cpuEl, gpuEl, subRow };
     return this._statusNodes;
   }
 
@@ -238,7 +287,6 @@ export class EditorApp {
     const nodes = this._ensureStatusNodes();
     if (!nodes) return;
     const p = this._perfSummary;
-    nodes.msgEl.textContent = this._statusMessage;
     nodes.fpsEl.textContent = `${this.currentFps} FPS`;
     nodes.cpuEl.textContent = `CPU ${p.cpuTotal.toFixed(2)}ms (Upd ${p.cpuUpdate.toFixed(2)} · Enc ${p.cpuRender.toFixed(2)})`;
     this._applyPerfTone(nodes.cpuEl, p.cpuTotal);
@@ -285,7 +333,8 @@ export class EditorApp {
       throw new Error(`[EditorApp] ResourceEditor "${editorId}" not registered.`);
     }
     if (this.activeResourceEditor && this.activeResourceEditor !== editor) {
-      await this.activeResourceEditor.exit();
+      const closed = await this.closeResourceEditor();
+      if (closed === false) return false;
     }
 
     this.activeResourceEditor = editor;
@@ -294,22 +343,116 @@ export class EditorApp {
       ...context,
     });
     this._updateHeaderUI();
+    return true;
+  }
+
+  _confirmUnsavedExit(editor) {
+    if (typeof document === 'undefined') return Promise.resolve('discard');
+    if (this._unsavedDialogOpen) return Promise.resolve('cancel');
+    this._unsavedDialogOpen = true;
+    const files = editor.getPendingSaveFiles?.() || [];
+
+    return new Promise((resolve) => {
+      const backdrop = document.createElement('div');
+      backdrop.className = 'ed-modal-backdrop';
+
+      const modal = document.createElement('div');
+      modal.className = 'ed-modal ed-unsaved-modal';
+
+      const header = document.createElement('div');
+      header.className = 'ed-modal-header';
+      const title = document.createElement('div');
+      title.className = 'ed-modal-title';
+      title.textContent = 'Unsaved Changes';
+      header.appendChild(title);
+
+      const body = document.createElement('div');
+      body.className = 'ed-unsaved-body';
+      const desc = document.createElement('div');
+      desc.className = 'ed-hint';
+      desc.textContent = files.length > 0
+        ? '退出前是否保存以下修改过的文件？'
+        : '当前编辑有未保存修改，退出前是否保存？';
+      body.appendChild(desc);
+
+      if (files.length > 0) {
+        const list = document.createElement('div');
+        list.className = 'ed-unsaved-list';
+        for (const f of files) {
+          const item = document.createElement('div');
+          item.className = 'ed-unsaved-file';
+          item.textContent = f;
+          list.appendChild(item);
+        }
+        body.appendChild(list);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'ed-modal-actions';
+
+      const finish = (choice) => {
+        window.removeEventListener('keydown', onKey);
+        backdrop.remove();
+        this._unsavedDialogOpen = false;
+        resolve(choice);
+      };
+
+      const onKey = (e) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          finish('cancel');
+        }
+      };
+
+      const mkBtn = (text, cls, choice) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = `ed-btn ${cls}`;
+        b.textContent = text;
+        b.addEventListener('click', () => finish(choice));
+        return b;
+      };
+
+      actions.append(
+        mkBtn('Cancel', '', 'cancel'),
+        mkBtn('Discard', 'ed-btn-danger', 'discard'),
+        mkBtn('Save & Exit', 'ed-btn-primary', 'save')
+      );
+
+      modal.append(header, body, actions);
+      backdrop.appendChild(modal);
+      backdrop.addEventListener('click', (e) => {
+        if (e.target === backdrop) finish('cancel');
+      });
+      window.addEventListener('keydown', onKey);
+      document.body.appendChild(backdrop);
+    });
   }
 
   async closeResourceEditor() {
-    if (!this.activeResourceEditor) return;
+    if (!this.activeResourceEditor) return true;
     const ed = this.activeResourceEditor;
+    if (ed.dirty) {
+      const choice = await this._confirmUnsavedExit(ed);
+      if (choice === 'cancel') return false;
+      if (choice === 'save') {
+        await ed.save({ overwriteVfs: true });
+        if (ed.dirty) return false;
+      }
+    }
     this.activeResourceEditor = null;
     await ed.exit();
     this.dom.bottomPanelEl.innerHTML = '';
     this.dom.bottomPanelEl.classList.add('ed-hidden');
     this.sceneWorkspace?.refreshPanels();
     this._updateHeaderUI();
+    return true;
   }
 
   async saveActiveResource() {
     if (!this.activeResourceEditor) return;
-    await this.activeResourceEditor.save();
+    await this.activeResourceEditor.save({ overwriteVfs: true });
     this._updateHeaderUI();
   }
 
@@ -441,7 +584,7 @@ export class EditorApp {
     this.dom.saveResourceBtnEl?.addEventListener('click', () => this.saveActiveResource());
 
     this._onKeyDown = (e) => {
-      if (this.settingsModal?.isOpen) return;
+      if (this.settingsModal?.isOpen || this._unsavedDialogOpen) return;
 
       const active = document.activeElement;
       const isTyping = active && (
@@ -746,6 +889,8 @@ export class EditorApp {
     if (typeof document !== 'undefined') {
       document.body?.classList?.remove('ed-is-resizing');
     }
+    this._logPanelEl?.remove();
+    this._logPanelEl = null;
     if (this.pieSession) await this.stopPlay();
     if (this.activeResourceEditor) await this.closeResourceEditor();
     this.sceneWorkspace?.dispose();

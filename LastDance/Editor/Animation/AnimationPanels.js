@@ -8,6 +8,7 @@ import {
   createFieldRow,
   createCheckbox,
   createSelect,
+  createNumberInput,
   createButton,
   VirtualList,
 } from '../Core/UIKit.js';
@@ -110,6 +111,138 @@ export function flattenSkeletonTree(skeleton, { collapsed = null, query = '' } =
   }
 
   return out;
+}
+
+/**
+ * 为骨架每根骨骼构建完整父子链路径（如 `Root/Spine/Head`），带防环保护。
+ * @param {object | null | undefined} skeleton
+ * @returns {string[]}
+ */
+export function buildBonePathList(skeleton) {
+  const boneCount = skeleton?.boneCount ?? skeleton?.parentIndices?.length ?? skeleton?.jointNames?.length ?? 0;
+  if (boneCount <= 0) return [];
+  const parents = skeleton.parentIndices || null;
+  const names = skeleton.jointNames || null;
+  const getName = (i) => {
+    const n = names?.[i];
+    return (typeof n === 'string' && n.length > 0) ? n : `Bone_${i}`;
+  };
+
+  const paths = new Array(boneCount);
+  const resolving = new Uint8Array(boneCount);
+  const resolve = (i) => {
+    if (paths[i] !== undefined) return paths[i];
+    if (resolving[i]) return getName(i);
+    resolving[i] = 1;
+    const rawP = parents ? parents[i] : INVALID_PARENT;
+    const p = (rawP == null || rawP < 0 || rawP === INVALID_PARENT || rawP >= boneCount || rawP === i)
+      ? INVALID_PARENT
+      : rawP;
+    const name = getName(i);
+    const full = p === INVALID_PARENT ? name : `${resolve(p)}/${name}`;
+    resolving[i] = 0;
+    paths[i] = full;
+    return full;
+  };
+  for (let i = 0; i < boneCount; i++) {
+    resolve(i);
+  }
+  return paths;
+}
+
+/**
+ * 收集 GLB 模型的所有子模型（SubMesh）及其材质引用信息，用于 Mesh 面板展示。
+ * 兼容 `mergeSubMeshes: true`（展开 `mesh.primitives[]`）与未合并的独立 Mesh 两种布局。
+ *
+ * @param {object | null | undefined} glbAsset
+ */
+export function collectModelSubMeshes(glbAsset) {
+  const rawMeshes = Array.isArray(glbAsset?.meshes) ? glbAsset.meshes : [];
+  const assetMats = Array.isArray(glbAsset?.materials) ? glbAsset.materials : [];
+  const subMeshes = [];
+  const uniqueMatKeys = new Set();
+  const seenGpuMeshes = new Set();
+  let totalTriangles = 0;
+  let totalVertices = 0;
+
+  for (let mIdx = 0; mIdx < rawMeshes.length; mIdx++) {
+    const meshDef = rawMeshes[mIdx];
+    if (!meshDef) continue;
+    const gpuMesh = meshDef.mesh || null;
+    if (gpuMesh && !seenGpuMeshes.has(gpuMesh)) {
+      seenGpuMeshes.add(gpuMesh);
+      totalVertices += gpuMesh.vertexCount | 0;
+    }
+
+    if (Array.isArray(meshDef.primitives) && meshDef.primitives.length > 0) {
+      for (let pIdx = 0; pIdx < meshDef.primitives.length; pIdx++) {
+        const prim = meshDef.primitives[pIdx];
+        const sub = prim?.subMesh || null;
+        const matIdx = prim?.materialIndex ?? sub?.materialIndex ?? -1;
+        const mat = prim?.material || (matIdx >= 0 ? assetMats[matIdx] : null) || null;
+        const matName = mat?.label || (matIdx >= 0 ? `Material_${matIdx}` : 'Default / None');
+        const matKey = mat?.key ?? (mat?.materialId !== undefined ? `id:${mat.materialId}` : (matIdx >= 0 ? `idx:${matIdx}` : 'none'));
+        uniqueMatKeys.add(matKey);
+
+        const indexCount = sub?.indexCount ?? prim?.mesh?.indexCount ?? 0;
+        const triCount = Math.floor(indexCount / 3);
+        totalTriangles += triCount;
+
+        const name = sub?.name || `${meshDef.name || `Mesh_${mIdx}`}_sub${pIdx}`;
+        subMeshes.push({
+          key: `${mIdx}:${pIdx}`,
+          index: subMeshes.length,
+          meshIndex: mIdx,
+          subMeshIndex: prim?.subMeshIndex ?? pIdx,
+          name,
+          lower: `${name} ${matName}`.toLowerCase(),
+          materialIndex: matIdx,
+          materialName: matName,
+          material: mat,
+          indexCount,
+          triangleCount: triCount,
+          isSkinned: Boolean(prim?.mesh?.isSkinned ?? gpuMesh?.isSkinned ?? meshDef.skeleton),
+        });
+      }
+    } else if (gpuMesh && Array.isArray(gpuMesh.subMeshes) && gpuMesh.subMeshes.length > 0) {
+      for (let sIdx = 0; sIdx < gpuMesh.subMeshes.length; sIdx++) {
+        const sub = gpuMesh.subMeshes[sIdx];
+        const matIdx = sub?.materialIndex ?? sIdx;
+        const mat = meshDef.materials?.[sIdx] || (matIdx >= 0 ? assetMats[matIdx] : null) || null;
+        const matName = mat?.label || (matIdx >= 0 ? `Material_${matIdx}` : 'Default / None');
+        const matKey = mat?.key ?? (mat?.materialId !== undefined ? `id:${mat.materialId}` : (matIdx >= 0 ? `idx:${matIdx}` : 'none'));
+        uniqueMatKeys.add(matKey);
+
+        const indexCount = sub?.indexCount ?? 0;
+        const triCount = Math.floor(indexCount / 3);
+        totalTriangles += triCount;
+
+        const name = sub?.name || `${meshDef.name || gpuMesh.label || `Mesh_${mIdx}`}_sub${sIdx}`;
+        subMeshes.push({
+          key: `${mIdx}:${sIdx}`,
+          index: subMeshes.length,
+          meshIndex: mIdx,
+          subMeshIndex: sIdx,
+          name,
+          lower: `${name} ${matName}`.toLowerCase(),
+          materialIndex: matIdx,
+          materialName: matName,
+          material: mat,
+          indexCount,
+          triangleCount: triCount,
+          isSkinned: Boolean(gpuMesh.isSkinned),
+        });
+      }
+    }
+  }
+
+  return {
+    subMeshes,
+    subMeshCount: subMeshes.length,
+    materialCount: uniqueMatKeys.size || assetMats.length,
+    totalTriangles,
+    totalVertices,
+  };
 }
 
 /**
@@ -241,6 +374,7 @@ export function renderAnimLeftPanel(container, editor) {
   // === Tab 2: Skeleton Tree (Virtualized) ===
   const skeleton = editor.glbAsset?.skeletons?.[0] || null;
   const boneCount = skeleton?.boneCount ?? skeleton?.parentIndices?.length ?? skeleton?.jointNames?.length ?? 0;
+  const bonePaths = buildBonePathList(skeleton);
   const collapsedBones = editor.collapsedBones || (editor.collapsedBones = new Set());
 
   const boneSearchInput = el('input', {
@@ -278,9 +412,14 @@ export function renderAnimLeftPanel(container, editor) {
       const idxBadge = document.createElement('span');
       idxBadge.className = 'ed-tree-idx';
 
+      const sbBadge = document.createElement('span');
+      sbBadge.className = 'ed-tree-sb-badge ed-hidden';
+      sbBadge.textContent = 'SB';
+      sbBadge.title = 'Spring Bone Chain Root';
+
       const row = document.createElement('div');
       row.className = 'ed-list-item ed-vlist-row ed-tree-row';
-      row.append(toggle, label, idxBadge);
+      row.append(toggle, label, sbBadge, idxBadge);
       return row;
     },
     renderRow: (rowEl, entry) => {
@@ -289,9 +428,14 @@ export function renderAnimLeftPanel(container, editor) {
       rowEl.classList.toggle('is-ancestor', isSearching && !entry.isMatch);
       rowEl.classList.toggle('is-match', isSearching && entry.isMatch);
 
+      const springRole = editor.getBoneSpringRole?.(entry.index) || null;
+      rowEl.classList.toggle('is-spring-root', springRole === 'root');
+      rowEl.classList.toggle('is-spring-member', springRole === 'member');
+
       const toggle = rowEl.children[0];
       const label = rowEl.children[1];
-      const idxBadge = rowEl.children[2];
+      const sbBadge = rowEl.children[2];
+      const idxBadge = rowEl.children[3];
       if (toggle) {
         toggle.textContent = entry.hasChildren ? (entry.isCollapsed ? '▸' : '▾') : '';
         toggle.classList.toggle('is-empty', !entry.hasChildren);
@@ -299,15 +443,22 @@ export function renderAnimLeftPanel(container, editor) {
       }
       if (label) {
         label.textContent = entry.name;
-        label.title = `[${entry.index}] ${entry.name}`;
       }
+      if (sbBadge) {
+        sbBadge.classList.toggle('ed-hidden', springRole !== 'root');
+      }
+      rowEl.title = `[${entry.index}] ${bonePaths[entry.index] || entry.name}`;
       if (idxBadge) {
         idxBadge.textContent = String(entry.index);
       }
     },
     onSelect: (entry) => {
-      editor.selectedBoneIndex = entry.index;
-      boneList.setSelectedKey(entry.index);
+      if (typeof editor.selectBone === 'function') {
+        editor.selectBone(entry.index);
+      } else {
+        editor.selectedBoneIndex = entry.index;
+        boneList.setSelectedKey(entry.index);
+      }
     },
   });
 
@@ -318,8 +469,9 @@ export function renderAnimLeftPanel(container, editor) {
       textW += name.charCodeAt(i) > 0x7f ? 12 : 7;
     }
     const idxW = String(entry.index).length * 6.5;
-    // paddingLeft (6 + depth*12) + toggle (14) + gaps (4+4) + text + idx + paddingRight (14)
-    return 6 + entry.depth * 12 + 14 + 8 + textW + idxW + 14;
+    const sbW = editor.getBoneSpringRole?.(entry.index) === 'root' ? 24 : 0;
+    // paddingLeft (6 + depth*12) + toggle (14) + gaps (4+4) + text + sbBadge + idx + paddingRight (14)
+    return 6 + entry.depth * 12 + 14 + 8 + textW + sbW + idxW + 14;
   };
 
   syncBones = () => {
@@ -379,6 +531,101 @@ export function renderAnimLeftPanel(container, editor) {
     boneList.el
   );
 
+  // === Tab 3: Meshes & Materials ===
+  const meshInfo = collectModelSubMeshes(editor.glbAsset);
+  const meshSummary = el('div', {
+    className: 'ed-mesh-summary',
+    text: `SubMeshes: ${meshInfo.subMeshCount}  ·  Materials: ${meshInfo.materialCount}`,
+  });
+
+  const meshSearchInput = el('input', {
+    type: 'text',
+    className: 'ed-input',
+    placeholder: `Search ${meshInfo.subMeshCount} submeshes...`,
+    value: editor.meshSearchQuery || '',
+  });
+
+  const meshList = new VirtualList({
+    rowHeight: 42,
+    overscan: 6,
+    emptyText: meshInfo.subMeshCount > 0 ? 'No matching submeshes' : 'No meshes',
+    getKey: (entry) => entry.key,
+    createRow: () => {
+      const nameEl = document.createElement('span');
+      nameEl.className = 'ed-mesh-name';
+      const idxEl = document.createElement('span');
+      idxEl.className = 'ed-tree-idx';
+      const topRow = document.createElement('div');
+      topRow.className = 'ed-mesh-row-top';
+      topRow.append(nameEl, idxEl);
+
+      const matEl = document.createElement('span');
+      matEl.className = 'ed-mesh-mat-tag';
+      const triEl = document.createElement('span');
+      triEl.className = 'ed-mesh-tri';
+      const subRow = document.createElement('div');
+      subRow.className = 'ed-mesh-row-sub';
+      subRow.append(matEl, triEl);
+
+      const row = document.createElement('div');
+      row.className = 'ed-list-item ed-vlist-row ed-mesh-row';
+      row.append(topRow, subRow);
+      return row;
+    },
+    renderRow: (rowEl, entry) => {
+      const topRow = rowEl.children[0];
+      const subRow = rowEl.children[1];
+      if (topRow) {
+        topRow.children[0].textContent = entry.name;
+        topRow.children[1].textContent = `#${entry.index}`;
+      }
+      if (subRow) {
+        subRow.children[0].textContent = entry.materialName;
+        subRow.children[1].textContent = `${entry.triangleCount.toLocaleString()} tris`;
+      }
+      rowEl.title = `[#${entry.index}] ${entry.name}\nMaterial: ${entry.materialName}\nTriangles: ${entry.triangleCount}`;
+    },
+    onSelect: (entry) => {
+      if (typeof editor.selectSubMesh === 'function') {
+        editor.selectSubMesh(entry.key);
+      } else {
+        editor.selectedSubMeshKey = entry.key;
+        meshList.setSelectedKey(entry.key);
+      }
+    },
+  });
+
+  const syncMeshes = (revealSelected = false) => {
+    const q = (editor.meshSearchQuery || '').trim().toLowerCase();
+    const filtered = q
+      ? meshInfo.subMeshes.filter((m) => m.lower.includes(q))
+      : meshInfo.subMeshes;
+    meshList.selectedKey = editor.selectedSubMeshKey == null ? null : String(editor.selectedSubMeshKey);
+    meshList.setItems(filtered);
+    if (revealSelected && editor.selectedSubMeshKey != null) {
+      meshList.scrollToKey(editor.selectedSubMeshKey, { align: 'center' });
+    }
+  };
+
+  meshSearchInput.addEventListener('input', () => {
+    const prevEmpty = !(editor.meshSearchQuery || '').trim();
+    editor.meshSearchQuery = meshSearchInput.value.trim().toLowerCase();
+    const cleared = !prevEmpty && !editor.meshSearchQuery;
+    syncMeshes(cleared);
+  });
+
+  const meshSearchWrap = wrapSearchWithClear(meshSearchInput, () => {
+    const hadQuery = Boolean((editor.meshSearchQuery || '').trim());
+    editor.meshSearchQuery = '';
+    syncMeshes(hadQuery);
+  });
+
+  const meshPane = el('div', { className: 'ed-anim-clips ed-anim-meshes' },
+    meshSummary,
+    meshSearchWrap.wrap,
+    meshList.el
+  );
+
   // === Vertical Tab Rail ===
   const clipTabBtn = el('button', {
     type: 'button',
@@ -396,38 +643,69 @@ export function renderAnimLeftPanel(container, editor) {
     onClick: () => setActiveTab('skeleton'),
   }, createIcon('skeleton', 15));
 
-  const setActiveTab = (tab) => {
-    const next = tab === 'skeleton' ? 'skeleton' : 'clips';
-    editor.leftTab = next;
+  const meshTabBtn = el('button', {
+    type: 'button',
+    className: 'ed-vtab-btn',
+    title: 'Meshes & Materials',
+    'aria-label': 'Meshes & Materials',
+    onClick: () => setActiveTab('mesh'),
+  }, createIcon('mesh', 15));
+
+  const showAnimTabs = typeof editor.hasAnimationTabs === 'function'
+    ? editor.hasAnimationTabs()
+    : Boolean(editor.glbAsset?.skeletons?.length > 0);
+
+  const setActiveTab = (tab, { notifyEditor = true } = {}) => {
+    let next = (tab === 'skeleton' || tab === 'mesh') ? tab : 'clips';
+    if (!showAnimTabs && (next === 'clips' || next === 'skeleton')) {
+      next = 'mesh';
+    }
     clipTabBtn.classList.toggle('active', next === 'clips');
     skeletonTabBtn.classList.toggle('active', next === 'skeleton');
+    meshTabBtn.classList.toggle('active', next === 'mesh');
     clipsPane.classList.toggle('ed-hidden', next !== 'clips');
     skeletonPane.classList.toggle('ed-hidden', next !== 'skeleton');
+    meshPane.classList.toggle('ed-hidden', next !== 'mesh');
     if (next === 'clips') vlist.render();
-    else boneList.render();
+    else if (next === 'skeleton') boneList.render();
+    else meshList.render();
+    if (notifyEditor) {
+      if (typeof editor.setLeftTab === 'function') editor.setLeftTab(next);
+      else editor.leftTab = next;
+    } else {
+      editor.leftTab = next;
+    }
   };
+
+  clipTabBtn.classList.toggle('ed-hidden', !showAnimTabs);
+  skeletonTabBtn.classList.toggle('ed-hidden', !showAnimTabs);
 
   const tabRail = el('div', { className: 'ed-vtab-rail', role: 'tablist', 'aria-orientation': 'vertical' },
     clipTabBtn,
-    skeletonTabBtn
+    skeletonTabBtn,
+    meshTabBtn
   );
-  const contentWrap = el('div', { className: 'ed-vtab-content' }, clipsPane, skeletonPane);
+  const contentWrap = el('div', { className: 'ed-vtab-content' }, clipsPane, skeletonPane, meshPane);
   const rootEl = el('div', { className: 'ed-anim-left-shell' }, tabRail, contentWrap);
 
   container.appendChild(rootEl);
   syncItems();
   syncBones();
-  setActiveTab(editor.leftTab || 'clips');
+  syncMeshes();
+  setActiveTab(editor.leftTab || (showAnimTabs ? 'clips' : 'mesh'), { notifyEditor: false });
 
   return {
     syncItems,
     syncBones,
+    syncMeshes,
     setActiveTab,
     refreshVisible() {
       vlist.setSelectedKey(editor.selectedClipName);
       vlist.render();
       boneList.setSelectedKey(editor.selectedBoneIndex);
       boneList.render();
+      meshList.setSelectedKey(editor.selectedSubMeshKey);
+      meshList.render();
     },
     isMounted() {
       return rootEl.parentElement === container;
@@ -437,12 +715,173 @@ export function renderAnimLeftPanel(container, editor) {
       if (boneSearchTimer) clearTimeout(boneSearchTimer);
       vlist.dispose();
       boneList.dispose();
+      meshList.dispose();
     },
   };
 }
 
+function formatVec(arr, offset, len, digits = 3) {
+  if (!arr || arr.length < offset + len) return '-';
+  const parts = [];
+  for (let i = 0; i < len; i++) {
+    parts.push(Number(arr[offset + i] ?? 0).toFixed(digits));
+  }
+  return `[${parts.join(', ')}]`;
+}
+
+function renderBonePropertiesRightPanel(container, editor) {
+  const skel = editor.glbAsset?.skeletons?.[0] || null;
+  const boneIdx = editor.selectedBoneIndex;
+  const boneCount = skel?.boneCount ?? skel?.parentIndices?.length ?? 0;
+
+  if (!skel || !Number.isInteger(boneIdx) || boneIdx < 0 || boneIdx >= boneCount) {
+    container.appendChild(createSection('Bone Properties',
+      el('div', { className: 'ed-hint', text: '请在左侧骨骼树中选择一根骨骼，以查看属性并配置 Spring Bone Chain。' })
+    ));
+    return;
+  }
+
+  const boneName = skel.jointNames?.[boneIdx] || `Bone_${boneIdx}`;
+  const paths = buildBonePathList(skel);
+  const fullPath = paths[boneIdx] || boneName;
+  const rawParent = skel.parentIndices?.[boneIdx] ?? INVALID_PARENT;
+  const parentValid = rawParent >= 0 && rawParent !== INVALID_PARENT && rawParent < boneCount && rawParent !== boneIdx;
+  const parentText = parentValid
+    ? `[${rawParent}] ${skel.jointNames?.[rawParent] || `Bone_${rawParent}`}`
+    : '(Root)';
+  const depth = skel.depths?.[boneIdx] ?? 0;
+
+  let directChildren = 0;
+  for (let i = 0; i < boneCount; i++) {
+    if (skel.parentIndices?.[i] === boneIdx && i !== boneIdx) directChildren++;
+  }
+
+  container.appendChild(createSection('Bone Properties',
+    el('div', { className: 'ed-kv', text: `Index: ${boneIdx}` }),
+    el('div', { className: 'ed-kv', text: `Name: ${boneName}` }),
+    el('div', { className: 'ed-kv', text: `Path: ${fullPath}` }),
+    el('div', { className: 'ed-kv', text: `Parent: ${parentText}` }),
+    el('div', { className: 'ed-kv', text: `Depth: ${depth} · Children: ${directChildren}` }),
+    el('div', { className: 'ed-kv', text: `Rest Pos: ${formatVec(skel.restPos, boneIdx * 3, 3)}` }),
+    el('div', { className: 'ed-kv', text: `Rest Rot: ${formatVec(skel.restRot, boneIdx * 4, 4)}` }),
+    el('div', { className: 'ed-kv', text: `Rest Scale: ${formatVec(skel.restScale, boneIdx * 3, 3)}` })
+  ));
+
+  const springCfg = editor.getSpringBoneChain?.(boneIdx) || null;
+  const chainIndices = editor.getSpringChainDescendantIndices?.(boneIdx) || [boneIdx];
+  const chainNames = chainIndices.map((idx) => skel.jointNames?.[idx] || `Bone_${idx}`);
+  const chainPreviewText = chainNames.length <= 6
+    ? chainNames.join(' → ')
+    : `${chainNames.slice(0, 5).join(' → ')} → … (${chainNames.length} bones)`;
+
+  const springRole = editor.getBoneSpringRole?.(boneIdx);
+  const springChildren = [
+    createFieldRow('Enable Spring Bone Chain', createCheckbox(Boolean(springCfg), (checked) => {
+      editor.setSpringBoneChain(boneIdx, checked ? { enabled: true } : null, { refreshRight: true });
+    })),
+  ];
+
+  if (!springCfg && springRole === 'member') {
+    springChildren.push(el('div', {
+      className: 'ed-hint',
+      text: '该骨骼当前位于上层 Spring Bone Chain 的影响范围内。也可以将其单独设为新链起点以覆盖局部参数。',
+    }));
+  }
+
+  if (springCfg) {
+    const updateParam = (key, value) => {
+      const cur = editor.getSpringBoneChain(boneIdx);
+      if (!cur) return;
+      editor.setSpringBoneChain(boneIdx, { ...cur, [key]: value }, { refreshRight: false });
+    };
+
+    springChildren.push(
+      el('div', { className: 'ed-chain-preview', text: `Chain (${chainIndices.length}): ${chainPreviewText}` }),
+      createFieldRow('Weight', createNumberInput(springCfg.weight, { step: 0.05, min: 0, max: 1, onChange: (v) => updateParam('weight', v) })),
+      createFieldRow('Stiffness', createNumberInput(springCfg.stiffness, { step: 0.02, min: 0, max: 1, onChange: (v) => updateParam('stiffness', v) })),
+      createFieldRow('Drag', createNumberInput(springCfg.drag, { step: 0.02, min: 0, max: 1, onChange: (v) => updateParam('drag', v) })),
+      createFieldRow('Gravity Scale', createNumberInput(springCfg.gravityScale, { step: 0.1, min: -5, max: 5, onChange: (v) => updateParam('gravityScale', v) })),
+      createFieldRow('Wind Scale', createNumberInput(springCfg.windScale, { step: 0.1, min: 0, max: 5, onChange: (v) => updateParam('windScale', v) })),
+      createFieldRow('Max Angle (°)', createNumberInput(springCfg.maxAngleDeg, { step: 1, min: 0, max: 180, onChange: (v) => updateParam('maxAngleDeg', v) })),
+      createFieldRow('Tail End Offset', createNumberInput(springCfg.tailEndOffset, { step: 0.02, min: 0, max: 2, onChange: (v) => updateParam('tailEndOffset', v) })),
+      createFieldRow('Radius', createNumberInput(springCfg.radius, { step: 0.01, min: 0, max: 1, onChange: (v) => updateParam('radius', v) })),
+      el('div', { className: 'ed-toolbar-row' },
+        createButton('Reset Defaults', () => editor.setSpringBoneChain(boneIdx, { enabled: true }, { refreshRight: true }))
+      ),
+      el('div', {
+        className: 'ed-hint',
+        text: '开启后以当前骨骼为根向下驱动 GPU SpringBone 物理链（如尾巴、头发、披风）。请使用顶部 Save Resource 统一保存至 *.model.json。',
+      })
+    );
+  }
+
+  container.appendChild(createSection('Spring Bone Chain (*.model.json)', ...springChildren));
+}
+
+function renderMeshPropertiesRightPanel(container, editor) {
+  const info = collectModelSubMeshes(editor.glbAsset);
+  const selected = editor.selectedSubMeshKey != null
+    ? info.subMeshes.find((m) => m.key === editor.selectedSubMeshKey) || null
+    : null;
+
+  const skelBones = editor.glbAsset?.skeletons?.[0]?.boneCount ?? 0;
+  const clipCount = editor.allClipNames?.length ?? 0;
+
+  container.appendChild(createSection('Model Overview',
+    el('div', { className: 'ed-kv', text: `Asset: ${editor.targetObject?.vfsPath || editor.glbAsset?.path || '-'}` }),
+    el('div', { className: 'ed-kv', text: `SubMeshes: ${info.subMeshCount}` }),
+    el('div', { className: 'ed-kv', text: `Materials: ${info.materialCount}` }),
+    el('div', { className: 'ed-kv', text: `Vertices: ${info.totalVertices.toLocaleString()}` }),
+    el('div', { className: 'ed-kv', text: `Triangles: ${info.totalTriangles.toLocaleString()}` }),
+    el('div', { className: 'ed-kv', text: `Bones: ${skelBones} · Clips: ${clipCount}` })
+  ));
+
+  if (!selected) {
+    container.appendChild(createSection('SubMesh & Material',
+      el('div', { className: 'ed-hint', text: '在左侧 Mesh 列表中点击任意子模型查看其材质详情。' })
+    ));
+    return;
+  }
+
+  const mat = selected.material;
+  const matChildren = [
+    el('div', { className: 'ed-kv', text: `SubMesh: [#${selected.index}] ${selected.name}` }),
+    el('div', { className: 'ed-kv', text: `Triangles: ${selected.triangleCount.toLocaleString()} (${selected.indexCount.toLocaleString()} idx)` }),
+    el('div', { className: 'ed-kv', text: `Skinned: ${selected.isSkinned ? 'Yes' : 'No'}` }),
+    el('div', { className: 'ed-prop-divider' }),
+    el('div', { className: 'ed-kv', text: `Material: ${selected.materialName}` }),
+  ];
+
+  if (mat) {
+    const rs = mat.renderState || {};
+    const p = mat.params || {};
+    matChildren.push(
+      el('div', { className: 'ed-kv', text: `Alpha Mode: ${rs.alphaMode || 'opaque'} · DoubleSided: ${rs.doubleSided ? 'Yes' : 'No'}` }),
+      el('div', { className: 'ed-kv', text: `BaseColor: ${formatVec(p.baseColor, 0, 4, 2)}` }),
+      el('div', { className: 'ed-kv', text: `Metallic: ${Number(p.metallic ?? 0).toFixed(2)} · Roughness: ${Number(p.roughness ?? 0).toFixed(2)}` })
+    );
+    const texNames = Object.entries(mat.textures || {})
+      .filter(([, tex]) => Boolean(tex))
+      .map(([slot]) => slot);
+    if (texNames.length > 0) {
+      matChildren.push(el('div', { className: 'ed-kv', text: `Textures: ${texNames.join(', ')}` }));
+    }
+  }
+
+  container.appendChild(createSection('SubMesh & Material', ...matChildren));
+}
+
 export function renderAnimRightPanel(container, editor) {
   container.innerHTML = '';
+
+  if (editor.leftTab === 'skeleton') {
+    renderBonePropertiesRightPanel(container, editor);
+    return;
+  }
+  if (editor.leftTab === 'mesh') {
+    renderMeshPropertiesRightPanel(container, editor);
+    return;
+  }
 
   const clipName = editor.selectedClipName || '-';
   const cfg = editor.getCurrentRootMotionConfig();
@@ -541,9 +980,12 @@ export function renderAnimRightPanel(container, editor) {
       editor._rebuildTrajectoryLines();
     })),
     el('div', { className: 'ed-toolbar-row' },
-      createButton('Reset Pos', () => editor.resetPreviewTransform()),
-      createButton('Save .anim.json', () => editor.save({ overwriteVfs: true }), { variant: 'primary' })
-    )
+      createButton('Reset Pos', () => editor.resetPreviewTransform())
+    ),
+    el('div', {
+      className: 'ed-hint',
+      text: '所有 Root Motion / Sync Markers / Spring Bone 修改请通过顶部 Save Resource 统一保存。',
+    })
   );
   container.appendChild(previewSec);
 }

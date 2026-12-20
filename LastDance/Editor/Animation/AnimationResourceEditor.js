@@ -10,6 +10,7 @@
 
 import { ResourceEditor } from '../Core/ResourceEditor.js';
 import { FileIO } from '../Core/FileIO.js';
+import { INVALID_ID } from '../../src/scene/LevelPageAllocator.js';
 import { Lines3D } from '../../src/scene/Lines3D.js';
 import { Quat } from '../../src/math/Math.js';
 import { getAnimSidecarPath, normalizeSyncMarkers } from '../../src/resource/AnimationResourceStore.js';
@@ -30,9 +31,49 @@ function rotateVec3ByQuat(out, q, vx, vy, vz) {
   out[2] = vz + qw * tz + (qx * ty - qy * tx);
 }
 
+export const MODEL_SIDECAR_SUFFIX = '.model.json';
+
+export const DEFAULT_SPRING_BONE_CONFIG = Object.freeze({
+  enabled: true,
+  weight: 1.0,
+  stiffness: 0.35,
+  drag: 0.25,
+  gravityScale: 1.0,
+  windScale: 0.5,
+  maxAngleDeg: 60,
+  tailEndOffset: 0.15,
+  radius: 0.05,
+});
+
+export function getModelSidecarPath(glbPath) {
+  if (!glbPath || typeof glbPath !== 'string') return '';
+  if (/\.(glb|gltf)$/i.test(glbPath)) {
+    return glbPath.replace(/\.(glb|gltf)$/i, MODEL_SIDECAR_SUFFIX);
+  }
+  return `${glbPath}${MODEL_SIDECAR_SUFFIX}`;
+}
+
+export function normalizeSpringBoneConfig(raw = {}) {
+  const clamp = (v, min, max, fallback) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+  };
+  return {
+    enabled: raw.enabled !== false,
+    weight: clamp(raw.weight, 0, 1, DEFAULT_SPRING_BONE_CONFIG.weight),
+    stiffness: clamp(raw.stiffness, 0, 1, DEFAULT_SPRING_BONE_CONFIG.stiffness),
+    drag: clamp(raw.drag, 0, 1, DEFAULT_SPRING_BONE_CONFIG.drag),
+    gravityScale: clamp(raw.gravityScale, -5, 5, DEFAULT_SPRING_BONE_CONFIG.gravityScale),
+    windScale: clamp(raw.windScale, 0, 5, DEFAULT_SPRING_BONE_CONFIG.windScale),
+    maxAngleDeg: clamp(raw.maxAngleDeg, 0, 180, DEFAULT_SPRING_BONE_CONFIG.maxAngleDeg),
+    tailEndOffset: clamp(raw.tailEndOffset, 0, 2, DEFAULT_SPRING_BONE_CONFIG.tailEndOffset),
+    radius: clamp(raw.radius, 0, 1, DEFAULT_SPRING_BONE_CONFIG.radius),
+  };
+}
+
 export class AnimationResourceEditor extends ResourceEditor {
   constructor(app) {
-    super(app, { id: 'animation', title: 'Animation & Root Motion' });
+    super(app, { id: 'animation', title: 'Model Editor' });
     this.glbAsset = null;
     this.previewAnim = null;
     this.trajectoryLines = null;
@@ -45,6 +86,13 @@ export class AnimationResourceEditor extends ResourceEditor {
     this.boneSearchQuery = '';
     this.selectedBoneIndex = null;
     this.collapsedBones = new Set();
+    /** @type {Map<number, object>} boneIndex -> normalized spring bone chain config */
+    this.springBoneChains = new Map();
+    this._springDirty = false;
+    this.meshSearchQuery = '';
+    this.selectedSubMeshKey = null;
+    this._previewStaticNodeId = INVALID_ID;
+    this._showAnimTabs = true;
 
     this.applyRootMotionPreview = true;
     this.showTrajectory = true;
@@ -65,11 +113,17 @@ export class AnimationResourceEditor extends ResourceEditor {
     this._timelineControls = null;
   }
 
+  hasAnimationTabs() {
+    return Boolean(this._showAnimTabs);
+  }
+
   async onEnter(context, anchor) {
     const obj = context.targetObject;
     this.glbAsset = context.glbAsset || obj?.glbAsset || null;
-    if (!this.glbAsset || !this.glbAsset.skeletons?.length) {
-      this.app.setStatus('Selected object has no skeleton/animations');
+    const hasMeshes = Boolean(this.glbAsset?.meshes?.length > 0);
+    const hasSkeleton = Boolean(this.glbAsset?.skeletons?.length > 0);
+    if (!this.glbAsset || (!hasSkeleton && !hasMeshes)) {
+      this.app.setStatus('Selected object has no model or animation asset');
       await this.app.closeResourceEditor();
       return;
     }
@@ -77,11 +131,22 @@ export class AnimationResourceEditor extends ResourceEditor {
     this.allClipNames = this.glbAsset.allAnimationNames?.length > 0
       ? [...this.glbAsset.allAnimationNames]
       : (this.glbAsset.animations || []).map((a, i) => a?.name || `anim_${i}`);
+    const hasAnim = context.hasAnimation !== undefined
+      ? (Boolean(context.hasAnimation) && hasSkeleton)
+      : hasSkeleton;
+    this._showAnimTabs = hasAnim;
+    this.leftTab = hasAnim ? 'clips' : 'mesh';
+
     this.searchQuery = '';
     this.boneSearchQuery = '';
     this.selectedBoneIndex = null;
     this.collapsedBones.clear();
+    this.springBoneChains.clear();
+    this._springDirty = false;
+    this.meshSearchQuery = '';
+    this.selectedSubMeshKey = null;
     this.modifiedBySource.clear();
+    await this._loadModelSidecar();
 
     // 记录锚点初始位置与偏航角
     this.previewPos.set(anchor.pos);
@@ -89,40 +154,226 @@ export class AnimationResourceEditor extends ResourceEditor {
     this._anchorYaw = Math.atan2(2 * (q[3] * q[1] + q[0] * q[2]), 1 - 2 * (q[1] * q[1] + q[2] * q[2]));
     this.previewYaw = this._anchorYaw;
 
-    // 在原节点同位置创建独立临时预览 GPUAnimInstance
-    this.previewAnim = this.scene.animations.instantiateGLB(this.glbAsset, {
-      pos: [...anchor.pos],
-      rot: [...anchor.rot],
-      scale: [...anchor.scale],
-      animIndex: 0,
-      loop: this.loop,
-      speed: this.speed,
-      castShadow: true,
-      fallbackMaterial: this.app.sceneWorkspace?.defaultMat || null,
-    });
+    if (hasSkeleton) {
+      // 在原节点同位置创建独立临时预览 GPUAnimInstance
+      this.previewAnim = this.scene.animations.instantiateGLB(this.glbAsset, {
+        pos: [...anchor.pos],
+        rot: [...anchor.rot],
+        scale: [...anchor.scale],
+        animIndex: 0,
+        loop: this.loop,
+        speed: this.speed,
+        castShadow: true,
+        fallbackMaterial: this.app.sceneWorkspace?.defaultMat || null,
+      });
 
-    // Root Motion 3D 轨迹线（Lines3D）
-    this.trajectoryLines = await new Lines3D(this.app.gpu, {
-      label: 'AnimEditor_RootMotionTrajectory',
-      depthTest: false,
-    }).init();
-    this.scene.addForwardRenderable(this.trajectoryLines);
+      // Root Motion 3D 轨迹线（Lines3D）
+      this.trajectoryLines = await new Lines3D(this.app.gpu, {
+        label: 'AnimEditor_RootMotionTrajectory',
+        depthTest: false,
+      }).init();
+      this.scene.addForwardRenderable(this.trajectoryLines);
+    } else if (hasMeshes) {
+      // 纯静态 GLB 模型：创建临时 Mesh 预览节点以支持 Model Editor Mesh 视图
+      const fallbackMat = this.app.sceneWorkspace?.defaultMat || null;
+      const validMeshes = this.glbAsset.meshes.filter((m) => m && (m.mesh || m.primitives?.length > 0));
+      if (validMeshes.length === 1 && validMeshes[0].mesh) {
+        const mDef = validMeshes[0];
+        const mats = (mDef.materials?.length ? mDef.materials : (mDef.primitives || []).map((p) => p.material))
+          .map((m) => m || fallbackMat)
+          .filter(Boolean);
+        this._previewStaticNodeId = this.scene.createMeshNode({
+          mesh: mDef.mesh,
+          materials: mats,
+          pos: [...anchor.pos],
+          rot: [...anchor.rot],
+          scale: [...anchor.scale],
+          castShadow: true,
+        });
+      } else if (validMeshes.length > 1) {
+        const rootId = this.scene.createNode({
+          pos: [...anchor.pos],
+          rot: [...anchor.rot],
+          scale: [...anchor.scale],
+        });
+        for (const mDef of validMeshes) {
+          if (mDef.mesh) {
+            const mats = (mDef.materials?.length ? mDef.materials : (mDef.primitives || []).map((p) => p.material))
+              .map((m) => m || fallbackMat)
+              .filter(Boolean);
+            this.scene.createMeshNode({ mesh: mDef.mesh, materials: mats, parentId: rootId, castShadow: true });
+          }
+        }
+        this._previewStaticNodeId = rootId;
+      }
+    }
 
     // 聚焦相机到临时预览体
     this.app.cameraCtrl.focusOn([anchor.pos[0], anchor.pos[1] + 0.9, anchor.pos[2]], 5.5);
 
-    // 默认选中初始动作
-    const initialClip = obj?.animInst?.currentClip?.label
-      || this.allClipNames.find((n) => n.startsWith('Move_'))
-      || this.allClipNames[0]
-      || null;
-    if (initialClip) {
-      await this.selectClip(initialClip);
+    if (hasAnim) {
+      const initialClip = obj?.animInst?.currentClip?.label
+        || this.allClipNames.find((n) => n.startsWith('Move_'))
+        || this.allClipNames[0]
+        || null;
+      if (initialClip) {
+        await this.selectClip(initialClip);
+      } else {
+        this.refreshUI();
+      }
     } else {
       this.refreshUI();
     }
 
-    this.app.setStatus(`Editing Animation: ${obj?.name || this.glbAsset.path}`);
+    this.app.setStatus(`Editing Model: ${obj?.name || this.glbAsset.path}`);
+  }
+
+  async _loadModelSidecar() {
+    const sourcePath = this.targetObject?.vfsPath || this.glbAsset?.path || null;
+    const vfs = this.app.resources?.vfs;
+    if (!sourcePath || !vfs?.exists) return;
+    const sidecarPath = getModelSidecarPath(sourcePath);
+    if (!sidecarPath || !vfs.exists(sidecarPath)) return;
+    try {
+      const text = await vfs.readText(sidecarPath);
+      const doc = JSON.parse(text);
+      const skel = this.glbAsset?.skeletons?.[0];
+      if (!skel || !Array.isArray(doc?.springBoneChains)) return;
+      for (const entry of doc.springBoneChains) {
+        if (!entry || typeof entry !== 'object') continue;
+        let idx = -1;
+        if (typeof entry.boneName === 'string' && skel.jointNameMap?.has(entry.boneName)) {
+          idx = skel.jointNameMap.get(entry.boneName);
+        } else if (Number.isInteger(entry.boneIndex) && entry.boneIndex >= 0 && entry.boneIndex < skel.boneCount) {
+          idx = entry.boneIndex;
+        }
+        if (idx >= 0) {
+          this.springBoneChains.set(idx, normalizeSpringBoneConfig({ ...entry, enabled: true }));
+        }
+      }
+    } catch (err) {
+      console.warn(`[ModelEditor] Failed to load sidecar "${sidecarPath}":`, err);
+    }
+  }
+
+  getSpringBoneChain(boneIndex) {
+    if (boneIndex == null) return null;
+    return this.springBoneChains.get(boneIndex) || null;
+  }
+
+  setSpringBoneChain(boneIndex, nextCfg, { refreshRight = false } = {}) {
+    if (!Number.isInteger(boneIndex) || boneIndex < 0) return;
+    if (!nextCfg || nextCfg.enabled === false) {
+      if (!this.springBoneChains.delete(boneIndex)) return;
+    } else {
+      this.springBoneChains.set(boneIndex, normalizeSpringBoneConfig({ ...nextCfg, enabled: true }));
+    }
+    this._springDirty = true;
+    this.dirty = true;
+    this._leftListView?.refreshVisible?.();
+    if (refreshRight) {
+      renderAnimRightPanel(this.app.dom.rightPanelEl, this);
+    }
+    this.app._updateHeaderUI();
+  }
+
+  getBoneSpringRole(boneIndex) {
+    if (this.springBoneChains.size === 0 || !Number.isInteger(boneIndex)) return null;
+    if (this.springBoneChains.has(boneIndex)) return 'root';
+    const skel = this.glbAsset?.skeletons?.[0];
+    const parents = skel?.parentIndices;
+    if (!parents) return null;
+    const boneCount = skel.boneCount ?? parents.length;
+    const visited = new Set([boneIndex]);
+    let p = parents[boneIndex];
+    while (p != null && p >= 0 && p !== 0xFFFFFFFF && p < boneCount && !visited.has(p)) {
+      if (this.springBoneChains.has(p)) return 'member';
+      visited.add(p);
+      p = parents[p];
+    }
+    return null;
+  }
+
+  getSpringChainDescendantIndices(boneIndex) {
+    const skel = this.glbAsset?.skeletons?.[0];
+    const parents = skel?.parentIndices;
+    const boneCount = skel?.boneCount ?? parents?.length ?? 0;
+    if (!parents || !Number.isInteger(boneIndex) || boneIndex < 0 || boneIndex >= boneCount) {
+      return [];
+    }
+    const children = new Map();
+    for (let i = 0; i < boneCount; i++) {
+      const p = parents[i];
+      if (p == null || p < 0 || p === 0xFFFFFFFF || p >= boneCount || p === i) continue;
+      let list = children.get(p);
+      if (!list) {
+        list = [];
+        children.set(p, list);
+      }
+      list.push(i);
+    }
+    const out = [];
+    const visited = new Set();
+    const stack = [boneIndex];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      out.push(cur);
+      const list = children.get(cur);
+      if (list) {
+        for (let k = list.length - 1; k >= 0; k--) {
+          stack.push(list[k]);
+        }
+      }
+    }
+    return out;
+  }
+
+  selectBone(boneIndex) {
+    this.selectedBoneIndex = boneIndex;
+    this._leftListView?.refreshVisible?.();
+    renderAnimRightPanel(this.app.dom.rightPanelEl, this);
+  }
+
+  selectSubMesh(subMeshKey) {
+    this.selectedSubMeshKey = subMeshKey;
+    this._leftListView?.refreshVisible?.();
+    renderAnimRightPanel(this.app.dom.rightPanelEl, this);
+  }
+
+  setLeftTab(tab) {
+    let next = (tab === 'skeleton' || tab === 'mesh') ? tab : 'clips';
+    if (!this._showAnimTabs && (next === 'clips' || next === 'skeleton')) {
+      next = 'mesh';
+    }
+    this.leftTab = next;
+    renderAnimRightPanel(this.app.dom.rightPanelEl, this);
+  }
+
+  getPendingSaveFiles() {
+    const files = [];
+    const seen = new Set();
+    const pushUnique = (path) => {
+      if (path && !seen.has(path)) {
+        seen.add(path);
+        files.push(path);
+      }
+    };
+    for (const sourcePath of this.modifiedBySource.keys()) {
+      const p = sourcePath === '__local__'
+        ? getAnimSidecarPath(this.targetObject?.name || 'edited.glb')
+        : getAnimSidecarPath(sourcePath);
+      pushUnique(p);
+    }
+    if (this._springDirty) {
+      const sourcePath = this.targetObject?.vfsPath || this.glbAsset?.path || null;
+      const p = sourcePath
+        ? getModelSidecarPath(sourcePath)
+        : getModelSidecarPath(this.targetObject?.name || 'edited.glb');
+      pushUnique(p);
+    }
+    return files;
   }
 
   resetPreviewTransform() {
@@ -361,16 +612,17 @@ export class AnimationResourceEditor extends ResourceEditor {
   }
 
   /**
-   * 将本轮修改过的所有动画配置写入对应 `.glb` 同目录的纯文本 `*.anim.json` 侧车文件
+   * 将本轮修改过的所有动画 / 模型配置写入对应 `.glb` 同目录的纯文本 `*.anim.json` / `*.model.json` sidecar 文件
    * （避免重写大体积二进制 `.glb`，方便 Git Diff、AI 直接读写与美术重导保留配置）。
    */
-  async save({ overwriteVfs = false } = {}) {
-    if (this.modifiedBySource.size === 0) {
-      this.app.setStatus('No unsaved Root Motion changes');
+  async save({ overwriteVfs = true } = {}) {
+    if (this.modifiedBySource.size === 0 && !this._springDirty) {
+      this.app.setStatus('No unsaved Model / Animation changes');
       return;
     }
 
     let savedFiles = 0;
+    let savedAnimFiles = 0;
     for (const [sourcePath, clipPatchMap] of this.modifiedBySource.entries()) {
       const isLocal = sourcePath === '__local__';
       const sidecarPath = isLocal ? null : getAnimSidecarPath(sourcePath);
@@ -430,13 +682,57 @@ export class AnimationResourceEditor extends ResourceEditor {
 
       if (res.saved) {
         savedFiles++;
+        savedAnimFiles++;
         this.app.setStatus(`Saved ${patchedCount} clip(s) -> ${res.path}`);
       }
     }
 
+    let savedModel = false;
+    if (this._springDirty) {
+      const sourcePath = this.targetObject?.vfsPath || this.glbAsset?.path || null;
+      const isLocal = !sourcePath;
+      const sidecarPath = isLocal ? null : getModelSidecarPath(sourcePath);
+      const skel = this.glbAsset?.skeletons?.[0];
+      const springBoneChains = Array.from(this.springBoneChains.entries())
+        .sort((a, b) => a[0] - b[0])
+        .map(([boneIndex, cfg]) => ({
+          boneIndex,
+          boneName: skel?.jointNames?.[boneIndex] || `Bone_${boneIndex}`,
+          weight: cfg.weight,
+          stiffness: cfg.stiffness,
+          drag: cfg.drag,
+          gravityScale: cfg.gravityScale,
+          windScale: cfg.windScale,
+          maxAngleDeg: cfg.maxAngleDeg,
+          tailEndOffset: cfg.tailEndOffset,
+          radius: cfg.radius,
+        }));
+      const modelDoc = {
+        version: 1,
+        type: 'model',
+        springBoneChains,
+      };
+      const defaultName = isLocal
+        ? getModelSidecarPath(this.targetObject?.name || 'edited.glb')
+        : sidecarPath.split('/').pop();
+      const res = await FileIO.saveTextFile(`${JSON.stringify(modelDoc, null, 2)}\n`, {
+        defaultName,
+        vfsLogicalPath: sidecarPath,
+        overwriteVfs,
+      });
+      if (res.saved) {
+        savedFiles++;
+        savedModel = true;
+        this._springDirty = false;
+        this.app.setStatus(`Saved ${springBoneChains.length} spring chain(s) -> ${res.path}`);
+      }
+    }
+
     if (savedFiles > 0) {
-      this.dirty = false;
-      this.modifiedBySource.clear();
+      if (savedAnimFiles > 0) {
+        this.modifiedBySource.clear();
+      }
+      this.dirty = this.modifiedBySource.size > 0 || this._springDirty;
       this.refreshUI();
       this.app._updateHeaderUI();
     }
@@ -450,8 +746,14 @@ export class AnimationResourceEditor extends ResourceEditor {
       this._leftListView = renderAnimLeftPanel(this.app.dom.leftPanelEl, this);
     }
     renderAnimRightPanel(this.app.dom.rightPanelEl, this);
-    this.app.dom.bottomPanelEl.classList.remove('ed-hidden');
-    this._timelineControls = renderAnimBottomTimeline(this.app.dom.bottomPanelEl, this);
+    if (this._showAnimTabs && this.previewAnim) {
+      this.app.dom.bottomPanelEl.classList.remove('ed-hidden');
+      this._timelineControls = renderAnimBottomTimeline(this.app.dom.bottomPanelEl, this);
+    } else {
+      this.app.dom.bottomPanelEl.innerHTML = '';
+      this.app.dom.bottomPanelEl.classList.add('ed-hidden');
+      this._timelineControls = null;
+    }
   }
 
   async onExit() {
@@ -460,6 +762,10 @@ export class AnimationResourceEditor extends ResourceEditor {
     if (this.previewAnim) {
       this.previewAnim.dispose();
       this.previewAnim = null;
+    }
+    if (this._previewStaticNodeId !== INVALID_ID) {
+      this.scene?.destroyNode?.(this._previewStaticNodeId);
+      this._previewStaticNodeId = INVALID_ID;
     }
     if (this.trajectoryLines) {
       this.scene?.removeForwardRenderable?.(this.trajectoryLines);

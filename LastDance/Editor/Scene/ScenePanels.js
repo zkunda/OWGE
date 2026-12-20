@@ -61,10 +61,13 @@ export function renderSceneHierarchy(container, workspace) {
     },
     onSelect: (obj) => workspace.selectObject(obj.id),
     onActivate: (obj) => {
-      if (obj.type === 'skinned_glb') {
-        workspace.app.openResourceEditor('animation', { targetObject: obj });
-      } else if (obj.type === 'prefab') {
+      if (obj.type === 'prefab') {
         workspace.app.openResourceEditor('prefab', { targetObject: obj });
+      } else if (obj.glbAsset) {
+        workspace.app.openResourceEditor('animation', {
+          targetObject: obj,
+          hasAnimation: Boolean(obj.glbAsset.skeletons?.length > 0),
+        });
       }
     },
   });
@@ -151,20 +154,28 @@ function renderObjectPropertyTab(container, workspace) {
   container.appendChild(createVec3Row('Rotation', obj.eulerDeg || [0, 0, 0], (v) => workspace.setObjectTransform(obj, { eulerDeg: v }), { step: 5 }));
   container.appendChild(createVec3Row('Scale', scale, (v) => workspace.setObjectTransform(obj, { scale: v }), { step: 0.05 }));
 
-  if (obj.type === 'skinned_glb' && obj.glbAsset) {
+  if (obj.type !== 'prefab' && obj.glbAsset) {
+    const hasSkel = Boolean(obj.glbAsset.skeletons?.length > 0);
     const animCount = obj.glbAsset.allAnimationNames?.length || obj.glbAsset.animations?.length || 0;
     const boneCount = obj.glbAsset.skeletons?.[0]?.boneCount || 0;
     container.appendChild(el('div', { className: 'ed-prop-divider' }));
-    container.appendChild(el('div', { className: 'ed-prop-label', text: 'Resource Asset' }));
+    container.appendChild(el('div', { className: 'ed-prop-label', text: 'Components' }));
+    const topBtns = el('div', { className: 'ed-toolbar-row ed-comp-top-actions' },
+      createButton('Model Editor', () => {
+        workspace.app.openResourceEditor('animation', {
+          targetObject: obj,
+          hasAnimation: hasSkel,
+        });
+      }, { variant: 'accent' })
+    );
+    if (hasSkel) {
+      topBtns.appendChild(createButton('Debug StateMachine', () => {
+        workspace.app.openResourceEditor('animsm', { targetObject: obj });
+      }));
+    }
+    container.appendChild(topBtns);
     container.appendChild(el('div', { className: 'ed-kv', text: `Asset: ${obj.vfsPath || obj.name}` }));
     container.appendChild(el('div', { className: 'ed-kv', text: `Bones: ${boneCount} | Animations: ${animCount}` }));
-    container.appendChild(el('div', { className: 'ed-hint', text: '进入原地编辑将临时隐藏场景中的该对象，并用独立预览体编辑 Root Motion，不污染场景数据。' }));
-    container.appendChild(createButton('Edit Animations', () => {
-      workspace.app.openResourceEditor('animation', { targetObject: obj });
-    }, { variant: 'accent' }));
-    container.appendChild(createButton('Debug StateMachine', () => {
-      workspace.app.openResourceEditor('animsm', { targetObject: obj });
-    }));
   }
 
   if (obj.type === 'prefab') {
@@ -179,6 +190,38 @@ function renderObjectPropertyTab(container, workspace) {
     if (compEntries.length > 0) {
       container.appendChild(el('div', { className: 'ed-prop-divider' }));
       container.appendChild(el('div', { className: 'ed-prop-label', text: 'Components' }));
+
+      // 如果包含 mesh 或 animation 组件，在 Components 下第一行提供 Model Editor 入口
+      let modelEntry = null;
+      let animEntry = null;
+      for (const ne of compEntries) {
+        if (!ne?.glbAsset) continue;
+        if (ne.components?.animation && !animEntry) animEntry = ne;
+        if ((ne.components?.mesh || ne.components?.animation) && !modelEntry) modelEntry = ne;
+      }
+      const primaryEntry = animEntry || modelEntry;
+      if (primaryEntry) {
+        const hasAnimComp = Boolean(animEntry) && Boolean(primaryEntry.glbAsset?.skeletons?.length > 0);
+        const topRow = el('div', { className: 'ed-toolbar-row ed-comp-top-actions' },
+          createButton('Model Editor', () => {
+            workspace.app.openResourceEditor('animation', {
+              targetObject: obj,
+              glbAsset: primaryEntry.glbAsset,
+              hasAnimation: hasAnimComp,
+            });
+          }, { variant: 'accent' })
+        );
+        if (hasAnimComp && animEntry?.components?.animation) {
+          topRow.appendChild(createButton('Debug StateMachine', () => {
+            workspace.app.openResourceEditor('animsm', {
+              targetObject: obj,
+              glbAsset: animEntry.glbAsset,
+              animSMPath: animEntry.components.animation.animSM || null,
+            });
+          }));
+        }
+        container.appendChild(topRow);
+      }
 
       for (const nodeEntry of compEntries) {
         const nodeLabel = nodeEntry.isRoot ? 'root' : nodeEntry.nodeName;
@@ -212,24 +255,6 @@ function renderObjectPropertyTab(container, workspace) {
             }
             if (Array.isArray(compVal.sockets) && compVal.sockets.length > 0) {
               card.appendChild(el('div', { className: 'ed-kv', text: `sockets: ${compVal.sockets.length}` }));
-            }
-
-            const btnRow = el('div', { className: 'ed-toolbar-row' });
-            if (nodeEntry.glbAsset?.skeletons?.length > 0) {
-              btnRow.appendChild(createButton('Edit Animations', () => {
-                workspace.app.openResourceEditor('animation', {
-                  targetObject: obj,
-                  glbAsset: nodeEntry.glbAsset,
-                });
-              }, { variant: 'accent' }));
-              btnRow.appendChild(createButton('Debug StateMachine', () => {
-                workspace.app.openResourceEditor('animsm', {
-                  targetObject: obj,
-                  glbAsset: nodeEntry.glbAsset,
-                  animSMPath: compVal.animSM || null,
-                });
-              }));
-              card.appendChild(btnRow);
             }
           } else if (compName === 'characterController' || compName === 'kcc') {
             card.appendChild(el('div', {

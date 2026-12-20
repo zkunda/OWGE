@@ -593,3 +593,94 @@ test('expandAncestorsOfBone reveals collapsed selection and VirtualList.scrollTo
   VirtualList.prototype.scrollToKey.call(fakeList, 99, { align: 'center' });
   assert.equal(fakeList.el.scrollTop, 2160);
 });
+
+test('buildBonePathList returns full parent-child paths with cycle safety', async () => {
+  const { buildBonePathList } = await import('../Editor/Animation/AnimationPanels.js');
+  const INVALID = 0xFFFFFFFF;
+  const skeleton = {
+    boneCount: 5,
+    parentIndices: new Uint32Array([INVALID, 0, 1, 0, 3]),
+    jointNames: ['Root', 'Spine', 'Head', 'Tail_0', 'Tail_1'],
+  };
+  assert.deepEqual(buildBonePathList(skeleton), [
+    'Root',
+    'Root/Spine',
+    'Root/Spine/Head',
+    'Root/Tail_0',
+    'Root/Tail_0/Tail_1',
+  ]);
+  assert.deepEqual(buildBonePathList(null), []);
+});
+
+test('collectModelSubMeshes expands merged primitives and deduplicates materials', async () => {
+  const { collectModelSubMeshes } = await import('../Editor/Animation/AnimationPanels.js');
+  const matA = { key: 'mA', label: 'Mt_Cloth', materialId: 1 };
+  const matB = { key: 'mB', label: 'Mt_Skin', materialId: 2 };
+  const gpuMesh = { vertexCount: 120, isSkinned: true };
+  const glbAsset = {
+    materials: [matA, matB],
+    meshes: [{
+      name: 'Body_Merged',
+      mesh: gpuMesh,
+      materials: [matA, matB, matA],
+      primitives: [
+        { mesh: gpuMesh, subMeshIndex: 0, subMesh: { name: 'Body_Cloth', indexCount: 60 }, materialIndex: 0, material: matA },
+        { mesh: gpuMesh, subMeshIndex: 1, subMesh: { name: 'Body_Skin', indexCount: 90 }, materialIndex: 1, material: matB },
+        { mesh: gpuMesh, subMeshIndex: 2, subMesh: { name: 'Body_Trim', indexCount: 30 }, materialIndex: 0, material: matA },
+      ],
+    }],
+  };
+
+  const info = collectModelSubMeshes(glbAsset);
+  assert.equal(info.subMeshCount, 3);
+  assert.equal(info.materialCount, 2);
+  assert.equal(info.totalVertices, 120);
+  assert.equal(info.totalTriangles, 60);
+  assert.deepEqual(info.subMeshes.map((s) => [s.name, s.materialName, s.triangleCount]), [
+    ['Body_Cloth', 'Mt_Cloth', 20],
+    ['Body_Skin', 'Mt_Skin', 30],
+    ['Body_Trim', 'Mt_Cloth', 10],
+  ]);
+
+  const empty = collectModelSubMeshes(null);
+  assert.equal(empty.subMeshCount, 0);
+  assert.equal(empty.materialCount, 0);
+});
+
+test('normalizeSpringBoneConfig clamps values and getModelSidecarPath maps glb paths', async () => {
+  const { normalizeSpringBoneConfig, getModelSidecarPath } = await import('../Editor/Animation/AnimationResourceEditor.js');
+  const cfg = normalizeSpringBoneConfig({ stiffness: 2.5, drag: -1, maxAngleDeg: 220, weight: 0.7 });
+  assert.equal(cfg.enabled, true);
+  assert.equal(cfg.weight, 0.7);
+  assert.equal(cfg.stiffness, 1);
+  assert.equal(cfg.drag, 0);
+  assert.equal(cfg.maxAngleDeg, 180);
+  assert.equal(getModelSidecarPath('/Player_Adult/Player_Adult.glb'), '/Player_Adult/Player_Adult.model.json');
+});
+
+test('AnimationResourceEditor.getPendingSaveFiles lists modified sidecars and EditorApp.log keeps last 8 entries', async () => {
+  const { AnimationResourceEditor } = await import('../Editor/Animation/AnimationResourceEditor.js');
+  const { EditorApp } = await import('../Editor/Core/EditorApp.js');
+
+  const ed = new AnimationResourceEditor({});
+  ed.targetObject = { name: 'Hero', vfsPath: '/Hero/Hero.glb' };
+  ed.glbAsset = { path: '/Hero/Hero.glb' };
+  ed.modifiedBySource.set('/Hero/Animations/Move.glb', new Map([['Move_Run', {}]]));
+  ed.modifiedBySource.set('/Hero/Animations/Wait.glb', new Map([['Wait_Idle', {}]]));
+  ed._springDirty = true;
+
+  assert.deepEqual(ed.getPendingSaveFiles(), [
+    '/Hero/Animations/Move.anim.json',
+    '/Hero/Animations/Wait.anim.json',
+    '/Hero/Hero.model.json',
+  ]);
+
+  const app = new EditorApp({});
+  for (let i = 1; i <= 12; i++) {
+    app.log(`Log ${i}`);
+  }
+  assert.equal(app.logs.length, 8);
+  assert.deepEqual(app.logs.map((l) => l.message), [
+    'Log 5', 'Log 6', 'Log 7', 'Log 8', 'Log 9', 'Log 10', 'Log 11', 'Log 12',
+  ]);
+});

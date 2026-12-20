@@ -117,6 +117,11 @@ export class ResourceEditor {
   /** 子类覆写：销毁临时预览对象、辅助线与卸载面板 UI */
   async onExit() {}
 
+  /** 子类覆写：返回退出前待保存的文件路径列表 */
+  getPendingSaveFiles() {
+    return [];
+  }
+
   /** 子类覆写：保存资源改动回磁盘 */
   async save() {}
 }
