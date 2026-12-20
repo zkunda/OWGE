@@ -166,6 +166,7 @@ export class AnimationResourceEditor extends ResourceEditor {
         castShadow: true,
         fallbackMaterial: this.app.sceneWorkspace?.defaultMat || null,
       });
+      this._syncPreviewSpringBones();
 
       // Root Motion 3D 轨迹线（Lines3D）
       this.trajectoryLines = await new Lines3D(this.app.gpu, {
@@ -270,11 +271,35 @@ export class AnimationResourceEditor extends ResourceEditor {
     }
     this._springDirty = true;
     this.dirty = true;
+    this._syncPreviewSpringBones();
     this._leftListView?.refreshVisible?.();
     if (refreshRight) {
       renderAnimRightPanel(this.app.dom.rightPanelEl, this);
     }
     this.app._updateHeaderUI();
+  }
+
+  _buildRuntimeSpringChains() {
+    const skel = this.glbAsset?.skeletons?.[0];
+    return Array.from(this.springBoneChains.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([boneIndex, cfg]) => ({
+        boneIndex,
+        boneName: skel?.jointNames?.[boneIndex] || `Bone_${boneIndex}`,
+        weight: cfg.weight,
+        stiffness: cfg.stiffness,
+        drag: cfg.drag,
+        gravityScale: cfg.gravityScale,
+        windScale: cfg.windScale,
+        maxAngleDeg: cfg.maxAngleDeg,
+        tailEndOffset: cfg.tailEndOffset,
+        radius: cfg.radius,
+      }));
+  }
+
+  _syncPreviewSpringBones() {
+    if (!this.previewAnim?.setSpringBoneChains) return;
+    this.previewAnim.setSpringBoneChains(this._buildRuntimeSpringChains());
   }
 
   getBoneSpringRole(boneIndex) {
@@ -724,6 +749,21 @@ export class AnimationResourceEditor extends ResourceEditor {
         savedFiles++;
         savedModel = true;
         this._springDirty = false;
+        if (this.glbAsset) {
+          this.glbAsset.modelConfig = modelDoc;
+        }
+        // 同步刷新原场景实例的 SpringBone（无需重载场景）
+        const tgt = this.targetObject;
+        if (tgt?.animInst?.glbAsset === this.glbAsset) {
+          tgt.animInst.setSpringBoneChains?.(springBoneChains);
+        }
+        if (Array.isArray(tgt?.prefabChildAnims)) {
+          for (const a of tgt.prefabChildAnims) {
+            if (a?.glbAsset === this.glbAsset) {
+              a.setSpringBoneChains?.(springBoneChains);
+            }
+          }
+        }
         this.app.setStatus(`Saved ${springBoneChains.length} spring chain(s) -> ${res.path}`);
       }
     }

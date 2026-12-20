@@ -578,9 +578,28 @@ export class MeshAndGLBLoader {
       };
     }
 
+    let modelConfig = null;
+    if (rm.vfs?.exists) {
+      const modelSidecarPath = /\.(glb|gltf)$/i.test(normPath)
+        ? normPath.replace(/\.(glb|gltf)$/i, '.model.json')
+        : `${normPath}.model.json`;
+      if (rm.vfs.exists(modelSidecarPath)) {
+        try {
+          const text = await rm.vfs.readText(modelSidecarPath);
+          const parsedModel = JSON.parse(text);
+          if (parsedModel && typeof parsedModel === 'object') {
+            modelConfig = parsedModel;
+          }
+        } catch (err) {
+          console.warn(`[MeshAndGLBLoader] Failed to parse model sidecar "${modelSidecarPath}":`, err);
+        }
+      }
+    }
+
     return {
       path: normPath,
       extras: parsed.extras ?? null,
+      modelConfig,
       meshes,
       skeletons,
       materials,

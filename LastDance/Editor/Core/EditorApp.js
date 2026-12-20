@@ -267,7 +267,7 @@ export class EditorApp {
       if (name === 'GPU span' || name === 'CPU encode') continue;
       let idx = -1;
       if (name === 'Node patch' || name === 'Transform') idx = 0;
-      else if (name === 'Anim sample' || name === 'Anim FK') idx = 1;
+      else if (name.startsWith('Anim ')) idx = 1;
       else if (name.startsWith('Particle')) idx = 2;
       else if (name === 'Reset indirect' || name === 'Culling') idx = 3;
       else if (name === 'Shadow') idx = 4;

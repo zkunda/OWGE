@@ -335,3 +335,30 @@ export const BoneSocketSchema = defineStruct('BoneSocket', [
   ['pad1', 'f32'],
   ['localOffsetRot', 'vec4f'],
 ]);
+
+export const SpringChainMetaSchema = defineStruct('SpringChainMeta', [
+  ['animIdx', 'u32'],
+  ['boneStart', 'u32'],
+  ['boneCount', 'u32'],
+  ['flags', 'u32'],
+  ['weight', 'f32'],
+  ['stiffness', 'f32'],
+  ['drag', 'f32'],
+  ['maxAngleRad', 'f32'],
+]);
+
+export const SpringBoneMetaSchema = defineStruct('SpringBoneMeta', [
+  ['boneIndex', 'u32'],
+  ['childBoneIndex', 'u32'],
+  ['gravityScale', 'f32'],
+  ['windScale', 'f32'],
+  ['tailOffset', 'vec3f'],
+  ['radius', 'f32'],
+]);
+
+export const SpringBoneStateSchema = defineStruct('SpringBoneState', [
+  ['prevWorldPos', 'vec3f'],
+  ['initialized', 'u32'],
+  ['currWorldPos', 'vec3f'],
+  ['pad0', 'f32'],
+]);

@@ -12,11 +12,160 @@ import {
   LocalBonePoseSchema,
   AnimInstanceSchema,
   BoneSocketSchema,
+  SpringChainMetaSchema,
+  SpringBoneMetaSchema,
+  SpringBoneStateSchema,
 } from '../rhi/StructSchema.js';
 import {
   buildAnimSampleWGSL,
   buildAnimHierarchyWGSL,
+  buildAnimSpringWGSL,
+  buildAnimFinalizeWGSL,
 } from '../shaders/compute/anim_compute.wgsl.js';
+
+export const ANIM_FLAG_PLAYING = 1 << 0;
+export const ANIM_FLAG_HAS_SPRING = 1 << 1;
+
+/**
+ * 将 `*.model.json` 中的 `springBoneChains` 编译为适合 GPU `cs_anim_spring` 消费的扁平链结构。
+ * - 优先按 `boneName` 匹配，其次回退 `boneIndex`；
+ * - 按深度升序处理，跳过被外层链覆盖的子根，保证并行 chain dispatch 零数据竞争；
+ * - 每条链按 DFS 前序排列，确保父骨先于子骨积分与旋转。
+ *
+ * @param {object | null | undefined} skeleton
+ * @param {Array<object> | null | undefined} rawChains
+ */
+export function compileSpringChainsForSkeleton(skeleton, rawChains) {
+  if (!skeleton?.parentIndices || !Array.isArray(rawChains) || rawChains.length === 0) {
+    return { chains: [], totalBones: 0, topologyKey: '' };
+  }
+  const parents = skeleton.parentIndices;
+  const boneCount = skeleton.boneCount ?? parents.length;
+  const depths = skeleton.depths || null;
+  const restPos = skeleton.restPos || null;
+  const jointNameMap = skeleton.jointNameMap || null;
+
+  const children = Array.from({ length: boneCount }, () => []);
+  for (let i = 0; i < boneCount; i++) {
+    const p = parents[i];
+    if (p == null || p < 0 || p === INVALID_ID || p >= boneCount || p === i) continue;
+    children[p].push(i);
+  }
+
+  const getDepth = (i) => {
+    if (depths) return depths[i] | 0;
+    let d = 0;
+    let cur = i;
+    const guard = new Set();
+    while (cur >= 0 && cur < boneCount && !guard.has(cur)) {
+      guard.add(cur);
+      const p = parents[cur];
+      if (p == null || p < 0 || p === INVALID_ID || p >= boneCount || p === cur) break;
+      d++;
+      cur = p;
+    }
+    return d;
+  };
+
+  const candidates = [];
+  const seenRoots = new Set();
+  for (const raw of rawChains) {
+    if (!raw || typeof raw !== 'object' || raw.enabled === false) continue;
+    let rootIdx = -1;
+    if (typeof raw.boneName === 'string' && jointNameMap?.has(raw.boneName)) {
+      rootIdx = jointNameMap.get(raw.boneName);
+    } else if (Number.isInteger(raw.boneIndex) && raw.boneIndex >= 0 && raw.boneIndex < boneCount) {
+      rootIdx = raw.boneIndex;
+    }
+    if (rootIdx < 0 || rootIdx >= boneCount || seenRoots.has(rootIdx)) continue;
+    seenRoots.add(rootIdx);
+    candidates.push({ rootIdx, depth: getDepth(rootIdx), raw });
+  }
+
+  candidates.sort((a, b) => a.depth - b.depth || a.rootIdx - b.rootIdx);
+
+  const covered = new Uint8Array(boneCount);
+  const clamp = (v, min, max, fallback) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+  };
+
+  const chains = [];
+  const keyParts = [];
+  let totalBones = 0;
+
+  for (const cand of candidates) {
+    if (covered[cand.rootIdx]) continue;
+    const raw = cand.raw;
+    const weight = clamp(raw.weight, 0, 1, 1.0);
+    const stiffness = clamp(raw.stiffness, 0, 1, 0.35);
+    const drag = clamp(raw.drag, 0, 1, 0.25);
+    const gravityScale = clamp(raw.gravityScale, -5, 5, 1.0);
+    const windScale = clamp(raw.windScale, 0, 5, 0.5);
+    const maxAngleDeg = clamp(raw.maxAngleDeg, 0, 180, 60);
+    const maxAngleRad = (maxAngleDeg * Math.PI) / 180;
+    const tailEndOffset = clamp(raw.tailEndOffset, 0, 2, 0.15);
+    const radius = clamp(raw.radius, 0, 1, 0.05);
+
+    const bones = [];
+    const stack = [cand.rootIdx];
+    while (stack.length > 0) {
+      const b = stack.pop();
+      if (covered[b]) continue;
+      covered[b] = 1;
+      const kids = children[b];
+      const childBoneIndex = kids.length > 0 ? kids[0] : INVALID_ID;
+
+      // 叶骨默认沿自身局部 restPos 方向延伸虚拟尾点（自动适配 +X/+Y/+Z 任意骨骼朝向）
+      let tx = 0;
+      let ty = -tailEndOffset;
+      let tz = 0;
+      if (childBoneIndex === INVALID_ID && restPos) {
+        const rx = restPos[b * 3 + 0] || 0;
+        const ry = restPos[b * 3 + 1] || 0;
+        const rz = restPos[b * 3 + 2] || 0;
+        const rLen = Math.hypot(rx, ry, rz);
+        if (rLen > 1e-5) {
+          tx = (rx / rLen) * tailEndOffset;
+          ty = (ry / rLen) * tailEndOffset;
+          tz = (rz / rLen) * tailEndOffset;
+        }
+      }
+
+      bones.push({
+        boneIndex: b,
+        childBoneIndex,
+        gravityScale,
+        windScale,
+        tailOffset: [tx, ty, tz],
+        radius,
+      });
+
+      for (let k = kids.length - 1; k >= 0; k--) {
+        stack.push(kids[k]);
+      }
+    }
+
+    if (bones.length > 0) {
+      chains.push({
+        rootBoneIndex: cand.rootIdx,
+        weight,
+        stiffness,
+        drag,
+        maxAngleRad,
+        bones,
+      });
+      keyParts.push(bones.map((b) => b.boneIndex).join(','));
+      totalBones += bones.length;
+    }
+  }
+
+  return {
+    chains,
+    totalBones,
+    topologyKey: keyParts.join('|'),
+  };
+}
 
 // === Root Motion 纯数学辅助（热路径零 GC） ===
 const _rmTmpPos0 = new Float32Array(3);
@@ -240,6 +389,8 @@ async function getSharedAnimPipelines(gpu) {
     const { device } = gpu;
     const sampleMod = await gpu.createShaderModule('AnimSampleCS', buildAnimSampleWGSL());
     const hierMod = await gpu.createShaderModule('AnimHierarchyCS', buildAnimHierarchyWGSL());
+    const springMod = await gpu.createShaderModule('AnimSpringCS', buildAnimSpringWGSL());
+    const finMod = await gpu.createShaderModule('AnimFinalizeCS', buildAnimFinalizeWGSL());
 
     const sampleGroup0Layout = device.createBindGroupLayout({
       label: 'AnimSampleGroup0Layout',
@@ -289,11 +440,64 @@ async function getSharedAnimPipelines(gpu) {
       })
     );
 
+    const springGroup0Layout = device.createBindGroupLayout({
+      label: 'AnimSpringGroup0Layout',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+
+    const finalizeGroup0Layout = device.createBindGroupLayout({
+      label: 'AnimFinalizeGroup0Layout',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+
+    const springPipeline = gpu.trackValidation('Create_AnimSpringPipeline', () =>
+      device.createComputePipeline({
+        label: 'AnimSpringPipeline',
+        layout: device.createPipelineLayout({
+          label: 'AnimSpringPipelineLayout',
+          bindGroupLayouts: [springGroup0Layout],
+        }),
+        compute: { module: springMod, entryPoint: 'cs_anim_spring' },
+      })
+    );
+
+    const finalizePipeline = gpu.trackValidation('Create_AnimFinalizePipeline', () =>
+      device.createComputePipeline({
+        label: 'AnimFinalizePipeline',
+        layout: device.createPipelineLayout({
+          label: 'AnimFinalizePipelineLayout',
+          bindGroupLayouts: [finalizeGroup0Layout],
+        }),
+        compute: { module: finMod, entryPoint: 'cs_anim_finalize' },
+      })
+    );
+
     return {
       sampleGroup0Layout,
       hierGroup0Layout,
+      springGroup0Layout,
+      finalizeGroup0Layout,
       samplePipeline,
       hierarchyPipeline,
+      springPipeline,
+      finalizePipeline,
     };
   })();
 
@@ -361,6 +565,13 @@ export class GPUAnimInstance {
     this._gpuSlot = -1;
     this._clipRequestToken = 0;
     this._advancedThisFrame = false;
+
+    this._springChains = [];
+    this._springTotalBones = 0;
+    this._springTopologyKey = '';
+    this._springStateOffset = INVALID_ID;
+    this._springStateCount = 0;
+    this._springNeedsReset = false;
 
     this._rmPosA = new Float32Array(3);
     this._rmRotA = new Float32Array([0, 0, 0, 1]);
@@ -798,9 +1009,45 @@ export class GPUAnimInstance {
     return true;
   }
 
+  /**
+   * 配置或实时更新当前实例的 GPU SpringBone 物理链。
+   * - 仅改动刚度/阻尼/重力/风力/角度等标量参数时保留现有动量（零抖动实时调参）；
+   * - 拓扑变化时重新分配持久化状态槽并在首帧 reset。
+   * @param {Array<object> | null | undefined} rawChains
+   */
+  setSpringBoneChains(rawChains) {
+    if (this.disposed) return;
+    const compiled = compileSpringChainsForSkeleton(this.skeleton, rawChains);
+    const topologyChanged = compiled.topologyKey !== this._springTopologyKey;
+    this._springChains = compiled.chains;
+    this._springTotalBones = compiled.totalBones;
+    this._springTopologyKey = compiled.topologyKey;
+
+    if (topologyChanged) {
+      if (this._springStateOffset !== INVALID_ID && this._springStateCount > 0) {
+        this.system._freeSpringStateSlot(this._springStateOffset, this._springStateCount);
+        this._springStateOffset = INVALID_ID;
+        this._springStateCount = 0;
+      }
+      if (compiled.totalBones > 0) {
+        this._springStateOffset = this.system._allocSpringStateSlot(compiled.totalBones);
+        this._springStateCount = compiled.totalBones;
+        this._springNeedsReset = true;
+      }
+    }
+    this.system._springDataDirty = true;
+  }
+
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    if (this._springStateOffset !== INVALID_ID && this._springStateCount > 0) {
+      this.system._freeSpringStateSlot(this._springStateOffset, this._springStateCount);
+      this._springStateOffset = INVALID_ID;
+      this._springStateCount = 0;
+    }
+    this._springChains = [];
+    this._springTotalBones = 0;
     this.system.removeInstance(this);
     if (this.clipA) {
       this.scene.resources?.releaseAnimationClip?.(this.clipA);
@@ -868,9 +1115,35 @@ export class GPUAnimationSystem {
 
     this.sampleBindGroup = null;
     this.hierarchyBindGroup = null;
+    this.springBindGroup = null;
+    this.finalizeBindGroup = null;
     this._boundClipVersion = -1;
     this._boundBoneBuf = null;
     this._boundNodesBuf = null;
+
+    this.springChainCapacity = 32;
+    this.springChainsStaging = SpringChainMetaSchema.createArray(this.springChainCapacity);
+    this.springChainsBuffer = null;
+
+    this.springBoneCapacity = 256;
+    this.springBonesStaging = SpringBoneMetaSchema.createArray(this.springBoneCapacity);
+    this.springBonesBuffer = null;
+
+    this.springStateCapacity = 256;
+    this.springStatesBuffer = null;
+    this._springStateNext = 0;
+    this._springStateFree = [];
+    this._pendingSpringStateCopy = null;
+
+    this.springParamsBuffer = null;
+    this.springParamsBufferRaw = new ArrayBuffer(48);
+    this.springParamsU32 = new Uint32Array(this.springParamsBufferRaw);
+    this.springParamsF32 = new Float32Array(this.springParamsBufferRaw);
+    this.finalizeParamsBuffer = null;
+    this.finalizeParamsStaging = new Uint32Array(4);
+    this._hasActiveSpringsThisFrame = false;
+    this._springDataDirty = true;
+    this._springTotalChainsCache = 0;
   }
 
   async init() {
@@ -901,8 +1174,80 @@ export class GPUAnimationSystem {
       size: this.socketCapacity * BoneSocketSchema.byteSize,
       usage: storageFlag | copyDstFlag,
     });
+    this.springChainsBuffer = device.createBuffer({
+      label: `${this.scene.name}_SpringChains`,
+      size: this.springChainCapacity * SpringChainMetaSchema.byteSize,
+      usage: storageFlag | copyDstFlag,
+    });
+    this.springBonesBuffer = device.createBuffer({
+      label: `${this.scene.name}_SpringBones`,
+      size: this.springBoneCapacity * SpringBoneMetaSchema.byteSize,
+      usage: storageFlag | copyDstFlag,
+    });
+    const copySrcFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.COPY_SRC ? GPUBufferUsage.COPY_SRC : 4;
+    this.springStatesBuffer = device.createBuffer({
+      label: `${this.scene.name}_SpringStates`,
+      size: this.springStateCapacity * SpringBoneStateSchema.byteSize,
+      usage: storageFlag | copyDstFlag | copySrcFlag,
+    });
+    this.springParamsBuffer = device.createBuffer({
+      label: `${this.scene.name}_AnimSpringParams`,
+      size: 48,
+      usage: uniformFlag | copyDstFlag,
+    });
+    this.finalizeParamsBuffer = device.createBuffer({
+      label: `${this.scene.name}_AnimFinalizeParams`,
+      size: 16,
+      usage: uniformFlag | copyDstFlag,
+    });
 
     this._ensureLocalPosesCapacity(Math.max(256, this.scene._boneMatricesCapacity || 512));
+  }
+
+  _allocSpringStateSlot(count) {
+    if (count <= 0) return INVALID_ID;
+    for (let i = 0; i < this._springStateFree.length; i++) {
+      const blk = this._springStateFree[i];
+      if (blk.count >= count) {
+        const offset = blk.offset;
+        blk.offset += count;
+        blk.count -= count;
+        if (blk.count === 0) this._springStateFree.splice(i, 1);
+        return offset;
+      }
+    }
+    const offset = this._springStateNext;
+    this._springStateNext += count;
+    if (this._springStateNext > this.springStateCapacity) {
+      this._growSpringStatesBuffer(Math.max(this.springStateCapacity * 2, this._springStateNext));
+    }
+    return offset;
+  }
+
+  _freeSpringStateSlot(offset, count) {
+    if (offset === INVALID_ID || count <= 0) return;
+    this._springStateFree.push({ offset, count });
+  }
+
+  _growSpringStatesBuffer(nextCap) {
+    if (!this.gpu?.device || nextCap <= this.springStateCapacity) return;
+    const { device } = this.gpu;
+    const storageFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.STORAGE ? GPUBufferUsage.STORAGE : 128;
+    const copyDstFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.COPY_DST ? GPUBufferUsage.COPY_DST : 8;
+    const copySrcFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.COPY_SRC ? GPUBufferUsage.COPY_SRC : 4;
+    const oldBuf = this.springStatesBuffer;
+    const oldBytes = this.springStateCapacity * SpringBoneStateSchema.byteSize;
+    this.springStateCapacity = nextCap;
+    const nextBuf = device.createBuffer({
+      label: `${this.scene.name}_SpringStates`,
+      size: nextCap * SpringBoneStateSchema.byteSize,
+      usage: storageFlag | copyDstFlag | copySrcFlag,
+    });
+    if (oldBuf && oldBytes > 0) {
+      this._pendingSpringStateCopy = { src: oldBuf, dst: nextBuf, byteLength: oldBytes };
+    }
+    this.springStatesBuffer = nextBuf;
+    this.springBindGroup = null;
   }
 
   _ensureLocalPosesCapacity(capacityBones) {
@@ -923,6 +1268,7 @@ export class GPUAnimationSystem {
     this._localBonePosesCapacity = capacityBones;
     this.sampleBindGroup = null;
     this.hierarchyBindGroup = null;
+    this.springBindGroup = null;
   }
 
   _rebuildBindGroups() {
@@ -967,6 +1313,39 @@ export class GPUAnimationSystem {
         { binding: 6, resource: { buffer: this.scene.nodesBuffer } },
       ],
     });
+
+    if (this.pipelines.springGroup0Layout && this.springChainsBuffer && this.springBonesBuffer && this.springStatesBuffer) {
+      this.springBindGroup = device.createBindGroup({
+        label: `${this.scene.name}_AnimSpringBG`,
+        layout: this.pipelines.springGroup0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: this.springParamsBuffer } },
+          { binding: 1, resource: { buffer: this.animInstancesBuffer } },
+          { binding: 2, resource: { buffer: res.sharedSkeletonBuffer } },
+          { binding: 3, resource: { buffer: this.localBonePosesBuffer } },
+          { binding: 4, resource: { buffer: this.scene.boneMatricesBuffer } },
+          { binding: 5, resource: { buffer: this.scene.nodesBuffer } },
+          { binding: 6, resource: { buffer: this.springChainsBuffer } },
+          { binding: 7, resource: { buffer: this.springBonesBuffer } },
+          { binding: 8, resource: { buffer: this.springStatesBuffer } },
+        ],
+      });
+    }
+
+    if (this.pipelines.finalizeGroup0Layout && this.finalizeParamsBuffer) {
+      this.finalizeBindGroup = device.createBindGroup({
+        label: `${this.scene.name}_AnimFinalizeBG`,
+        layout: this.pipelines.finalizeGroup0Layout,
+        entries: [
+          { binding: 0, resource: { buffer: this.finalizeParamsBuffer } },
+          { binding: 1, resource: { buffer: this.animInstancesBuffer } },
+          { binding: 2, resource: { buffer: res.sharedSkeletonBuffer } },
+          { binding: 3, resource: { buffer: this.scene.boneMatricesBuffer } },
+          { binding: 4, resource: { buffer: this.boneSocketsBuffer } },
+          { binding: 5, resource: { buffer: this.scene.nodesBuffer } },
+        ],
+      });
+    }
 
     this._boundClipVersion = res.gpuClipBufferVersion;
     this._boundBoneBuf = this.scene.boneMatricesBuffer;
@@ -1069,6 +1448,9 @@ export class GPUAnimationSystem {
       rootMotionMode,
       rootBone,
     });
+    if (Array.isArray(glbAsset.modelConfig?.springBoneChains) && glbAsset.modelConfig.springBoneChains.length > 0) {
+      inst.setSpringBoneChains(glbAsset.modelConfig.springBoneChains);
+    }
     this.instances.push(inst);
     return inst;
   }
@@ -1076,7 +1458,11 @@ export class GPUAnimationSystem {
   removeInstance(inst) {
     const idx = this.instances.indexOf(inst);
     if (idx !== -1) {
-      this.instances[idx] = this.instances[this.instances.length - 1];
+      const last = this.instances[this.instances.length - 1];
+      if (inst._springChains?.length > 0 || last?._springChains?.length > 0) {
+        this._springDataDirty = true;
+      }
+      this.instances[idx] = last;
       this.instances.pop();
     }
     this.sockets = this.sockets.filter((s) => s.instance !== inst);
@@ -1110,6 +1496,8 @@ export class GPUAnimationSystem {
       });
       this.sampleBindGroup = null;
       this.hierarchyBindGroup = null;
+      this.springBindGroup = null;
+      this.finalizeBindGroup = null;
     }
 
     const sockCount = this.sockets.length;
@@ -1125,6 +1513,7 @@ export class GPUAnimationSystem {
         usage: storageFlag | copyDstFlag,
       });
       this.hierarchyBindGroup = null;
+      this.finalizeBindGroup = null;
     }
 
     if (
@@ -1146,6 +1535,7 @@ export class GPUAnimationSystem {
 
     let maxBones = 0;
     let maxDepth = 0;
+    let hasAnySpring = false;
 
     for (let i = 0; i < count; i++) {
       const inst = this.instances[i];
@@ -1155,7 +1545,15 @@ export class GPUAnimationSystem {
         inst.advance(deltaSec);
         inst._advancedThisFrame = false;
       }
-      inst._gpuSlot = i;
+      const hasSpring = inst._springChains.length > 0 && inst._springStateOffset !== INVALID_ID;
+      if (hasSpring) hasAnySpring = true;
+      if (inst._gpuSlot !== i) {
+        inst._gpuSlot = i;
+        if (hasSpring) this._springDataDirty = true;
+      }
+      if (inst._springNeedsReset && hasSpring) {
+        this._springDataDirty = true;
+      }
 
       if (inst.boneCount > maxBones) maxBones = inst.boneCount;
       if (inst.skeleton.maxDepth > maxDepth) maxDepth = inst.skeleton.maxDepth;
@@ -1164,7 +1562,7 @@ export class GPUAnimationSystem {
       u32[base + uOff.nodeId] = inst.nodeId;
       u32[base + uOff.skeletonOffset] = inst.skeleton.skeletonOffset;
       u32[base + uOff.skinOffset] = inst.skinOffset;
-      u32[base + uOff.flags] = inst.playing ? 1 : 0;
+      u32[base + uOff.flags] = (inst.playing ? ANIM_FLAG_PLAYING : 0) | (hasSpring ? ANIM_FLAG_HAS_SPRING : 0);
 
       u32[base + uOff.boneCount] = inst.boneCount;
       u32[base + uOff.maxDepth] = inst.skeleton.maxDepth;
@@ -1257,12 +1655,196 @@ export class GPUAnimationSystem {
     samplePass.dispatchWorkgroups(Math.max(1, Math.ceil(maxBones / 64)), count, 1);
     samplePass.end();
 
-    // 2. AnimHierarchyCS：1 Workgroup = 1 角色骨架逐层 FK + BoneSocket + IBM
+    this._hasActiveSpringsThisFrame = hasAnySpring;
+
+    // 2. AnimHierarchyCS：1 Workgroup = 1 角色骨架逐层 FK + BoneSocket + IBM（含 SpringBone 实例延后终化）
     const hierPass = encoder.beginComputePass({ timestampWrites: profiler?.timestamp('Anim FK'), label: `${this.scene.name}_AnimHierarchyCS` });
     hierPass.setPipeline(this.pipelines.hierarchyPipeline);
     hierPass.setBindGroup(0, this.hierarchyBindGroup);
     hierPass.dispatchWorkgroups(count, 1, 1);
     hierPass.end();
+  }
+
+  /**
+   * 在 `TransformUpdate` 之后执行的 GPU SpringBone 物理模拟 + Finalize（Socket 回写 + 乘 IBM）。
+   * 若本帧没有任何激活 SpringBone 的实例，直接跳过（零额外开销）。
+   */
+  encodeSpringFinalize(encoder, deltaSec, profiler = null) {
+    if (!this._hasActiveSpringsThisFrame || !this.pipelines?.springPipeline || !this.pipelines?.finalizePipeline) {
+      return;
+    }
+    const count = this.instances.length;
+    if (count === 0) return;
+
+    const { device } = this.gpu;
+    const res = this.scene.resources;
+    const storageFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.STORAGE ? GPUBufferUsage.STORAGE : 128;
+    const copyDstFlag = typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage.COPY_DST ? GPUBufferUsage.COPY_DST : 8;
+
+    if (this._pendingSpringStateCopy) {
+      const { src, dst, byteLength } = this._pendingSpringStateCopy;
+      encoder.copyBufferToBuffer(src, 0, dst, 0, byteLength);
+      res?._pendingDestroyResources?.push(src);
+      this._pendingSpringStateCopy = null;
+      this.springBindGroup = null;
+    }
+
+    let totalChains = this._springTotalChainsCache;
+    if (this._springDataDirty) {
+      totalChains = 0;
+      let maxBoneEnd = 0;
+      for (let i = 0; i < count; i++) {
+        const inst = this.instances[i];
+        if (inst._springChains.length === 0 || inst._springStateOffset === INVALID_ID) continue;
+        totalChains += inst._springChains.length;
+        const end = inst._springStateOffset + inst._springStateCount;
+        if (end > maxBoneEnd) maxBoneEnd = end;
+      }
+      this._springTotalChainsCache = totalChains;
+      if (totalChains === 0) {
+        this._springDataDirty = false;
+        return;
+      }
+
+      if (totalChains > this.springChainCapacity) {
+        this.springChainCapacity = Math.max(this.springChainCapacity * 2, totalChains);
+        this.springChainsStaging = SpringChainMetaSchema.createArray(this.springChainCapacity);
+        res?._pendingDestroyResources?.push(this.springChainsBuffer);
+        this.springChainsBuffer = device.createBuffer({
+          label: `${this.scene.name}_SpringChains`,
+          size: this.springChainCapacity * SpringChainMetaSchema.byteSize,
+          usage: storageFlag | copyDstFlag,
+        });
+        this.springBindGroup = null;
+      }
+
+      if (maxBoneEnd > this.springBoneCapacity) {
+        this.springBoneCapacity = Math.max(this.springBoneCapacity * 2, maxBoneEnd);
+        this.springBonesStaging = SpringBoneMetaSchema.createArray(this.springBoneCapacity);
+        res?._pendingDestroyResources?.push(this.springBonesBuffer);
+        this.springBonesBuffer = device.createBuffer({
+          label: `${this.scene.name}_SpringBones`,
+          size: this.springBoneCapacity * SpringBoneMetaSchema.byteSize,
+          usage: storageFlag | copyDstFlag,
+        });
+        this.springBindGroup = null;
+      }
+
+      const cu = this.springChainsStaging.u32;
+      const cf = this.springChainsStaging.f32;
+      const cuOff = SpringChainMetaSchema.u32Offsets;
+      const cfOff = SpringChainMetaSchema.f32Offsets;
+      const cStride = SpringChainMetaSchema.u32Length;
+
+      const bu = this.springBonesStaging.u32;
+      const bf = this.springBonesStaging.f32;
+      const buOff = SpringBoneMetaSchema.u32Offsets;
+      const bfOff = SpringBoneMetaSchema.f32Offsets;
+      const bStride = SpringBoneMetaSchema.u32Length;
+
+      let cIdx = 0;
+      let anyReset = false;
+      for (let i = 0; i < count; i++) {
+        const inst = this.instances[i];
+        if (inst._springChains.length === 0 || inst._springStateOffset === INVALID_ID) continue;
+        const forceReset = inst._springNeedsReset ? 1 : 0;
+        if (forceReset) {
+          inst._springNeedsReset = false;
+          anyReset = true;
+        }
+
+        let cursor = inst._springStateOffset;
+        for (const ch of inst._springChains) {
+          const cBase = cIdx * cStride;
+          cu[cBase + cuOff.animIdx] = inst._gpuSlot;
+          cu[cBase + cuOff.boneStart] = cursor;
+          cu[cBase + cuOff.boneCount] = ch.bones.length;
+          cu[cBase + cuOff.flags] = forceReset;
+          cf[cBase + cfOff.weight] = ch.weight;
+          cf[cBase + cfOff.stiffness] = ch.stiffness;
+          cf[cBase + cfOff.drag] = ch.drag;
+          cf[cBase + cfOff.maxAngleRad] = ch.maxAngleRad;
+          cIdx++;
+
+          for (let k = 0; k < ch.bones.length; k++) {
+            const b = ch.bones[k];
+            const bBase = (cursor + k) * bStride;
+            bu[bBase + buOff.boneIndex] = b.boneIndex;
+            bu[bBase + buOff.childBoneIndex] = b.childBoneIndex;
+            bf[bBase + bfOff.gravityScale] = b.gravityScale;
+            bf[bBase + bfOff.windScale] = b.windScale;
+            bf[bBase + bfOff.tailOffset + 0] = b.tailOffset[0];
+            bf[bBase + bfOff.tailOffset + 1] = b.tailOffset[1];
+            bf[bBase + bfOff.tailOffset + 2] = b.tailOffset[2];
+            bf[bBase + bfOff.radius] = b.radius;
+          }
+          cursor += ch.bones.length;
+        }
+      }
+
+      device.queue.writeBuffer(
+        this.springChainsBuffer,
+        0,
+        this.springChainsStaging.buffer,
+        0,
+        totalChains * SpringChainMetaSchema.byteSize
+      );
+      if (maxBoneEnd > 0) {
+        device.queue.writeBuffer(
+          this.springBonesBuffer,
+          0,
+          this.springBonesStaging.buffer,
+          0,
+          maxBoneEnd * SpringBoneMetaSchema.byteSize
+        );
+      }
+
+      // 若本帧携带 RESET 位，下一帧再上传一次以将 GPU 端 flags 清零，之后进入零上传稳态
+      this._springDataDirty = anyReset;
+    }
+
+    if (totalChains === 0) return;
+
+    if (!this.springBindGroup || !this.finalizeBindGroup) {
+      this._rebuildBindGroups();
+    }
+    if (!this.springBindGroup || !this.finalizeBindGroup) return;
+
+    const g = this.scene.gravity || [0, -9.81, 0];
+    const w = this.scene.wind || [1, 0, 0, 0];
+    this.springParamsU32[0] = totalChains;
+    this.springParamsU32[1] = 0;
+    this.springParamsF32[2] = deltaSec;
+    this.springParamsF32[3] = this.scene.sceneTime || 0;
+    this.springParamsF32[4] = g[0];
+    this.springParamsF32[5] = g[1];
+    this.springParamsF32[6] = g[2];
+    this.springParamsF32[7] = 0;
+    this.springParamsF32[8] = w[0];
+    this.springParamsF32[9] = w[1];
+    this.springParamsF32[10] = w[2];
+    this.springParamsF32[11] = w[3];
+    device.queue.writeBuffer(this.springParamsBuffer, 0, this.springParamsBufferRaw);
+
+    this.finalizeParamsStaging[0] = count;
+    this.finalizeParamsStaging[1] = this.sockets.length;
+    this.finalizeParamsStaging[2] = 0;
+    this.finalizeParamsStaging[3] = 0;
+    device.queue.writeBuffer(this.finalizeParamsBuffer, 0, this.finalizeParamsStaging);
+
+    // 3. AnimSpringCS：1 线程 = 1 物理骨骼链，基于世界空间 Verlet 积分并叠加摆动增量
+    const springPass = encoder.beginComputePass({ timestampWrites: profiler?.timestamp('Anim spring'), label: `${this.scene.name}_AnimSpringCS` });
+    springPass.setPipeline(this.pipelines.springPipeline);
+    springPass.setBindGroup(0, this.springBindGroup);
+    springPass.dispatchWorkgroups(Math.max(1, Math.ceil(totalChains / 64)), 1, 1);
+    springPass.end();
+
+    // 4. AnimFinalizeCS：回写受物理影响的 BoneSocket 并乘 IBM 输出最终蒙皮矩阵
+    const finPass = encoder.beginComputePass({ timestampWrites: profiler?.timestamp('Anim finalize'), label: `${this.scene.name}_AnimFinalizeCS` });
+    finPass.setPipeline(this.pipelines.finalizePipeline);
+    finPass.setBindGroup(0, this.finalizeBindGroup);
+    finPass.dispatchWorkgroups(count, 1, 1);
+    finPass.end();
   }
 
   dispose() {
@@ -1271,6 +1853,11 @@ export class GPUAnimationSystem {
     this.boneSocketsBuffer?.destroy();
     this.sampleParamsBuffer?.destroy();
     this.hierarchyParamsBuffer?.destroy();
+    this.springChainsBuffer?.destroy();
+    this.springBonesBuffer?.destroy();
+    this.springStatesBuffer?.destroy();
+    this.springParamsBuffer?.destroy();
+    this.finalizeParamsBuffer?.destroy();
     this.instances.length = 0;
     this.sockets.length = 0;
   }

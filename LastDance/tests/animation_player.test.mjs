@@ -374,3 +374,65 @@ test('AnimationResourceStore LRU keeps idle clips under budget and evicts least-
   assert.equal(c.disposed, false);
   assert.equal(res.clipPosePool.allocatedPoses, 512);
 });
+
+test('GPU SpringBone schemas, WGSL shaders, and compileSpringChainsForSkeleton handle Ph_Cap chain cleanly', async () => {
+  const { SpringChainMetaSchema, SpringBoneMetaSchema, SpringBoneStateSchema } = await import('../src/rhi/StructSchema.js');
+  const { buildAnimSpringWGSL, buildAnimFinalizeWGSL, buildAnimHierarchyWGSL } = await import('../src/shaders/compute/anim_compute.wgsl.js');
+  const { compileSpringChainsForSkeleton } = await import('../src/scene/GPUAnimationSystem.js');
+
+  assert.equal(SpringChainMetaSchema.byteSize, 32);
+  assert.equal(SpringBoneMetaSchema.byteSize, 32);
+  assert.equal(SpringBoneStateSchema.byteSize, 32);
+
+  const springWGSL = buildAnimSpringWGSL();
+  const finWGSL = buildAnimFinalizeWGSL();
+  const hierWGSL = buildAnimHierarchyWGSL();
+  assert.ok(springWGSL.includes('fn cs_anim_spring'));
+  assert.ok(finWGSL.includes('fn cs_anim_finalize'));
+  assert.ok(hierWGSL.includes('ANIM_FLAG_HAS_SPRING'));
+  // Ensure cs_anim_spring stays within WebGPU default 8 storage buffers per stage
+  const storageMatches = springWGSL.match(/var<storage,/g) || [];
+  assert.ok(storageMatches.length <= 8, `Expected <= 8 storage buffers, got ${storageMatches.length}`);
+
+  const INVALID = 0xFFFFFFFF;
+  const parents = new Uint32Array([INVALID, 0, 1, 2, 3, 4, 5, 6]);
+  const restPos = new Float32Array([
+    0, 0, 0,
+    0.2, -0.1, 0,
+    0.1, 0, 0,
+    0.09, 0, 0,
+    0.08, 0, 0,
+    0.08, 0, 0,
+    0.08, 0, 0,
+    0.08, 0, 0,
+  ]);
+  const names = ['Head', 'Ph_Cap_1', 'Ph_Cap_2', 'Ph_Cap_3', 'Ph_Cap_4', 'Ph_Cap_5', 'Ph_Cap_6', 'Ph_Cap_7'];
+  const jointNameMap = new Map(names.map((n, i) => [n, i]));
+  const skeleton = {
+    boneCount: names.length,
+    parentIndices: parents,
+    depths: new Uint16Array([0, 1, 2, 3, 4, 5, 6, 7]),
+    restPos,
+    jointNames: names,
+    jointNameMap,
+  };
+
+  // Nested overlapping root Ph_Cap_4 should be skipped automatically
+  const c1 = compileSpringChainsForSkeleton(skeleton, [
+    { boneName: 'Ph_Cap_4', boneIndex: 4, stiffness: 0.2, tailEndOffset: 0.15 },
+    { boneName: 'Ph_Cap_1', boneIndex: 1, stiffness: 0.35, drag: 0.25, tailEndOffset: 0.15 },
+  ]);
+  assert.equal(c1.chains.length, 1);
+  assert.equal(c1.totalBones, 7);
+  assert.deepEqual(c1.chains[0].bones.map((b) => b.boneIndex), [1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(c1.chains[0].bones[0].childBoneIndex, 2);
+  assert.equal(c1.chains[0].bones[6].childBoneIndex, INVALID);
+  assert.ok(Math.abs(c1.chains[0].bones[6].tailOffset[0] - 0.15) < 1e-6);
+  assert.ok(Math.abs(c1.chains[0].bones[6].tailOffset[1]) < 1e-6);
+
+  // Changing scalar params keeps topologyKey identical (preserves GPU momentum)
+  const c2 = compileSpringChainsForSkeleton(skeleton, [
+    { boneName: 'Ph_Cap_1', boneIndex: 1, stiffness: 0.8, drag: 0.1, weight: 0.6 },
+  ]);
+  assert.equal(c2.topologyKey, c1.topologyKey);
+});

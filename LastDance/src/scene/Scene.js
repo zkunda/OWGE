@@ -844,6 +844,9 @@ export class Scene {
       pass.dispatchWorkgroups(pageCount);
       pass.end();
     }
+
+    // GPU SpringBone 物理模拟 + IBM 终化（位于 TransformUpdate 之后，读取当帧最新世界矩阵）
+    this.animations?.encodeSpringFinalize?.(encoder, sceneDt, profiler);
   }
 
   dispose() {
