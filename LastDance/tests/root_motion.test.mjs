@@ -619,3 +619,85 @@ test('Stripped Root XZ locks to restPos.xz (0,0) when frame0 has non-zero offset
     assert.ok(Math.abs(poseF32[rOff + 2]) < 1e-6, `f=${f} root z should be 0`);
   }
 });
+
+test('XZ_YAW 180-deg turn-start converts frame0 root delta into t0 local space (no backward walking)', async () => {
+  const { gpu } = createMockGPU();
+  const res = new ResourceManager(gpu);
+  await res.init();
+  const skel = createMockSkeleton();
+  const scene = createMockScene(res);
+  const animSys = new GPUAnimationSystem(gpu, scene);
+  await animSys.init();
+
+  // 模拟 Move_Walk_St_L180：0~0.5s 左转 180°，0.5~1.0s 沿原局部 -Z（即新前方）迈出 0.1m
+  const glbAnim = {
+    name: 'Move_Walk_St_L180_Mock',
+    duration: 1.0,
+    extras: {
+      rootMotion: { enabled: true, mode: 'XZ_YAW', rootBone: 'Root', useGravity: true },
+    },
+    channels: [
+      {
+        targetNode: 0,
+        path: 'translation',
+        interpolation: 'LINEAR',
+        times: new Float32Array([0, 0.5, 1.0]),
+        values: new Float32Array([0, 0, 0, 0, 0, -0.02, 0, 0, -0.1]),
+      },
+      {
+        targetNode: 0,
+        path: 'rotation',
+        interpolation: 'LINEAR',
+        times: new Float32Array([0, 0.25, 0.5, 1.0]),
+        values: new Float32Array([
+          0, 0, 0, 1,
+          0, Math.SQRT1_2, 0, Math.SQRT1_2,
+          0, 1, 0, 0,
+          0, 1, 0, 0,
+        ]),
+      },
+    ],
+  };
+
+  const clip = res.registerAnimationClip({
+    label: 'Move_Walk_St_L180_Mock',
+    skeleton: skel,
+    glbAnim,
+    sampleRate: 20,
+    loop: false,
+  });
+
+  const nodeId = scene.createNode(INVALID_ID, { pos: [0, 0, 0], rot: [0, 0, 0, 1], scale: [1, 1, 1] });
+  const inst = new GPUAnimInstance(animSys, {
+    skeleton: skel,
+    nodeId,
+    skinOffset: 0,
+    alignedBoneCount: 16,
+    clip,
+    loop: false,
+  });
+
+  let facingYaw = 0;
+  let worldX = 0;
+  let worldZ = 0;
+  const vel = new Float32Array(3);
+  const qTmp = new Float32Array(4);
+  const dt = 0.05;
+
+  for (let i = 0; i < 20; i++) {
+    const rm = inst.advance(dt);
+    if (rm.active && inst.computeRootMotionVelocity(vel, { dt })) {
+      worldX += vel[0] * dt;
+      worldZ += vel[2] * dt;
+    }
+    if (Math.abs(rm.yaw) > 1e-6) {
+      facingYaw += rm.yaw;
+      scene.setLocalTransform(nodeId, { rot: Quat.fromEulerXYZ(qTmp, 0, facingYaw, 0) });
+    }
+  }
+
+  // 最终朝向应完整转过 +180°（PI），且世界位移应沿原空间 -Z 前进 -0.1m（而非被双重旋转成 +Z 倒退）
+  assert.ok(Math.abs(facingYaw - Math.PI) < 1e-2, `expected facingYaw ~PI, got ${facingYaw}`);
+  assert.ok(Math.abs(worldX) < 1e-2, `expected worldX ~0, got ${worldX}`);
+  assert.ok(Math.abs(worldZ - (-0.1)) < 1e-2, `expected worldZ ~-0.1 (forward after turn), got ${worldZ}`);
+});

@@ -15,6 +15,8 @@ import { Camera } from './Camera.js';
 import { AnimSM } from '../anim/AnimSM.js';
 import { createBlackboard } from './EntityBlackboard.js';
 import { RenderSyncSystem } from './RenderSyncSystem.js';
+import { NodeDebugDraw, serializeNodeDebugDrawConfig } from './NodeDebugDraw.js';
+import { CharacterController } from './CharacterController.js';
 import { DefaultPBRShader, createBoxMesh, createSphereMesh } from '../resource/ResourceManager.js';
 import { normalizeLogicalPath } from '../resource/VirtualFileSystem.js';
 
@@ -259,6 +261,10 @@ function serializeComponent(compName, comp, assets, builder) {
     if (comp.far !== undefined && Math.abs(comp.far - 200) > EPS) out.far = cleanFloat(comp.far);
     if (comp.renderTarget) out.renderTarget = comp.renderTarget;
     return out;
+  }
+
+  if (compName === 'nodeDebugDraw') {
+    return serializeNodeDebugDrawConfig(comp);
   }
 
   return { ...comp };
@@ -653,7 +659,7 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
         }
       }
     }
-    if (n.components.rigidBody || n.components.kcc) {
+    if (n.components.rigidBody || n.components.characterController || n.components.kcc) {
       needsPhysics = true;
     }
   }
@@ -718,6 +724,10 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
   const renderSync = new RenderSyncSystem(scene);
   /** @type {Array<{ id: string, camera: Camera, isMain: boolean }>} */
   const cameras = [];
+  /** @type {Map<string, NodeDebugDraw>} */
+  const debugDraws = new Map();
+  /** @type {Map<string, CharacterController>} */
+  const characterControllers = new Map();
 
   for (const n of sortedNodes) {
     const parentId = n.parent !== null ? (idToNodeId.get(n.parent) ?? INVALID_ID) : INVALID_ID;
@@ -911,6 +921,16 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
       cameras.push({ id: n.id, camera: cam, isMain: Boolean(c.camera.isMain) });
     }
 
+    if (c.nodeDebugDraw) {
+      const dd = new NodeDebugDraw(gpu, scene, {
+        nodeId,
+        label: `NodeDebugDraw_${n.id}`,
+        config: c.nodeDebugDraw,
+      });
+      await dd.init();
+      debugDraws.set(n.id, dd);
+    }
+
     if (physics && c.rigidBody) {
       const { crashcat, world, sync, objMoving, objStatic } = physics;
       const mtName = (c.rigidBody.motionType || 'static').toUpperCase();
@@ -941,25 +961,23 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
       physics.bodies.set(n.id, body);
     }
 
-    if (physics && c.kcc) {
-      const { crashcat, world, sync, objMoving } = physics;
-      const radius = c.kcc.radius ?? 0.35;
-      const halfCyl = c.kcc.halfHeightOfCylinder ?? 0.45;
-      const kccShape = crashcat.capsule.create({ radius, halfHeightOfCylinder: halfCyl });
-      const ch = crashcat.kcc.create(
-        {
-          shape: kccShape,
-          shapeOffset: c.kcc.shapeOffset ?? [0, halfCyl + radius, 0],
-          maxSlopeAngle: ((c.kcc.maxSlopeAngleDeg ?? 45) * Math.PI) / 180,
-          enhancedInternalEdgeRemoval: true,
-          innerRigidBody: { shape: kccShape, objectLayer: objMoving },
-        },
-        n.pos,
-        n.rot
-      );
-      crashcat.kcc.add(world, ch);
-      sync.bindKCC(nodeId, ch, { syncRotation: Boolean(c.kcc.syncRotation) });
-      physics.kccs.set(n.id, ch);
+    const ccCfg = c.characterController || c.kcc;
+    if (physics && ccCfg) {
+      const cc = new CharacterController({
+        scene,
+        nodeId,
+        physics,
+        config: ccCfg,
+        spawnPos: n.pos,
+        spawnRot: n.rot,
+        anim: animInstances.get(n.id) ?? null,
+        animSM: animSMs.get(n.id) ?? null,
+        blackboard: blackboards.get(n.id) ?? null,
+      });
+      characterControllers.set(n.id, cc);
+      if (cc.character) {
+        physics.kccs.set(n.id, cc.character);
+      }
     }
   }
 
@@ -972,6 +990,8 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
     animSMs,
     blackboards,
     renderSync,
+    debugDraws,
+    characterControllers,
     idToNodeId,
     nodeIdToId,
     netSyncNodes,
@@ -979,7 +999,18 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
     getAnim: (id) => animInstances.get(id) ?? null,
     getAnimSM: (id) => animSMs.get(id) ?? null,
     getBlackboard: (id) => blackboards.get(id) ?? null,
+    getDebugDraw: (id) => debugDraws.get(id) ?? null,
+    getCharacterController: (id) => characterControllers.get(id) ?? null,
+    updateDebugDraws(dt = 0, opts = {}) {
+      for (const dd of debugDraws.values()) {
+        dd.updateFromScene(dt, opts);
+      }
+    },
     dispose() {
+      for (const cc of characterControllers.values()) cc.dispose();
+      characterControllers.clear();
+      for (const dd of debugDraws.values()) dd.dispose();
+      debugDraws.clear();
       for (const bb of blackboards.values()) bb.dispose();
       blackboards.clear();
       renderSync.clear();

@@ -11,6 +11,7 @@
 import { LevelPageAllocator, INVALID_ID, PAGE_SIZE } from './LevelPageAllocator.js';
 import { GPUParticleSystem } from './GPUParticleSystem.js';
 import { GPUAnimationSystem } from './GPUAnimationSystem.js';
+import { PhysicsDebugDraw } from './PhysicsDebugDraw.js';
 import { SkinMesh } from './SkinMesh.js';
 import { SceneUniformSchema, SceneNodeSchema, NodePatchSchema } from '../rhi/StructSchema.js';
 import { getSharedLayouts } from '../rhi/SharedLayouts.js';
@@ -156,6 +157,7 @@ export class Scene {
     this.sceneUniformStaging = SceneUniformSchema.createArray(1);
     this.particles = new GPUParticleSystem(gpu, this);
     this.animations = new GPUAnimationSystem(gpu, this);
+    this.physicsDebugDraw = new PhysicsDebugDraw(gpu, this);
     /** @type {Array<{ visible?: boolean, encodeRender: (pass: GPURenderPassEncoder, ctx: object) => void }>} */
     this.forwardRenderables = [];
     this._renderCache = null;
@@ -856,6 +858,7 @@ export class Scene {
     }
     this.particles?.dispose();
     this.animations?.dispose();
+    this.physicsDebugDraw?.dispose();
     this.forwardRenderables.length = 0;
     this.sceneUniformBuffer?.destroy();
     this.nodesBuffer?.destroy();

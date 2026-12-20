@@ -184,6 +184,7 @@ function renderObjectPropertyTab(container, workspace) {
         const nodeLabel = nodeEntry.isRoot ? 'root' : nodeEntry.nodeName;
         for (const [compName, compVal] of Object.entries(nodeEntry.components || {})) {
           if (!compVal || typeof compVal !== 'object') continue;
+          if (compName === 'nodeDebugDraw') continue;
           const card = el('div', { className: 'ed-comp-card' },
             el('div', { className: 'ed-comp-head' },
               el('span', { text: compName }),
@@ -230,7 +231,7 @@ function renderObjectPropertyTab(container, workspace) {
               }));
               card.appendChild(btnRow);
             }
-          } else if (compName === 'kcc') {
+          } else if (compName === 'characterController' || compName === 'kcc') {
             card.appendChild(el('div', {
               className: 'ed-kv',
               text: `capsule: r=${compVal.radius ?? 0.35} | halfH=${compVal.halfHeightOfCylinder ?? 0.45}`,
@@ -283,6 +284,8 @@ function renderObjectPropertyTab(container, workspace) {
     }
   }
 
+  renderNodeDebugDrawSection(container, workspace, obj);
+
   container.appendChild(el('div', { className: 'ed-prop-divider' }));
   container.appendChild(el('div', { className: 'ed-toolbar-row' },
     createButton('Focus (F)', () => {
@@ -292,6 +295,78 @@ function renderObjectPropertyTab(container, workspace) {
     ...(obj.type !== 'prefab' ? [createButton('Save as Prefab...', () => workspace.saveSelectedAsPrefab())] : []),
     createButton('Delete', () => workspace.deleteObject(obj.id), { variant: 'danger' })
   ));
+}
+
+function renderNodeDebugDrawSection(container, workspace, obj) {
+  container.appendChild(el('div', { className: 'ed-prop-divider' }));
+  if (!obj.nodeDebugDrawConfig) {
+    container.appendChild(createButton('+ Add NodeDebugDraw', async () => {
+      await workspace.attachNodeDebugDraw(obj, {});
+      workspace.refreshPanels();
+    }));
+    return;
+  }
+
+  const cfg = obj.nodeDebugDrawConfig;
+  const apply = () => workspace.updateNodeDebugDrawConfig(obj, cfg);
+
+  const checkRow = (label, checked, onChange) => {
+    const input = el('input', {
+      type: 'checkbox',
+      checked: Boolean(checked),
+      onChange: (e) => {
+        onChange(Boolean(e.target?.checked));
+        apply();
+      },
+    });
+    return el('label', { className: 'ed-kv ed-checkbox-row' }, input, el('span', { text: label }));
+  };
+
+  const numRow = (label, value, opts, onChange) =>
+    createFieldRow(
+      label,
+      createNumberInput(value, {
+        ...opts,
+        onChange: (v) => {
+          if (!Number.isFinite(v)) return;
+          onChange(opts.integer ? Math.round(v) : v);
+          apply();
+        },
+      })
+    );
+
+  const card = el('div', { className: 'ed-comp-card' },
+    el('div', { className: 'ed-comp-head' },
+      el('span', { text: 'NodeDebugDraw' }),
+      createButton('Remove', () => workspace.removeNodeDebugDraw(obj), { variant: 'danger' })
+    )
+  );
+
+  card.appendChild(checkRow('Enabled', cfg.enabled, (v) => { cfg.enabled = v; }));
+  card.appendChild(checkRow('Depth Test', cfg.depthTest, (v) => { cfg.depthTest = v; }));
+
+  card.appendChild(el('div', { className: 'ed-prop-divider' }));
+  card.appendChild(checkRow('Foot Grid (Snap to Grid)', cfg.footGrid.enabled, (v) => { cfg.footGrid.enabled = v; }));
+  card.appendChild(checkRow('Snap to Grid', cfg.footGrid.snapToGrid, (v) => { cfg.footGrid.snapToGrid = v; }));
+  card.appendChild(checkRow('Follow Foot Y', cfg.footGrid.followY, (v) => { cfg.footGrid.followY = v; }));
+  card.appendChild(numRow('Grid Size (m)', cfg.footGrid.size, { step: 1, min: 1, max: 100 }, (v) => { cfg.footGrid.size = v; }));
+  card.appendChild(numRow('Cell Size (m)', cfg.footGrid.cellSize, { step: 0.25, min: 0.05, max: 10 }, (v) => { cfg.footGrid.cellSize = v; }));
+  card.appendChild(numRow('Subdivisions', cfg.footGrid.subDivisions, { step: 1, min: 1, max: 10, integer: true }, (v) => { cfg.footGrid.subDivisions = v; }));
+
+  card.appendChild(el('div', { className: 'ed-prop-divider' }));
+  card.appendChild(checkRow('Foot Ring', cfg.footRing.enabled, (v) => { cfg.footRing.enabled = v; }));
+  card.appendChild(numRow('Ring Radius (m)', cfg.footRing.radius, { step: 0.05, min: 0.05, max: 5 }, (v) => { cfg.footRing.radius = v; }));
+
+  card.appendChild(el('div', { className: 'ed-prop-divider' }));
+  card.appendChild(checkRow('Local Axes', cfg.axes.enabled, (v) => { cfg.axes.enabled = v; }));
+  card.appendChild(checkRow('Velocity Arrow', cfg.velocity.enabled, (v) => { cfg.velocity.enabled = v; }));
+  card.appendChild(checkRow('Move Trail', cfg.trail.enabled, (v) => { cfg.trail.enabled = v; }));
+  card.appendChild(createButton('Clear Trail', () => {
+    obj.nodeDebugDraw?.clearTrail?.();
+    workspace.app?.pieSession?.clearNodeDebugDrawTrail?.();
+  }));
+
+  container.appendChild(card);
 }
 
 function renderNavSettingsSubTab(container, workspace) {

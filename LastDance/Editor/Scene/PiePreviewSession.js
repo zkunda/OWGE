@@ -6,6 +6,7 @@
  */
 
 import { Scene } from '../../src/scene/Scene.js';
+import { NodeDebugDraw } from '../../src/scene/NodeDebugDraw.js';
 import { INVALID_ID } from '../../src/scene/LevelPageAllocator.js';
 import { PhysicsSync } from '../../src/scene/PhysicsSync.js';
 import { AnimSM } from '../../src/anim/AnimSM.js';
@@ -44,11 +45,12 @@ export async function createEditorPieSession(host) {
   const sync = new PhysicsSync(pieScene, world);
   const staticBodies = [];
 
-  const addBox = (pos, size, mat) => {
+  const addBox = (pos, size, mat, rot = [0, 0, 0, 1]) => {
     pieScene.createMeshNode({
       mesh: sceneWorkspace.boxMesh,
       material: mat,
       pos,
+      rot,
       scale: size,
       castShadow: size[1] < 20,
     });
@@ -57,26 +59,34 @@ export async function createEditorPieSession(host) {
       objectLayer: objStatic,
       motionType: crashcat.MotionType.STATIC,
       position: pos,
+      quaternion: rot,
     });
     staticBodies.push(body);
   };
 
-  // 复制地面与场景中的静态参照 Box
+  // 复制地面与场景中的静态参照 Box（含斜坡旋转）
   addBox([0, -0.25, 0], [40, 0.5, 40], sceneWorkspace.floorMat);
   for (const obj of sceneWorkspace.objects) {
     if (obj.type === 'box' && obj.nodeId !== INVALID_ID) {
       const p0 = obj.nodeId * 3;
+      const q0 = obj.nodeId * 4;
       const pos = [
         sceneWorkspace.scene.localPos[p0],
         sceneWorkspace.scene.localPos[p0 + 1],
         sceneWorkspace.scene.localPos[p0 + 2],
+      ];
+      const rot = [
+        sceneWorkspace.scene.localRot[q0],
+        sceneWorkspace.scene.localRot[q0 + 1],
+        sceneWorkspace.scene.localRot[q0 + 2],
+        sceneWorkspace.scene.localRot[q0 + 3],
       ];
       const size = [
         sceneWorkspace.scene.localScale[p0],
         sceneWorkspace.scene.localScale[p0 + 1],
         sceneWorkspace.scene.localScale[p0 + 2],
       ];
-      addBox(pos, size, sceneWorkspace.defaultMat);
+      addBox(pos, size, sceneWorkspace.defaultMat, rot);
     }
   }
 
@@ -91,6 +101,7 @@ export async function createEditorPieSession(host) {
   let playerAnim = null;
   let playerAnimSM = null;
   let playerBlackboard = null;
+  let playerDebugDraw = null;
   let idleClip = null;
   let runClip = null;
 
@@ -146,6 +157,15 @@ export async function createEditorPieSession(host) {
     } else if (idleClip) {
       playerAnim.setClipAsync(idleClip, { loop: true });
     }
+
+    if (charObj.nodeDebugDrawConfig && playerNodeId !== INVALID_ID) {
+      playerDebugDraw = new NodeDebugDraw(gpu, pieScene, {
+        nodeId: playerNodeId,
+        label: 'PIE_NodeDebugDraw',
+        config: charObj.nodeDebugDrawConfig,
+      });
+      await playerDebugDraw.init();
+    }
   }
 
   await renderer.warmUpScene(pieScene);
@@ -192,6 +212,7 @@ export async function createEditorPieSession(host) {
     });
   } catch (err) {
     framework?.dispose?.();
+    playerDebugDraw?.dispose?.();
     playerBlackboard?.dispose?.();
     playerAnim?.dispose();
     sync.clear();
@@ -239,6 +260,50 @@ export async function createEditorPieSession(host) {
     ctrl.pitch = snap.pitch;
   }
 
+  function syncReplayDebugDraw() {
+    if (!replayCtrl || !playerDebugDraw || playerNodeId === INVALID_ID) return;
+    const frame = replayCtrl.currentFrame;
+    const snap = frame?.objects?.find((o) => o.nodeId === playerNodeId);
+    if (!snap) return;
+
+    const frames = replayCtrl.recording?.frames || [];
+    const curIdx = replayCtrl.frameIndex;
+    const trailPts = [];
+    const minDist = playerDebugDraw.config.trail.minDist;
+    let lastPt = null;
+    for (let i = 0; i <= curIdx && i < frames.length; i++) {
+      const s = frames[i]?.objects?.find((o) => o.nodeId === playerNodeId);
+      if (!s?.pos) continue;
+      if (!lastPt || Math.hypot(s.pos[0] - lastPt[0], s.pos[1] - lastPt[1], s.pos[2] - lastPt[2]) >= minDist) {
+        trailPts.push(s.pos);
+        lastPt = s.pos;
+      }
+    }
+    if (lastPt && Math.hypot(snap.pos[0] - lastPt[0], snap.pos[1] - lastPt[1], snap.pos[2] - lastPt[2]) > 1e-4) {
+      trailPts.push(snap.pos);
+    }
+    playerDebugDraw.setTrailPoints(trailPts);
+
+    let vel = null;
+    if (curIdx > 0 && frames[curIdx - 1]) {
+      const prevFrame = frames[curIdx - 1];
+      const prevSnap = prevFrame.objects?.find((o) => o.nodeId === playerNodeId);
+      const dt = Math.max(1e-4, (frame.timeSec ?? 0) - (prevFrame.timeSec ?? 0));
+      if (prevSnap?.pos) {
+        vel = [
+          (snap.pos[0] - prevSnap.pos[0]) / dt,
+          (snap.pos[1] - prevSnap.pos[1]) / dt,
+          (snap.pos[2] - prevSnap.pos[2]) / dt,
+        ];
+      }
+    }
+    playerDebugDraw.updateFromPose(snap.pos, snap.rot, {
+      velocity: vel,
+      recordTrail: false,
+      forceRebuild: true,
+    });
+  }
+
   function syncReplayCapsule() {
     if (!replayCtrl || !framework || playerNodeId === INVALID_ID) return;
     const frame = replayCtrl.currentFrame;
@@ -248,6 +313,7 @@ export async function createEditorPieSession(host) {
       ? snap.animSM.params.isGrounded
       : (framework.isOnGround?.() ?? true);
     framework.syncKccDebugFromPose?.(snap.pos, snap.rot, onGround);
+    syncReplayDebugDraw();
   }
 
   function refreshReplayDebugPanels() {
@@ -448,6 +514,29 @@ export async function createEditorPieSession(host) {
     toggleAnimSMDebug() {
       return setAnimSMDebugEnabled(!animDebugActive);
     },
+    async setNodeDebugDrawConfig(nextConfig) {
+      if (!nextConfig) {
+        playerDebugDraw?.dispose?.();
+        playerDebugDraw = null;
+        return;
+      }
+      if (!playerDebugDraw && playerNodeId !== INVALID_ID) {
+        playerDebugDraw = new NodeDebugDraw(gpu, pieScene, {
+          nodeId: playerNodeId,
+          label: 'PIE_NodeDebugDraw',
+          config: nextConfig,
+        });
+        await playerDebugDraw.init();
+      } else {
+        playerDebugDraw?.setConfig(nextConfig);
+      }
+      if (replayCtrl) {
+        syncReplayDebugDraw();
+      }
+    },
+    clearNodeDebugDrawTrail() {
+      playerDebugDraw?.clearTrail?.();
+    },
     update(_timeSec, deltaSec, aspect) {
       if (replayCtrl) {
         const changed = replayCtrl.update(deltaSec);
@@ -465,6 +554,10 @@ export async function createEditorPieSession(host) {
       }
 
       framework.update(deltaSec, aspect);
+      if (playerDebugDraw && playerNodeId !== INVALID_ID) {
+        const vel = framework.character?.linearVelocity ?? null;
+        playerDebugDraw.updateFromScene(deltaSec, { velocity: vel, recordTrail: true });
+      }
       if (recorder.recording) {
         recorder.captureFrame(deltaSec);
         const sec = Math.floor(recorder.elapsedSec);
@@ -498,6 +591,8 @@ export async function createEditorPieSession(host) {
         setAnimSMDebugEnabled(false);
       }
       framework.dispose();
+      playerDebugDraw?.dispose?.();
+      playerDebugDraw = null;
       playerBlackboard?.dispose?.();
       playerAnim?.dispose();
       sync.clear();

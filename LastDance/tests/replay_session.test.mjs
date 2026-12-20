@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { AnimRecorder, ReplayController } from '../Editor/Core/ReplaySession.js';
 import { OrbitCameraController } from '../Editor/Core/OrbitCameraController.js';
 import { StandaloneFramework } from '../src/framework/StandaloneFramework.js';
+import { PhysicsDebugDraw } from '../src/scene/PhysicsDebugDraw.js';
 
 function approx(actual, expected, eps = 1e-4, msg = '') {
   assert.ok(Math.abs(actual - expected) <= eps, `${msg} expected ${expected}, got ${actual}`);
@@ -207,8 +208,16 @@ test('StandaloneFramework.syncKccDebugFromPose updates capsule and arrow without
   let lastShapeCall = null;
   let lastLines = null;
 
-  fw.showCapsule = true;
+  const physDbg = new PhysicsDebugDraw(null, null);
+  physDbg.showCapsule = true;
+  physDbg.capsuleLines = {
+    setLines(verts, cols, numLines) {
+      lastLines = { verts, cols, numLines };
+    },
+  };
+
   fw.loaded = {
+    scene: { physicsDebugDraw: physDbg },
     physics: {
       crashcat: {
         debug: {
@@ -228,15 +237,13 @@ test('StandaloneFramework.syncKccDebugFromPose updates capsule and arrow without
       },
     },
   };
-  fw.character = {
-    shape: {},
-    position: [0, 0.05, 6],
-    quaternion: [0, 0, 0, 1],
-    shapeOffset: [0, 0.8, 0],
-  };
-  fw.kccLines = {
-    setLines(verts, cols, numLines) {
-      lastLines = { verts, cols, numLines };
+  fw.playerController = {
+    facingYaw: 0,
+    character: {
+      shape: {},
+      position: [0, 0.05, 6],
+      quaternion: [0, 0, 0, 1],
+      shapeOffset: [0, 0.8, 0],
     },
   };
 

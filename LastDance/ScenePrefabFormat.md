@@ -302,6 +302,15 @@
 - `src`: `string`（必填，VFS 逻辑路径，如 `"/prefabs/player_child.prefab.json"`）。
 - `overrides`: `Record<string, Partial<NodeDef>>`（可选，键为 Prefab 内部的局部节点 `id`；支持嵌套 Prefab 路径如 `"sub_prefab/child_id"`）。
 
+#### 9. `nodeDebugDraw`（节点调试线框 `NodeDebugDraw`）
+映射到 `new NodeDebugDraw(gpu, scene, { nodeId, config })`（基于 `Lines3D`），用于绘制节点脚底参考网格、精确落点圆环、局部坐标轴、速度矢量与移动轨迹：
+- `enabled` (`boolean`, 默认 `true`)、`depthTest` (`boolean`, 默认 `true`)。
+- `footGrid`: `{ enabled?: true, size?: 30, cellSize?: 1.0, subDivisions?: 1, snapToGrid?: true, followY?: false, yOffset?: 0.005, majorColor?, minorColor?, accentColor? }`（`snapToGrid: true` 时网格钉在世界坐标整数刻度上并随角色窗口滚动，便于精确观察步幅与移动距离）。
+- `footRing`: `{ enabled?: true, radius?: 0.4, segments?: 32, yOffset?: 0.008, color? }`（紧跟节点脚底精确位置）。
+- `axes`: `{ enabled?: true, length?: 0.6, yOffset?: 0.01 }`（随节点旋转的 RGB 局部三轴）。
+- `velocity`: `{ enabled?: true, scale?: 0.25, minSpeed?: 0.05, yOffset?: 0.03, color? }`（实时速度矢量箭头）。
+- `trail`: `{ enabled?: true, maxPoints?: 200, minDist?: 0.05, yOffset?: 0.012, colorStart?, colorEnd? }`（脚底移动轨迹折线，支持回放重建）。
+
 ---
 
 ## 5. Prefab 实例化与 Override 合并规则

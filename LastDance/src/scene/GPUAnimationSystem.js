@@ -80,6 +80,16 @@ function rmQuatRotateVec3(out, q, vx, vy, vz) {
   out[2] = vz + qw * tz + (qx * ty - qy * tx);
 }
 
+function rmQuatConjRotateVec3(out, q, vx, vy, vz) {
+  const qx = -q[0], qy = -q[1], qz = -q[2], qw = q[3];
+  const tx = 2 * (qy * vz - qz * vy);
+  const ty = 2 * (qz * vx - qx * vz);
+  const tz = 2 * (qx * vy - qy * vx);
+  out[0] = vx + qw * tx + (qy * tz - qz * ty);
+  out[1] = vy + qw * ty + (qz * tx - qx * tz);
+  out[2] = vz + qw * tz + (qx * ty - qy * tx);
+}
+
 function rmQuatToYaw(q) {
   const x = q[0], y = q[1], z = q[2], w = q[3];
   return Math.atan2(2 * (w * y + x * z), 1 - 2 * (y * y + z * z));
@@ -147,9 +157,15 @@ function sampleRootTrackDelta(track, prevTime, currTime, loop, outPos, outRot) {
     if (Math.abs(t1 - t0) <= 1e-7) return true;
     sampleRootTrackAt(track, t0, _rmTmpPos0, _rmTmpRot0);
     sampleRootTrackAt(track, t1, _rmTmpPos1, _rmTmpRot1);
-    outPos[0] = _rmTmpPos1[0] - _rmTmpPos0[0];
-    outPos[1] = _rmTmpPos1[1] - _rmTmpPos0[1];
-    outPos[2] = _rmTmpPos1[2] - _rmTmpPos0[2];
+    // track.pos 相对 frame0 存储，需左乘 conj(rot(t0)) 转到 t0 时刻局部坐标系，
+    // 避免 XZ_YAW/FULL_3D 累加 rm.yaw 到节点朝向后再旋转位移时产生双重旋转（如 180° 转身向后退）
+    rmQuatConjRotateVec3(
+      outPos,
+      _rmTmpRot0,
+      _rmTmpPos1[0] - _rmTmpPos0[0],
+      _rmTmpPos1[1] - _rmTmpPos0[1],
+      _rmTmpPos1[2] - _rmTmpPos0[2]
+    );
     rmQuatConjMul(outRot, _rmTmpRot0, _rmTmpRot1);
     return true;
   }
@@ -164,9 +180,13 @@ function sampleRootTrackDelta(track, prevTime, currTime, loop, outPos, outRot) {
   sampleRootTrackAt(track, t1, _rmTmpPos1, _rmTmpRot1);
 
   if (cycles === 0) {
-    outPos[0] = _rmTmpPos1[0] - _rmTmpPos0[0];
-    outPos[1] = _rmTmpPos1[1] - _rmTmpPos0[1];
-    outPos[2] = _rmTmpPos1[2] - _rmTmpPos0[2];
+    rmQuatConjRotateVec3(
+      outPos,
+      _rmTmpRot0,
+      _rmTmpPos1[0] - _rmTmpPos0[0],
+      _rmTmpPos1[1] - _rmTmpPos0[1],
+      _rmTmpPos1[2] - _rmTmpPos0[2]
+    );
     rmQuatConjMul(outRot, _rmTmpRot0, _rmTmpRot1);
     return true;
   }
@@ -175,9 +195,13 @@ function sampleRootTrackDelta(track, prevTime, currTime, loop, outPos, outRot) {
   const endPosX = track.pos[endIdx * 3 + 0];
   const endPosY = track.pos[endIdx * 3 + 1];
   const endPosZ = track.pos[endIdx * 3 + 2];
-  outPos[0] = (_rmTmpPos1[0] - _rmTmpPos0[0]) + cycles * endPosX;
-  outPos[1] = (_rmTmpPos1[1] - _rmTmpPos0[1]) + cycles * endPosY;
-  outPos[2] = (_rmTmpPos1[2] - _rmTmpPos0[2]) + cycles * endPosZ;
+  rmQuatConjRotateVec3(
+    outPos,
+    _rmTmpRot0,
+    (_rmTmpPos1[0] - _rmTmpPos0[0]) + cycles * endPosX,
+    (_rmTmpPos1[1] - _rmTmpPos0[1]) + cycles * endPosY,
+    (_rmTmpPos1[2] - _rmTmpPos0[2]) + cycles * endPosZ
+  );
 
   // 跨循环边界旋转组合：conj(rot(t0)) * rot(dur)^cycles * rot(t1)
   _rmTmpRotEnd[0] = track.rot[endIdx * 4 + 0];

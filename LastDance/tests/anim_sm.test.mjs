@@ -606,3 +606,66 @@ test('AnimSM compiles per-blueprint meta.syncMarkers into O(1) integer IDs while
   assert.equal(sm.activeStateName, 'run');
   assert.ok(sm._blendStack[0].time >= 0.36 && sm._blendStack[0].time <= 0.48, `got ${sm._blendStack[0].time}`);
 });
+
+test('AnimSM isolates top driveYaw/driveVelocity root motion from fading-out states (prevents 90-deg turn dilution)', () => {
+  const clips = {
+    RunStop: { label: 'RunStop', duration: 0.4, loop: false },
+    Idle: { label: 'Idle', duration: 1.0, loop: true },
+    TurnL90: { label: 'TurnL90', duration: 0.2, loop: false },
+  };
+  let lastPlan = null;
+  const mockGpuAnim = {
+    applyBlendPlan(plan) {
+      lastPlan = {
+        baseCount: plan.baseCount,
+        labels: Array.from({ length: plan.baseCount }, (_, i) => plan.baseClips[i]?.label),
+        baseWeights: Array.from(plan.baseWeights.slice(0, plan.baseCount)),
+        baseRMWeights: Array.from(plan.baseRMWeights.slice(0, plan.baseCount)),
+      };
+      return { active: true, yaw: 0, mode: 'XZ_YAW', useGravity: true };
+    },
+  };
+
+  class TurnIsolationSM {
+    params = {
+      goIdle: { type: 'bool', value: false },
+      turnL: { type: 'bool', value: false },
+    };
+    entry = 'run_stop';
+    states = {
+      run_stop: { clip: 'RunStop', loop: false },
+      idle: { clip: 'Idle', loop: true },
+      start_turn: { clip: 'TurnL90', loop: false, driveYaw: true, driveVelocity: true },
+    };
+    constructor({ Cond }) {
+      this.transitions = [
+        { from: 'run_stop', to: 'idle', when: Cond.isTrue('goIdle'), duration: 0.26 },
+        { from: 'idle', to: 'start_turn', when: Cond.isTrue('turnL'), duration: 0.08 },
+      ];
+    }
+  }
+
+  const sm = new AnimSM(TurnIsolationSM, mockGpuAnim, {
+    validate: true,
+    clipResolver: (name) => clips[name] || null,
+  });
+
+  // run_stop -> idle (0.26s 淡出进行中)
+  sm.set('goIdle', true);
+  sm.update(0.05);
+  assert.equal(sm.activeStateName, 'idle');
+
+  // 立刻按 90° 转向：idle -> start_turn (0.08s 淡入)，此时 run_stop 仍在 _blendStack 中淡出
+  sm.set('turnL', true);
+  sm.update(0.03);
+  assert.equal(sm.activeStateName, 'start_turn');
+  assert.ok(lastPlan);
+
+  const stopIdx = lastPlan.labels.indexOf('RunStop');
+  const turnIdx = lastPlan.labels.indexOf('TurnL90');
+  assert.ok(stopIdx !== -1, 'RunStop should still be fading out for smooth pose blend');
+  assert.ok(turnIdx !== -1, 'TurnL90 should be active in blend plan');
+  assert.ok(lastPlan.baseWeights[stopIdx] > 0.05, 'RunStop keeps pose weight');
+  assert.equal(lastPlan.baseRMWeights[stopIdx], 0, 'Fading-out RunStop must NOT dilute TurnL90 root motion');
+  assert.ok(lastPlan.baseRMWeights[turnIdx] > 0, 'TurnL90 exclusively drives root motion');
+});

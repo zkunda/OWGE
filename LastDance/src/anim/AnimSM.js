@@ -764,27 +764,33 @@ export class AnimSM {
     const smScale = 1.0 - fmWeight;
 
     if (smScale > 1e-4) {
+      const topIdx = this._blendStack.length - 1;
+      const topState = topIdx >= 0 ? this._blendStack[topIdx]?.state : null;
+      // 当顶层状态显式声明 driveVelocity / driveYaw 时，底层正在淡出的旧状态仅参与骨骼姿态混合，
+      // 屏蔽其 Root Motion 权重，避免 run_stop / 上一次转身尾帧稀释新转身的 Δyaw（如 90° 被稀释成 45°）。
+      const isolateTopRM = Boolean(topState && (topState.driveVelocity || topState.driveYaw));
       for (let i = 0; i < this._blendStack.length; i++) {
         const entry = this._blendStack[i];
         const w = entry.currentWeight * smScale;
         if (w <= 1e-4) continue;
         const st = entry.state;
+        const entryIgnoreRM = Boolean(st.ignoreRootMotion || (isolateTopRM && i < topIdx));
         if (st.type === 'clip') {
-          this._pushRawClip(st.clip, entry.prevTime, entry.time, st.loop, w, st.ignoreRootMotion);
+          this._pushRawClip(st.clip, entry.prevTime, entry.time, st.loop, w, entryIgnoreRM);
           this._collectClipNotifies(st.clipName, entry.prevTime, entry.time, st.duration, st.loop);
         } else if (st.type === 'selector') {
-          this._pushRawClip(entry.selectedClip, entry.prevTime, entry.time, st.loop, w, st.ignoreRootMotion);
+          this._pushRawClip(entry.selectedClip, entry.prevTime, entry.time, st.loop, w, entryIgnoreRM);
           this._collectClipNotifies(entry.selectedClipName, entry.prevTime, entry.time, entry.duration, st.loop);
         } else if (st.type === 'blend1d' && st.samples.length > 0) {
           const val = Number(this.get(st.param)) || 0;
           const samples = st.samples;
           if (samples.length === 1 || val <= samples[0].value) {
             const s = samples[0];
-            this._pushRawClip(s.clip, entry.prevTime, entry.time, st.loop, w, st.ignoreRootMotion || s.ignoreRootMotion);
+            this._pushRawClip(s.clip, entry.prevTime, entry.time, st.loop, w, entryIgnoreRM || s.ignoreRootMotion);
             this._collectClipNotifies(s.clipName, entry.prevTime, entry.time, s.clip?.duration || st.duration, st.loop);
           } else if (val >= samples[samples.length - 1].value) {
             const s = samples[samples.length - 1];
-            this._pushRawClip(s.clip, entry.prevTime, entry.time, st.loop, w, st.ignoreRootMotion || s.ignoreRootMotion);
+            this._pushRawClip(s.clip, entry.prevTime, entry.time, st.loop, w, entryIgnoreRM || s.ignoreRootMotion);
             this._collectClipNotifies(s.clipName, entry.prevTime, entry.time, s.clip?.duration || st.duration, st.loop);
           } else {
             let idx = 0;
@@ -793,8 +799,8 @@ export class AnimSM {
             const s1 = samples[idx + 1];
             const span = Math.max(1e-6, s1.value - s0.value);
             const alpha = (val - s0.value) / span;
-            this._pushRawClip(s0.clip, entry.prevTime, entry.time, st.loop, w * (1 - alpha), st.ignoreRootMotion || s0.ignoreRootMotion);
-            this._pushRawClip(s1.clip, entry.prevTime, entry.time, st.loop, w * alpha, st.ignoreRootMotion || s1.ignoreRootMotion);
+            this._pushRawClip(s0.clip, entry.prevTime, entry.time, st.loop, w * (1 - alpha), entryIgnoreRM || s0.ignoreRootMotion);
+            this._pushRawClip(s1.clip, entry.prevTime, entry.time, st.loop, w * alpha, entryIgnoreRM || s1.ignoreRootMotion);
             if (1 - alpha >= 0.5) {
               this._collectClipNotifies(s0.clipName, entry.prevTime, entry.time, s0.clip?.duration || st.duration, st.loop);
             } else {

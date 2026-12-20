@@ -19,6 +19,11 @@ import {
 import { createBlackboard } from '../../src/scene/EntityBlackboard.js';
 import { Quat } from '../../src/math/Math.js';
 import { Lines3D } from '../../src/scene/Lines3D.js';
+import {
+  NodeDebugDraw,
+  normalizeNodeDebugDrawConfig,
+  serializeNodeDebugDrawConfig,
+} from '../../src/scene/NodeDebugDraw.js';
 import { Primitives3D } from '../../src/scene/Primitives3D.js';
 import {
   DEFAULT_NAVMESH_CONFIG,
@@ -213,23 +218,35 @@ export class SceneWorkspace {
     this.app.setStatus(doc.name || 'NetArena_30x20');
   }
 
-  addBox({ name = null, pos = [0, 0.5, 0], scale = [1, 1, 1] } = {}) {
+  addBox({ name = null, pos = [0, 0.5, 0], rot = [0, 0, 0, 1], scale = [1, 1, 1] } = {}) {
     const id = `obj_${this._idCounter++}`;
     const nodeId = this.scene.createMeshNode({
       mesh: this.boxMesh,
       material: this.defaultMat,
       pos,
+      rot,
       scale,
       castShadow: true,
     });
     const entryName = name || `Box_${this._idCounter - 1}`;
+    const r2d = 180 / Math.PI;
+    const [qx, qy, qz, qw] = rot;
+    const sinrCosp = 2 * (qw * qx + qy * qz);
+    const cosrCosp = 1 - 2 * (qx * qx + qy * qy);
+    const sinp = Math.max(-1, Math.min(1, 2 * (qw * qy - qz * qx)));
+    const sinyCosp = 2 * (qw * qz + qx * qy);
+    const cosyCosp = 1 - 2 * (qy * qy + qz * qz);
     const entry = {
       id,
       name: entryName,
       nameLower: entryName.toLowerCase(),
       type: 'box',
       nodeId,
-      eulerDeg: [0, 0, 0],
+      eulerDeg: [
+        Math.round(Math.atan2(sinrCosp, cosrCosp) * r2d * 100) / 100,
+        Math.round(Math.asin(sinp) * r2d * 100) / 100,
+        Math.round(Math.atan2(sinyCosp, cosyCosp) * r2d * 100) / 100,
+      ],
     };
     this.objects.push(entry);
     this.objectMap.set(id, entry);
@@ -411,6 +428,10 @@ export class SceneWorkspace {
 
   _disposeObjectRuntime(obj) {
     if (!obj) return;
+    if (obj.nodeDebugDraw) {
+      obj.nodeDebugDraw.dispose();
+      obj.nodeDebugDraw = null;
+    }
     if (obj.animInst) {
       obj.animInst.dispose();
       obj.animInst = null;
@@ -474,6 +495,7 @@ export class SceneWorkspace {
     let primaryGlbAsset = null;
     let primaryAnimSMPath = null;
     let primaryKccConfig = null;
+    let primaryNodeDebugDrawConfig = null;
 
     for (const n of sorted) {
       const isRoot = n.id === '__root__';
@@ -575,8 +597,12 @@ export class SceneWorkspace {
           glbAsset: nodeGlbAsset,
         });
       }
-      if (n.components.kcc && !primaryKccConfig) {
-        primaryKccConfig = { ...n.components.kcc };
+      const ccComp = n.components.characterController || n.components.kcc;
+      if (ccComp && !primaryKccConfig) {
+        primaryKccConfig = { ...ccComp };
+      }
+      if (n.components.nodeDebugDraw && !primaryNodeDebugDrawConfig) {
+        primaryNodeDebugDrawConfig = normalizeNodeDebugDrawConfig(n.components.nodeDebugDraw);
       }
       if (n.components.particle?.effect) {
         editableResources.push({
@@ -595,19 +621,64 @@ export class SceneWorkspace {
       glbAsset: primaryGlbAsset,
       animSMPath: primaryAnimSMPath,
       kccConfig: primaryKccConfig,
+      nodeDebugDrawConfig: primaryNodeDebugDrawConfig,
       editableResources,
       componentEntries,
     };
   }
 
-  async spawnPrefab(logicalPath, { name = null, pos = [0, 0, 0], rot = [0, 0, 0, 1], scale = [1, 1, 1], overrides = {} } = {}) {
+  async attachNodeDebugDraw(obj, rawConfig = {}) {
+    if (!obj || obj.nodeId === INVALID_ID) return null;
+    const cfg = normalizeNodeDebugDrawConfig(rawConfig);
+    obj.nodeDebugDrawConfig = cfg;
+    if (obj.nodeDebugDraw) {
+      obj.nodeDebugDraw.setConfig(cfg);
+      obj.nodeDebugDraw.updateFromScene(0, { recordTrail: false, forceRebuild: true });
+      return obj.nodeDebugDraw;
+    }
+    const dd = new NodeDebugDraw(this.app.gpu, this.scene, {
+      nodeId: obj.nodeId,
+      label: `Editor_NodeDebugDraw_${obj.id}`,
+      config: cfg,
+    });
+    await dd.init();
+    obj.nodeDebugDraw = dd;
+    this.app?.pieSession?.setNodeDebugDrawConfig?.(cfg);
+    return dd;
+  }
+
+  updateNodeDebugDrawConfig(obj, nextConfig) {
+    if (!obj) return;
+    const cfg = normalizeNodeDebugDrawConfig(nextConfig);
+    obj.nodeDebugDrawConfig = cfg;
+    if (obj.nodeDebugDraw) {
+      obj.nodeDebugDraw.setConfig(cfg);
+    }
+    this.app?.pieSession?.setNodeDebugDrawConfig?.(cfg);
+  }
+
+  removeNodeDebugDraw(obj) {
+    if (!obj) return;
+    if (obj.nodeDebugDraw) {
+      obj.nodeDebugDraw.dispose();
+      obj.nodeDebugDraw = null;
+    }
+    obj.nodeDebugDrawConfig = null;
+    this.app?.pieSession?.setNodeDebugDrawConfig?.(null);
+    this.refreshPanels();
+  }
+
+  async spawnPrefab(logicalPath, { name = null, pos = [0, 0, 0], rot = [0, 0, 0, 1], scale = [1, 1, 1], overrides = {}, nodeDebugDraw = null } = {}) {
     const normPath = normalizeLogicalPath(logicalPath);
     const id = `obj_${this._idCounter++}`;
     const rootNodeId = this.scene.createNode({ pos, rot, scale });
-    const { prefabDoc, childNodeIds, childAnims, glbAsset, animSMPath, kccConfig, editableResources, componentEntries } =
+    const { prefabDoc, childNodeIds, childAnims, glbAsset, animSMPath, kccConfig, nodeDebugDrawConfig, editableResources, componentEntries } =
       await this._buildPrefabInstanceNodes(rootNodeId, normPath, overrides);
 
     const entryName = name || prefabDoc.name || normPath.split('/').pop().replace(/\.prefab\.json$/i, '');
+    const mergedDebugDrawConfig = nodeDebugDraw
+      ? normalizeNodeDebugDrawConfig(nodeDebugDraw)
+      : nodeDebugDrawConfig;
     const entry = {
       id,
       name: entryName,
@@ -622,11 +693,16 @@ export class SceneWorkspace {
       glbAsset,
       animSMPath,
       kccConfig,
+      nodeDebugDrawConfig: mergedDebugDrawConfig || null,
+      nodeDebugDraw: null,
       editableResources,
       componentEntries,
       blackboard: createBlackboard({ entityId: id }),
       eulerDeg: [0, 0, 0],
     };
+    if (mergedDebugDrawConfig) {
+      await this.attachNodeDebugDraw(entry, mergedDebugDrawConfig);
+    }
     this.objects.push(entry);
     this.objectMap.set(id, entry);
     this.selectedId = id;
@@ -744,6 +820,9 @@ export class SceneWorkspace {
       } else if (obj.type === 'skinned_glb' && obj.vfsPath) {
         components.mesh = { model: obj.vfsPath };
         components.animation = { clip: obj.animInst?.currentClip?.label || null };
+      }
+      if (obj.nodeDebugDrawConfig) {
+        components.nodeDebugDraw = serializeNodeDebugDrawConfig(obj.nodeDebugDrawConfig);
       }
 
       nodes.push({
@@ -954,7 +1033,14 @@ export class SceneWorkspace {
         const ref = comps.prefab.ref ?? comps.prefab.src;
         const pPath = typeof ref === 'number' ? assets.prefabs?.[ref] : ref;
         if (pPath) {
-          await this.spawnPrefab(pPath, { name: raw.name || raw.id, pos, rot, scale, overrides: comps.prefab.overrides || {} });
+          await this.spawnPrefab(pPath, {
+            name: raw.name || raw.id,
+            pos,
+            rot,
+            scale,
+            overrides: comps.prefab.overrides || {},
+            nodeDebugDraw: comps.nodeDebugDraw || null,
+          });
           continue;
         }
       }
@@ -962,12 +1048,18 @@ export class SceneWorkspace {
         const mRef = comps.mesh.model ?? comps.mesh.src;
         const mPath = typeof mRef === 'number' ? assets.models?.[mRef] : mRef;
         if (mPath && this.app.resources.vfs.exists(mPath)) {
-          await this.spawnGLBFromVFS(mPath, { pos, scale });
+          const spawned = await this.spawnGLBFromVFS(mPath, { pos, scale });
+          if (spawned && comps.nodeDebugDraw) {
+            await this.attachNodeDebugDraw(spawned, comps.nodeDebugDraw);
+          }
           continue;
         }
       }
       if (comps.mesh?.primitive === 'box') {
-        this.addBox({ name: raw.name || raw.id, pos, scale });
+        const box = this.addBox({ name: raw.name || raw.id, pos, rot, scale });
+        if (box && comps.nodeDebugDraw) {
+          await this.attachNodeDebugDraw(box, comps.nodeDebugDraw);
+        }
       }
     }
     await this.loadSiblingNavMesh();
@@ -983,6 +1075,9 @@ export class SceneWorkspace {
       rot = Quat.fromEulerXYZ(this._qTmp, eulerDeg[0] * d2r, eulerDeg[1] * d2r, eulerDeg[2] * d2r);
     }
     this.scene.setLocalTransform(obj.nodeId, { pos, rot, scale });
+    if (obj.nodeDebugDraw) {
+      obj.nodeDebugDraw.updateFromScene(0, { recordTrail: false });
+    }
   }
 
   refreshPanels({ itemsChanged = false, scrollIntoView = false } = {}) {
@@ -1007,6 +1102,7 @@ export class SceneWorkspace {
     this._hierarchyView?.dispose();
     this._hierarchyView = null;
     for (const obj of this.objects) {
+      if (obj.nodeDebugDraw) obj.nodeDebugDraw.dispose();
       if (obj.animInst) obj.animInst.dispose();
     }
     this.objects.length = 0;
