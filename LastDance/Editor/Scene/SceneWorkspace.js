@@ -352,10 +352,12 @@ export class SceneWorkspace {
         castShadow: true,
         fallbackMaterial: this.defaultMat,
       });
+      // Scene View 默认静止在首帧（t=0），避免退出编辑模式或 PIE 时需要遍历重置
+      animInst.playing = false;
       const names = glbAsset.allAnimationNames || [];
       const idle = names.find((n) => n === 'Wait_Normal' || n === 'Wait') || names[0];
       if (idle) {
-        animInst.setClipAsync(idle, { loop: true });
+        animInst.setClipAsync(idle, { time: 0, loop: true });
       }
       nodeId = animInst.rootNodeId;
     } else if (glbAsset.meshes?.length > 0) {
@@ -536,12 +538,14 @@ export class SceneWorkspace {
               castShadow: m.castShadow !== false,
               fallbackMaterial: this.defaultMat,
             });
+            // Scene View 默认静止在首帧（t=0），避免退出编辑模式或 PIE 时需要遍历重置
+            anim.playing = false;
             this.scene.reparent(anim.rootNodeId, rootNodeId);
             if (typeof n.components.animation?.clip === 'string') {
-              anim.setClipAsync(n.components.animation.clip, { loop: n.components.animation.loop !== false });
+              anim.setClipAsync(n.components.animation.clip, { time: 0, loop: n.components.animation.loop !== false });
             } else if (glb.allAnimationNames?.length > 0) {
               const previewClip = glb.allAnimationNames.find((cn) => cn === 'Wait' || cn === 'Wait_Normal') || glb.allAnimationNames[0];
-              if (previewClip) anim.setClipAsync(previewClip, { loop: true });
+              if (previewClip) anim.setClipAsync(previewClip, { time: 0, loop: true });
             }
             childNodeIds.push(anim.rootNodeId);
             childAnims.push(anim);

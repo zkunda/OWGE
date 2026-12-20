@@ -522,8 +522,137 @@ export class EditorApp {
     };
     window.addEventListener('keydown', this._onKeyDown);
 
-    this._onResize = () => this._resizeCanvas();
+    this._onResize = () => {
+      this._applyPanelWidths();
+      this._resizeCanvas();
+    };
     window.addEventListener('resize', this._onResize);
+    this._bindPanelSplitters();
+  }
+
+  _bindPanelSplitters() {
+    const mainEl = this.dom.leftPanelEl?.parentElement;
+    if (!mainEl || typeof document === 'undefined') return;
+    this._mainEl = mainEl;
+    this._leftWidthDefault = 260;
+    this._rightWidthDefault = 290;
+    this._leftWidth = this._loadPanelWidth('lastdance.editor.leftWidth', this._leftWidthDefault);
+    this._rightWidth = this._loadPanelWidth('lastdance.editor.rightWidth', this._rightWidthDefault);
+    this._applyPanelWidths();
+
+    this._splitterDisposers = [];
+    for (const side of ['left', 'right']) {
+      const handle = document.createElement('div');
+      handle.className = `ed-panel-splitter is-${side}`;
+      handle.title = 'Drag to resize (double-click to reset)';
+      mainEl.appendChild(handle);
+
+      const onPointerDown = (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        const startX = e.clientX;
+        const startW = side === 'left' ? this._leftWidth : this._rightWidth;
+        handle.classList.add('is-dragging');
+        document.body.classList.add('ed-is-resizing');
+        try {
+          handle.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+
+        const onMove = (ev) => {
+          const dx = ev.clientX - startX;
+          if (side === 'left') {
+            this._leftWidth = startW + dx;
+          } else {
+            this._rightWidth = startW - dx;
+          }
+          this._applyPanelWidths();
+          this._resizeCanvas();
+        };
+
+        const onUp = (ev) => {
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          window.removeEventListener('pointercancel', onUp);
+          handle.classList.remove('is-dragging');
+          document.body.classList.remove('ed-is-resizing');
+          try {
+            handle.releasePointerCapture(ev.pointerId);
+          } catch {
+            // ignore
+          }
+          this._savePanelWidth(
+            side === 'left' ? 'lastdance.editor.leftWidth' : 'lastdance.editor.rightWidth',
+            side === 'left' ? this._leftWidth : this._rightWidth
+          );
+          this._resizeCanvas();
+        };
+
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+      };
+
+      const onDblClick = () => {
+        if (side === 'left') {
+          this._leftWidth = this._leftWidthDefault;
+          this._savePanelWidth('lastdance.editor.leftWidth', this._leftWidth);
+        } else {
+          this._rightWidth = this._rightWidthDefault;
+          this._savePanelWidth('lastdance.editor.rightWidth', this._rightWidth);
+        }
+        this._applyPanelWidths();
+        this._resizeCanvas();
+      };
+
+      handle.addEventListener('pointerdown', onPointerDown);
+      handle.addEventListener('dblclick', onDblClick);
+      this._splitterDisposers.push(() => {
+        handle.removeEventListener('pointerdown', onPointerDown);
+        handle.removeEventListener('dblclick', onDblClick);
+        handle.remove();
+      });
+    }
+  }
+
+  _loadPanelWidth(key, fallback) {
+    try {
+      const raw = Number.parseFloat(window.localStorage?.getItem(key) || '');
+      return Number.isFinite(raw) && raw > 0 ? raw : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  _savePanelWidth(key, value) {
+    try {
+      window.localStorage?.setItem(key, String(Math.round(value)));
+    } catch {
+      // ignore
+    }
+  }
+
+  _applyPanelWidths() {
+    if (!this._mainEl) return;
+    const minPanel = 180;
+    const minCenter = 240;
+    const totalW = this._mainEl.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 1280);
+    const maxTotalPanels = Math.max(minPanel * 2, totalW - minCenter);
+
+    let leftW = Math.max(minPanel, this._leftWidth ?? 260);
+    let rightW = Math.max(minPanel, this._rightWidth ?? 290);
+    if (leftW + rightW > maxTotalPanels) {
+      const overflow = leftW + rightW - maxTotalPanels;
+      const leftShrink = Math.min(leftW - minPanel, overflow * 0.5);
+      const rightShrink = Math.min(rightW - minPanel, overflow - leftShrink);
+      leftW -= leftShrink + Math.max(0, overflow - leftShrink - rightShrink);
+      rightW -= rightShrink;
+    }
+    this._leftWidth = Math.max(minPanel, Math.round(leftW));
+    this._rightWidth = Math.max(minPanel, Math.round(rightW));
+    this._mainEl.style.setProperty('--ed-left-width', `${this._leftWidth}px`);
+    this._mainEl.style.setProperty('--ed-right-width', `${this._rightWidth}px`);
   }
 
   _resizeCanvas() {
@@ -610,6 +739,13 @@ export class EditorApp {
     if (this.rafId) cancelAnimationFrame(this.rafId);
     window.removeEventListener('keydown', this._onKeyDown);
     window.removeEventListener('resize', this._onResize);
+    if (Array.isArray(this._splitterDisposers)) {
+      for (const fn of this._splitterDisposers) fn();
+      this._splitterDisposers.length = 0;
+    }
+    if (typeof document !== 'undefined') {
+      document.body?.classList?.remove('ed-is-resizing');
+    }
     if (this.pieSession) await this.stopPlay();
     if (this.activeResourceEditor) await this.closeResourceEditor();
     this.sceneWorkspace?.dispose();

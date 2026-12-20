@@ -16,6 +16,10 @@ const ICON_PATHS = {
   lighting: '<circle cx="8" cy="8" r="2.6" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M8 1.8V3.5M8 12.5V14.2M1.8 8H3.5M12.5 8H14.2M3.6 3.6L4.8 4.8M11.2 11.2L12.4 12.4M12.4 3.6L11.2 4.8M4.8 11.2L3.6 12.4" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>',
   // Physics：碰撞/物理图标（预留）
   physics: '<rect x="3" y="3" width="10" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.5 1.8"/><circle cx="8" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="1.3"/>',
+  // Clips：动画图标（弹跳轨迹残影 + 关键帧球体，体现运动与时间轴）
+  clips: '<path d="M2 13.3H14" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" opacity="0.4"/><path d="M2.4 11.4Q5.72 1.37 9.97 5.65" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" stroke-dasharray="1.5 1.5" opacity="0.58"/><circle cx="3.67" cy="8.12" r="0.95" fill="currentColor" opacity="0.38"/><circle cx="6.63" cy="4.55" r="1.35" fill="currentColor" opacity="0.68"/><circle cx="11.5" cy="7.6" r="2.45" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-width="1.3"/>',
+  // Skeleton：骨骼图标（45° 对角双髁骨节轮廓，呼应动画编辑器行业通用造型）
+  skeleton: '<g transform="rotate(-45 8 8)"><path d="M4.76 6.95A1.6 1.6 0 1 0 2.62 7.75Q2.9 8 2.62 8.25A1.6 1.6 0 1 0 4.76 9.05L11.24 9.05A1.6 1.6 0 1 0 13.38 8.25Q13.1 8 13.38 7.75A1.6 1.6 0 1 0 11.24 6.95Z" fill="currentColor" fill-opacity="0.16" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round"/></g>',
 };
 
 /**

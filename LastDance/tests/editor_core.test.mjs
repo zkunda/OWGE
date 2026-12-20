@@ -485,3 +485,111 @@ test('KeybindingManager detects duplicate key conflicts, supports clear/swap res
   assert.equal(kb2.getChord('viewport.focus'), 'KeyF');
   assert.equal(kb2.getChord('camera.moveForward'), 'KeyW');
 });
+
+test('ResourceEditor pauses target object animations on enter', async () => {
+  const allocator = new LevelPageAllocator(1);
+  const nodeId = allocator.allocNode(INVALID_ID);
+  const localPos = new Float32Array(64 * 3);
+  const localRot = new Float32Array(64 * 4);
+  const localScale = new Float32Array(64 * 3);
+  localRot[nodeId * 4 + 3] = 1;
+  localScale.fill(1);
+  const mockScene = {
+    allocator,
+    localPos,
+    localRot,
+    localScale,
+    setNodeVisible() {},
+  };
+
+  const inst = { playing: true };
+  const childAnim = { playing: true };
+  class DummyEd extends ResourceEditor {}
+  const ed = new DummyEd({}, { id: 'dummy', title: 'Dummy' });
+  await ed.enter({
+    scene: mockScene,
+    targetNodeId: nodeId,
+    targetObject: { animInst: inst, prefabChildAnims: [childAnim] },
+  });
+  assert.equal(inst.playing, false);
+  assert.equal(childAnim.playing, false);
+});
+
+test('flattenSkeletonTree flattens hierarchy in DFS order, respects collapse, and auto-expands ancestors on search', async () => {
+  const { flattenSkeletonTree } = await import('../Editor/Animation/AnimationPanels.js');
+  const INVALID = 0xFFFFFFFF;
+  const skeleton = {
+    boneCount: 5,
+    parentIndices: new Uint32Array([INVALID, 0, 1, 0, 3]),
+    jointNames: ['Root', 'Spine', 'Head', 'Tail_0', 'Tail_1'],
+  };
+
+  // Full expanded DFS order
+  const full = flattenSkeletonTree(skeleton);
+  assert.deepEqual(full.map((n) => [n.index, n.name, n.depth, n.hasChildren]), [
+    [0, 'Root', 0, true],
+    [1, 'Spine', 1, true],
+    [2, 'Head', 2, false],
+    [3, 'Tail_0', 1, true],
+    [4, 'Tail_1', 2, false],
+  ]);
+
+  // Collapse Spine (hides Head only)
+  const collapsed = flattenSkeletonTree(skeleton, { collapsed: new Set([1]) });
+  assert.deepEqual(collapsed.map((n) => n.name), ['Root', 'Spine', 'Tail_0', 'Tail_1']);
+  assert.equal(collapsed[1].isCollapsed, true);
+
+  // Search auto-expands ancestors and flags matches vs ancestors
+  const searched = flattenSkeletonTree(skeleton, { collapsed: new Set([0, 1]), query: 'tail_1' });
+  assert.deepEqual(searched.map((n) => [n.name, n.depth, n.isMatch]), [
+    ['Root', 0, false],
+    ['Tail_0', 1, false],
+    ['Tail_1', 2, true],
+  ]);
+
+  // Empty / missing skeleton
+  assert.deepEqual(flattenSkeletonTree(null), []);
+  assert.deepEqual(flattenSkeletonTree({ boneCount: 0 }), []);
+});
+
+test('expandAncestorsOfBone reveals collapsed selection and VirtualList.scrollToKey supports center alignment', async () => {
+  const { expandAncestorsOfBone, flattenSkeletonTree } = await import('../Editor/Animation/AnimationPanels.js');
+  const INVALID = 0xFFFFFFFF;
+  const skeleton = {
+    boneCount: 5,
+    parentIndices: new Uint32Array([INVALID, 0, 1, 0, 3]),
+    jointNames: ['Root', 'Spine', 'Head', 'Tail_0', 'Tail_1'],
+  };
+  const collapsed = new Set([0, 1, 3]);
+  expandAncestorsOfBone(skeleton, 4, collapsed);
+  assert.equal(collapsed.has(0), false);
+  assert.equal(collapsed.has(3), false);
+  assert.equal(collapsed.has(1), true); // unrelated sibling stays collapsed
+
+  const rows = flattenSkeletonTree(skeleton, { collapsed });
+  assert.ok(rows.some((r) => r.index === 4));
+
+  // Center alignment math on VirtualList.scrollToKey
+  let rendered = 0;
+  const fakeList = {
+    items: Array.from({ length: 100 }, (_, i) => ({ id: i })),
+    rowHeight: 24,
+    fallbackHeight: 240,
+    getKey: (item) => item.id,
+    el: { clientHeight: 240, scrollTop: 0 },
+    render() { rendered++; },
+  };
+  const found = VirtualList.prototype.scrollToKey.call(fakeList, 50, { align: 'center' });
+  assert.equal(found, true);
+  assert.equal(rendered, 1);
+  // rowTop = 1200, viewH = 240, rowH = 24 => 1200 - (240 - 24)/2 = 1092
+  assert.equal(fakeList.el.scrollTop, 1092);
+
+  // Clamps to top when selecting index 0
+  VirtualList.prototype.scrollToKey.call(fakeList, 0, { align: 'center' });
+  assert.equal(fakeList.el.scrollTop, 0);
+
+  // Clamps to bottom when selecting last item (maxScroll = 2400 - 240 = 2160)
+  VirtualList.prototype.scrollToKey.call(fakeList, 99, { align: 'center' });
+  assert.equal(fakeList.el.scrollTop, 2160);
+});

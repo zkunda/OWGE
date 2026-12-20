@@ -69,9 +69,17 @@ export class ResourceEditor {
       this.anchorTransform = { pos: [0, 0, 0], rot: [0, 0, 0, 1], scale: [1, 1, 1] };
     }
 
-    // 临时隐藏真实场景对象，防止编辑/预览污染 Scene 状态
+    // 临时隐藏真实场景对象并暂停其动画，防止编辑/预览期间后台继续推进
     if (this.scene && this.targetNodeId !== INVALID_ID) {
       this.scene.setNodeVisible(this.targetNodeId, false, true);
+    }
+    if (this.targetObject?.animInst) {
+      this.targetObject.animInst.playing = false;
+    }
+    if (Array.isArray(this.targetObject?.prefabChildAnims)) {
+      for (const a of this.targetObject.prefabChildAnims) {
+        if (a) a.playing = false;
+      }
     }
 
     this.active = true;

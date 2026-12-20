@@ -298,6 +298,22 @@ export class VirtualList {
     this.render();
   }
 
+  /**
+   * 设置虚拟列表内容区域的最小宽度（用于支持稳定、不跳动的横向滚动）。
+   * @param {number} px
+   */
+  setContentMinWidth(px) {
+    const minW = px > 0 ? Math.ceil(px) : 0;
+    this._spacer.style.minWidth = minW > 0 ? `${minW}px` : '';
+    const viewW = this.el.clientWidth || 0;
+    if (viewW > 0) {
+      const maxScrollLeft = Math.max(0, minW - viewW);
+      if (this.el.scrollLeft > maxScrollLeft) {
+        this.el.scrollLeft = maxScrollLeft;
+      }
+    }
+  }
+
   setSelectedKey(key) {
     const nextKey = key == null ? null : String(key);
     if (this.selectedKey === nextKey) return;
@@ -310,14 +326,28 @@ export class VirtualList {
     }
   }
 
-  scrollToKey(key) {
-    if (key == null) return;
+  /**
+   * 滚动列表使指定 key 对应的行进入视野。
+   * @param {string | number | null | undefined} key
+   * @param {{ align?: 'nearest' | 'center' }} [options]
+   * @returns {boolean} 是否找到目标行
+   */
+  scrollToKey(key, { align = 'nearest' } = {}) {
+    if (key == null) return false;
     const targetKey = String(key);
     const idx = this.items.findIndex((item, i) => String(this.getKey(item, i)) === targetKey);
-    if (idx === -1) return;
+    if (idx === -1) return false;
     const rowTop = idx * this.rowHeight;
     const rowBottom = rowTop + this.rowHeight;
     const viewH = this.el.clientHeight || this.fallbackHeight;
+    if (align === 'center') {
+      const totalHeight = this.items.length * this.rowHeight;
+      const maxScroll = Math.max(0, totalHeight - viewH);
+      const nextTop = Math.max(0, Math.min(maxScroll, rowTop - (viewH - this.rowHeight) * 0.5));
+      this.el.scrollTop = nextTop;
+      this.render();
+      return true;
+    }
     if (rowTop < this.el.scrollTop) {
       this.el.scrollTop = rowTop;
       this.render();
@@ -325,6 +355,7 @@ export class VirtualList {
       this.el.scrollTop = Math.max(0, rowBottom - viewH);
       this.render();
     }
+    return true;
   }
 
   render() {

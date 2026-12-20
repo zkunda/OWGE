@@ -62,10 +62,47 @@ html, body {
 }
 
 #ed-main {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 260px 1fr 290px;
+  --ed-left-width: 260px;
+  --ed-right-width: 290px;
+  grid-template-columns: var(--ed-left-width) 1fr var(--ed-right-width);
+}
+
+.ed-panel-splitter {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  z-index: 20;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+  transition: background 0.12s;
+}
+
+.ed-panel-splitter.is-left {
+  left: var(--ed-left-width);
+  transform: translateX(-50%);
+}
+
+.ed-panel-splitter.is-right {
+  right: var(--ed-right-width);
+  transform: translateX(50%);
+}
+
+.ed-panel-splitter:hover,
+.ed-panel-splitter.is-dragging {
+  background: rgba(59, 130, 246, 0.75);
+}
+
+body.ed-is-resizing,
+body.ed-is-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
 }
 
 .ed-panel {
@@ -333,6 +370,197 @@ html, body {
   background: transparent;
   border-bottom: none;
   border-radius: 0;
+}
+
+.ed-anim-left-shell {
+  margin: -8px;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+
+.ed-vtab-rail {
+  width: 34px;
+  flex: 0 0 34px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 0;
+  background: #0a0a0a;
+  border-right: 1px solid #1f1f1f;
+}
+
+.ed-vtab-btn {
+  position: relative;
+  width: 34px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #7a7a7a;
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s;
+}
+
+.ed-vtab-btn:hover {
+  color: #d4d4d4;
+  background: #141414;
+}
+
+.ed-vtab-btn.active {
+  color: #ffffff;
+  background: #171717;
+}
+
+.ed-vtab-btn.active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  background: #3b82f6;
+  border-radius: 0 2px 2px 0;
+}
+
+.ed-vtab-content {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 8px;
+}
+
+.ed-anim-clips {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 6px;
+}
+
+.ed-anim-clips .ed-input {
+  flex: 0 0 auto;
+}
+
+.ed-search-wrap {
+  position: relative;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+}
+
+.ed-search-wrap .ed-input {
+  width: 100%;
+  padding-right: 22px;
+}
+
+.ed-search-clear {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: #7f7f7f;
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.ed-search-clear:hover {
+  background: #242424;
+  color: #ffffff;
+}
+
+.ed-anim-clips .ed-vlist {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+  max-height: none;
+}
+
+.ed-tree-row {
+  gap: 4px;
+  padding-right: 6px;
+  font-size: 11px;
+}
+
+.ed-tree-row.is-ancestor .ed-tree-label {
+  color: #767676;
+}
+
+.ed-tree-row.is-match .ed-tree-label {
+  color: #fde047;
+}
+
+.ed-tree-toggle {
+  width: 14px;
+  height: 18px;
+  flex: 0 0 14px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: #8f8f8f;
+  font-size: 10px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.ed-tree-toggle:hover:not(.is-empty) {
+  color: #ffffff;
+}
+
+.ed-tree-toggle.is-empty {
+  cursor: default;
+  pointer-events: none;
+}
+
+.ed-tree-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ed-anim-skeleton .ed-vlist {
+  overflow-x: auto;
+  overflow-y: auto;
+}
+
+.ed-anim-skeleton .ed-tree-row {
+  white-space: nowrap;
+}
+
+.ed-anim-skeleton .ed-tree-label {
+  flex: 1 0 auto;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.ed-tree-idx {
+  flex: 0 0 auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: #5a5a5a;
 }
 
 .ed-search-bar {

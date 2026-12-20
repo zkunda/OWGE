@@ -41,6 +41,10 @@ export class AnimationResourceEditor extends ResourceEditor {
     this.searchQuery = '';
     this.selectedClipName = null;
     this.currentGlbAnim = null;
+    this.leftTab = 'clips';
+    this.boneSearchQuery = '';
+    this.selectedBoneIndex = null;
+    this.collapsedBones = new Set();
 
     this.applyRootMotionPreview = true;
     this.showTrajectory = true;
@@ -74,6 +78,9 @@ export class AnimationResourceEditor extends ResourceEditor {
       ? [...this.glbAsset.allAnimationNames]
       : (this.glbAsset.animations || []).map((a, i) => a?.name || `anim_${i}`);
     this.searchQuery = '';
+    this.boneSearchQuery = '';
+    this.selectedBoneIndex = null;
+    this.collapsedBones.clear();
     this.modifiedBySource.clear();
 
     // 记录锚点初始位置与偏航角
