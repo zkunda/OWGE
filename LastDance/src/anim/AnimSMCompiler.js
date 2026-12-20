@@ -111,6 +111,63 @@ export function compileAnimSMBlueprint(sm, BlueprintClass, preservedParams = nul
     }
   }
 
+  // 2.5 初始化本状态机私有 SyncMarker 编号表（来自 static meta.syncMarkers，运行时纯整型 O(1) 查找）
+  sm._markerNames = [];
+  sm._markerIds = new Map();
+  const internMarker = (nameOrId) => {
+    if (typeof nameOrId === 'number' && Number.isFinite(nameOrId)) {
+      const id = Math.max(0, nameOrId | 0);
+      while (sm._markerNames.length <= id) {
+        sm._markerNames.push(`#${sm._markerNames.length}`);
+      }
+      return id;
+    }
+    if (typeof nameOrId !== 'string' || !nameOrId) return -1;
+    const existing = sm._markerIds.get(nameOrId);
+    if (existing !== undefined) return existing;
+    const id = sm._markerNames.length;
+    sm._markerNames.push(nameOrId);
+    sm._markerIds.set(nameOrId, id);
+    return id;
+  };
+  if (Array.isArray(meta?.syncMarkers)) {
+    for (let i = 0; i < meta.syncMarkers.length; i++) {
+      internMarker(meta.syncMarkers[i]);
+    }
+  }
+
+  // 预收集脚本级 syncMarkers 覆写（按 clipName）
+  sm._syncMarkers.clear();
+  const rawMarkerOverrides = new Map();
+  if (script.syncMarkers && typeof script.syncMarkers === 'object') {
+    for (const [clipName, list] of Object.entries(script.syncMarkers)) {
+      if (!Array.isArray(list) || list.length === 0) continue;
+      rawMarkerOverrides.set(clipName, list);
+    }
+  }
+
+  const allMarkerTables = [];
+  const createMarkerTable = (clipName, clipObj) => {
+    const rawList = (clipName && rawMarkerOverrides.get(clipName))
+      || (Array.isArray(clipObj?.syncMarkers) && clipObj.syncMarkers.length > 0 ? clipObj.syncMarkers : null);
+    if (!rawList || rawList.length === 0) return null;
+    const list = [];
+    for (let i = 0; i < rawList.length; i++) {
+      const m = rawList[i];
+      if (!m || typeof m.at !== 'number' || !Number.isFinite(m.at)) continue;
+      const id = m.id !== undefined ? internMarker(m.id) : internMarker(m.name);
+      if (id < 0) continue;
+      let at = m.at - Math.floor(m.at);
+      if (at < 0) at += 1.0;
+      list.push({ at, id, name: sm._markerNames[id] });
+    }
+    if (list.length === 0) return null;
+    list.sort((a, b) => a.at - b.at);
+    const table = { list, indexById: null };
+    allMarkerTables.push(table);
+    return table;
+  };
+
   // 3. 编译状态表
   sm._states.clear();
   for (const [name, def] of Object.entries(script.states || {})) {
@@ -155,6 +212,7 @@ export function compileAnimSMBlueprint(sm, BlueprintClass, preservedParams = nul
       duration: 1.0,
       clip: null,
       clipName: null,
+      markerTable: null,
       param: def.param || null,
       samples: null,
       selectorClips: null,
@@ -166,13 +224,14 @@ export function compileAnimSMBlueprint(sm, BlueprintClass, preservedParams = nul
       compiled.clipName = def.clip;
       compiled.clip = sm._resolveClip(def.clip, loop);
       compiled.duration = Math.max(1e-4, compiled.clip?.duration || 1.0);
+      compiled.markerTable = createMarkerTable(def.clip, compiled.clip);
     } else if (type === 'blend1d') {
       const rawSamples = (def.samples || []).map((s) => {
         const val = Array.isArray(s) ? s[0] : s.value;
         const cName = Array.isArray(s) ? s[1] : s.clip;
         const clip = sm._resolveClip(cName, loop);
         const ignoreRM = Boolean((!Array.isArray(s) && s?.ignoreRootMotion) || clip?.ignoreRootMotion);
-        return { value: val, clipName: cName, clip, ignoreRootMotion: ignoreRM };
+        return { value: val, clipName: cName, clip, ignoreRootMotion: ignoreRM, markerTable: createMarkerTable(cName, clip) };
       });
       rawSamples.sort((a, b) => a.value - b.value);
       compiled.samples = rawSamples;
@@ -184,7 +243,12 @@ export function compileAnimSMBlueprint(sm, BlueprintClass, preservedParams = nul
     } else if (type === 'selector') {
       const entries = (def.clips || []).map((cName) => {
         const clip = sm._resolveClip(cName, loop);
-        return { clipName: cName, clip, duration: Math.max(1e-4, clip?.duration || 1.0) };
+        return {
+          clipName: cName,
+          clip,
+          duration: Math.max(1e-4, clip?.duration || 1.0),
+          markerTable: createMarkerTable(cName, clip),
+        };
       });
       const clipMap = new Map();
       let maxDur = 0;
@@ -265,22 +329,30 @@ export function compileAnimSMBlueprint(sm, BlueprintClass, preservedParams = nul
     }
   }
 
-  // 7. 编译 Sync Markers（按归一化进度升序，支持左右脚相位对齐与选 Clip）
-  sm._syncMarkers.clear();
-  if (script.syncMarkers && typeof script.syncMarkers === 'object') {
-    for (const [clipName, list] of Object.entries(script.syncMarkers)) {
-      if (!Array.isArray(list) || list.length === 0) continue;
-      const normalized = list
-        .filter((m) => m && typeof m.name === 'string' && typeof m.at === 'number')
-        .map((m) => {
-          const raw = m.at;
-          const at = raw - Math.floor(raw);
-          return { at, name: m.name };
-        })
-        .sort((a, b) => a.at - b.at);
-      if (normalized.length > 0) {
-        sm._syncMarkers.set(clipName, normalized);
+  // 7. 统一生成每个 markerTable 的 Int8Array O(1) 编号直查表，并同步 _syncMarkers 兼容只读访问
+  const markerCount = sm._markerNames.length;
+  for (let i = 0; i < allMarkerTables.length; i++) {
+    const table = allMarkerTables[i];
+    const indexById = new Int8Array(markerCount);
+    indexById.fill(-1);
+    for (let j = 0; j < table.list.length; j++) {
+      const id = table.list[j].id;
+      if (id >= 0 && id < markerCount && indexById[id] < 0) {
+        indexById[id] = j;
       }
+    }
+    table.indexById = indexById;
+  }
+  for (const [clipName, list] of rawMarkerOverrides.entries()) {
+    const t = createMarkerTable(clipName, null);
+    if (t) {
+      const indexById = new Int8Array(sm._markerNames.length);
+      indexById.fill(-1);
+      for (let j = 0; j < t.list.length; j++) {
+        if (indexById[t.list[j].id] < 0) indexById[t.list[j].id] = j;
+      }
+      t.indexById = indexById;
+      sm._syncMarkers.set(clipName, t.list);
     }
   }
 }

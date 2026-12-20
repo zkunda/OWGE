@@ -79,6 +79,9 @@ export function buildDebugSnapshot(sm) {
 
   const stack = sm._blendStack.map((e) => {
     const mInfo = getEntryMarkerInfo(sm, e, sm._markerScratch);
+    const markerName = mInfo.markerId >= 0
+      ? (sm._markerNames?.[mInfo.markerId] ?? `#${mInfo.markerId}`)
+      : null;
     return {
       state: e.stateName,
       type: e.state.type,
@@ -86,7 +89,7 @@ export function buildDebugSnapshot(sm) {
       time: e.time,
       duration: e.duration,
       playRate: e.playRate ?? 1.0,
-      marker: mInfo.marker,
+      marker: markerName,
       normalizedTime: e.duration > 1e-5 ? (e.time / e.duration) : 0,
       fadingOut: e.isFadingOut,
     };

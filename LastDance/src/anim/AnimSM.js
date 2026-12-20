@@ -82,7 +82,7 @@ export class AnimSM {
       normalizedTime: 0,
       refSpeed: 0,
       playRate: 1.0,
-      activeMarker: null,
+      activeMarkerId: -1,
       markerPhase: 0,
       dt: 0,
       get: (name) => this.get(name),
@@ -90,7 +90,7 @@ export class AnimSM {
       trigger: (name) => this.trigger(name),
       emit: (ev, payload) => this.emit(ev, payload),
     };
-    this._markerScratch = { marker: null, phase: 0 };
+    this._markerScratch = { markerId: -1, phase: 0 };
 
     // 预分配 Flatten BlendPlan
     this._blendPlan = {
@@ -117,6 +117,8 @@ export class AnimSM {
     this._layers = [];
     this._notifies = new Map();
     this._syncMarkers = new Map();
+    this._markerNames = [];
+    this._markerIds = new Map();
     this._blendStack = [];
     this._fullBodyMontage = null;
     this._layerMontage = null;
@@ -172,6 +174,7 @@ export class AnimSM {
       state,
       selectedClipName: picked ? picked.clipName : null,
       selectedClip: picked ? picked.clip : null,
+      selectedMarkerTable: picked ? picked.markerTable : null,
       time: 0,
       prevTime: 0,
       duration: picked ? picked.duration : state.duration,
@@ -302,7 +305,7 @@ export class AnimSM {
     ctx.refSpeed = entry ? computeStateRefSpeed(this, entry.state, entry) : 0;
     ctx.playRate = entry ? (entry.playRate ?? 1.0) : 1.0;
     const mInfo = getEntryMarkerInfo(this, entry, this._markerScratch);
-    ctx.activeMarker = mInfo.marker;
+    ctx.activeMarkerId = mInfo.markerId;
     ctx.markerPhase = mInfo.phase;
     ctx.dt = dt;
     return ctx;
@@ -361,6 +364,7 @@ export class AnimSM {
         state: toState,
         selectedClipName: picked ? picked.clipName : null,
         selectedClip: picked ? picked.clip : null,
+        selectedMarkerTable: picked ? picked.markerTable : null,
         time: startTime,
         prevTime: startTime,
         duration: entryDuration,
@@ -401,6 +405,7 @@ export class AnimSM {
         state: toState,
         selectedClipName: picked ? picked.clipName : null,
         selectedClip: picked ? picked.clip : null,
+        selectedMarkerTable: picked ? picked.markerTable : null,
         time: startTime,
         prevTime: startTime,
         duration: entryDuration,
@@ -917,6 +922,7 @@ export class AnimSM {
         state,
         selectedClipName: picked ? picked.clipName : null,
         selectedClip: picked ? picked.clip : null,
+        selectedMarkerTable: picked ? picked.markerTable : null,
         time: 0,
         prevTime: 0,
         duration: picked ? picked.duration : state.duration,

@@ -47,8 +47,9 @@ export const Cond = {
   after(seconds) {
     return labelFn((ctx) => ctx.stateTime >= seconds, `Cond.after(${seconds})`);
   },
-  marker(markerName) {
-    return labelFn((ctx) => ctx.activeMarker === markerName, `Cond.marker('${markerName}')`);
+  marker(markerId) {
+    const id = markerId | 0;
+    return labelFn((ctx) => ctx.activeMarkerId === id, `Cond.marker(#${id})`);
   },
   and(...fns) {
     const triggers = [];

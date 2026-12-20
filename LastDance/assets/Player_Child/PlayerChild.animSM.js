@@ -1,9 +1,14 @@
 // /Player_Child/PlayerChild.animSM.js
 // 纯资源脚本：无 import、无 extends，通过文档契约由引擎 AnimSM 驱动
 
+const MARKERS = ['foot_l', 'foot_r'];
+const M_FOOT_L = 0;
+const M_FOOT_R = 1;
+
 export default class PlayerChildAnimSM {
   static meta = {
     skeleton: '/Player_Child/Player_Child.glb',
+    syncMarkers: MARKERS,
     boneMasks: {
       upperBody: { rootBone: 'Waist', includeChildren: true },
     },
@@ -85,8 +90,8 @@ export default class PlayerChildAnimSM {
       { from: 'walk_start', to: 'idle',       priority: 3, when: Cond.and(Cond.isFalse('hasInput'), Cond.lt('speed', 0.25)), duration: 0.12, curve: Blend.smoothstep },
 
       // Walk Loop -> Walk Stop（按左右脚 Sync Marker 选 FootL / FootR）
-      { from: 'walk', to: 'walk_stop_l', priority: 4, when: Cond.and(Cond.isFalse('hasInput'), Cond.gt('speed', 0.25), Cond.marker('foot_l')), duration: 0.10, curve: Blend.easeOutQuad },
-      { from: 'walk', to: 'walk_stop_r', priority: 4, when: Cond.and(Cond.isFalse('hasInput'), Cond.gt('speed', 0.25), Cond.marker('foot_r')), duration: 0.10, curve: Blend.easeOutQuad },
+      { from: 'walk', to: 'walk_stop_l', priority: 4, when: Cond.and(Cond.isFalse('hasInput'), Cond.gt('speed', 0.25), Cond.marker(M_FOOT_L)), duration: 0.10, curve: Blend.easeOutQuad },
+      { from: 'walk', to: 'walk_stop_r', priority: 4, when: Cond.and(Cond.isFalse('hasInput'), Cond.gt('speed', 0.25), Cond.marker(M_FOOT_R)), duration: 0.10, curve: Blend.easeOutQuad },
       { from: 'walk', to: 'idle',        priority: 3, when: Cond.isFalse('hasInput'), duration: 0.12, curve: Blend.smoothstep },
 
       // 空中与攻击返回

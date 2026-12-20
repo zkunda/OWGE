@@ -137,12 +137,12 @@ export default class PlayerChildAnimSM {
 
 | 字段 / 方法 | 必填 | 说明 |
 | :--- | :---: | :--- |
-| `static meta` | 否 | `{ skeleton: string, boneMasks?: Record<string, { rootBone: string, includeChildren?: boolean }> }`。`includeChildren` 默认 `true`，生成 0/1 骨骼遮罩。 |
+| `static meta` | 否 | `{ skeleton: string, syncMarkers?: string[], boneMasks?: Record<string, { rootBone: string, includeChildren?: boolean }> }`。`syncMarkers` 声明本状态机私有的 Marker 编号表（下标即整型 ID，如 `['foot_l', 'foot_r']` → `0 / 1`，编译期将 `*.anim.json` 中的名字一次性映射为整型 `Int8Array` O(1) 直查表，调试面板仍显示名称）；`boneMasks` 中 `includeChildren` 默认 `true`，生成 0/1 骨骼遮罩。 |
 | `params` | 否 | 黑板参数声明。支持 `type`: `'float' \| 'int' \| 'bool' \| 'trigger' \| 'string'`，可选 `value`（默认值）、`min`、`max`、`options`。 |
 | `entry` | **是** | 初始进入的状态名，必须存在于 `states` 中。 |
-| `states` | **是** | 扁平状态字典，键为状态名。支持两种类型：`type: 'clip'`（默认，字段 `clip`, `loop=true`）与 `type: 'blend1d'`（字段 `param`, `samples: [val, clipName][]`, `loop=true`）。公共可选字段：`speed`（播速倍率数字/方法名/函数）、`startOffset`（进场起始时间秒数/方法名/函数）、`speedMatch`（匀速循环步速匹配配置）、`distanceMatch`（起步/停步距离匹配配置）、`driveVelocity`（是否覆写 KCC 速度，`null` 继承资产 `usage`）、`tags: string[]`、`onEnter`、`onUpdate`、`onExit`。 |
-| `syncMarkers` | 否 | 可选的状态机级相位标记覆写表：`{ [clipName]: [{ at: number, name: string }] }`（`at ∈ [0, 1)`）。**推荐直接写在资产侧车 `*.anim.json` 的 `clips.<name>.syncMarkers` 中**（引擎自动加载到 `clip.syncMarkers`），此处仅作特殊覆写。用于 `Start → Run` 对齐左右脚相位（`Sync.marker`）与 `Run → Stop` 选脚（`Cond.marker`）。 |
-| `transitions` | 否 | 过渡规则数组。来源支持 `from: string`、`fromTag: string` 或 `any: true`（任意状态，默认不自切除非 `allowSelf: true`）；目标 `to: string`；可选 `priority`（默认 `0`，大者优先）、`when`（条件函数/方法名）、`duration`（秒，默认 `0.15`）、`curve`（曲线函数/方法名，默认 `Blend.linear`）、`sync`（相位同步函数/方法名，默认 `Sync.reset`）。 |
+| `states` | **是** | 扁平状态字典，键为状态名。支持三种类型：`type: 'clip'`（默认，字段 `clip`, `loop=true`）、`type: 'blend1d'`（字段 `param`, `samples: [val, clipName][]`, `loop=true`）与 **`type: 'selector'`**（字段 `clips: string[]`, `select: Function \| string`，进状态时按 `select(ctx)` 返回的剪辑名或下标动态选定本槽位剪辑，避免变体状态爆炸，同时供静态校验与资源预加载）。公共可选字段：`speed`、`startOffset`、`speedMatch`、`distanceMatch`、`driveVelocity`、`driveYaw`、`ignoreRootMotion`、`tags: string[]`、`onEnter`、`onUpdate`、`onExit`。 |
+| `syncMarkers` | 否 | 可选的状态机级相位标记覆写表：`{ [clipName]: [{ at: number, name?: string, id?: number }] }`（`at ∈ [0, 1)`）。**推荐直接写在资产侧车 `*.anim.json` 的 `clips.<name>.syncMarkers` 中**（引擎在编译期按 `meta.syncMarkers` 转为整型 ID 并生成每剪辑 `Int8Array` O(1) 查找表）。用于 `Start / Land / Brake → Move` 对齐左右脚相位（`Sync.marker`）与 `Run → Stop` 选脚（`Cond.marker(markerId)`）。 |
+| `transitions` | 否 | 过渡规则数组。来源支持 `from: string`、`fromTag: string` 或 `any: true`（任意状态，默认不自切除非 `allowSelf: true`）；目标 **`to`** 支持静态状态名或动态函数/方法名 `(ctx) => stateName`（可选 `toTargets: string[]` 辅助静态可达性检查）；可选 `priority`（默认 `0`，大者优先）、`when`、`duration`（秒，默认 `0.15`）、`curve`（默认 `Blend.linear`）、`sync`（默认 `Sync.reset`）。 |
 | `layers` | 否 | 分层叠加数组。每项 `{ name, mask, clip, loop=true, speed=1, weight }`，`mask` 对应 `static meta.boneMasks` 中的遮罩名，`weight` 为数字/函数/方法名（结果钳制在 `[0, 1]`）。 |
 | `notifies` | 否 | 按 Clip 名称挂载的时间轴事件表：`{ [clipName]: [{ at: number, call: string \| Function }] }`。`at` 为归一化进度 `[0, 1]`（或当 `unit: 'sec'` 时为秒数）；跨帧越过 `at` 时触发（含循环回绕检测）。 |
 | `constructor({ Cond, Blend, Sync, sm })` | 否 | 构造注入引擎工具集与驱动器引用；可用于初始化 `this.transitions`、`this.layers` 及私有字段。 |
@@ -164,7 +164,7 @@ export default class PlayerChildAnimSM {
 - `ctx.normalizedTime`：当前状态归一化进度（非循环状态钳制在 `[0, 1]`，循环状态为 `stateTime / duration`）
 - `ctx.refSpeed`：当前状态经 `blend1d` 加权与节点水平 `localScale` 换算后的参考水平步速（m/s）
 - `ctx.playRate`：当前状态本帧实际生效的播放倍率
-- `ctx.activeMarker` / `ctx.markerPhase`：当前状态最近越过的 `syncMarkers` 名称（如 `'foot_l'` / `'foot_r'`）及区段内进度 `[0, 1)`
+- `ctx.activeMarkerId` / `ctx.markerPhase`：当前状态最近越过的 `syncMarkers` 整型编号（对应 `static meta.syncMarkers` 下标，无则为 `-1`；调试面板自动通过 `meta.syncMarkers` 还原为可读名称）及区段内进度 `[0, 1)`
 - `ctx.dt`：当前帧步长（秒）
 - 便捷代理：`ctx.get(name)`、`ctx.set(name, val)`、`ctx.trigger(name)`、`ctx.emit(event, payload)`
 
@@ -176,7 +176,7 @@ export default class PlayerChildAnimSM {
 | `Cond.triggered(name)` | 检查 `trigger` 参数是否为真（匹配并实际执行过渡后自动复位为 `false`） |
 | `Cond.exitTime(norm = 0.9)` | 当前状态 `normalizedTime >= norm` |
 | `Cond.after(seconds)` | 当前状态 `stateTime >= seconds` |
-| `Cond.marker(name)` | 当前状态激活的 `syncMarkers` 名称等于 `name`（如 `Run → Stop` 选左/右脚停步 Clip） |
+| `Cond.marker(markerId)` | 当前状态激活的 `syncMarkers` 整型编号等于 `markerId`（如 `Run → Stop` 选左/右脚停步 Clip） |
 | `Cond.and(...fns)` / `Cond.or(...fns)` / `Cond.not(fn)` | 逻辑组合器 |
 
 ### 4.3 内置混合曲线与权重库 `Blend`
@@ -195,7 +195,7 @@ export default class PlayerChildAnimSM {
 | `Sync.reset(fromEntry, toState, ctx)` | 返回 `0`（目标状态从头播放，默认；若目标状态配置了 `startOffset` 或 `distanceMatch.mode === 'stop'` 则自动生效） |
 | `Sync.offset(seconds)` / `Sync.normalizedOffset(norm)` | 指定固定起始播放偏移（秒数或归一化进度 `[0, 1]`） |
 | `Sync.normalized(fromEntry, toState, ctx)` | 按来源状态的归一化小数相位 `fract(fromNorm) * toDuration` 切入（走/跑、步态切换防劈叉） |
-| `Sync.marker(fromEntry, toState, ctx)` | 按来源状态的 `syncMarkers` 脚相位（`activeMarker` + `markerPhase`）对齐目标状态起始时间（如 `Start → Run`） |
+| `Sync.marker(fromEntry, toState, ctx)` | 按来源状态的 `syncMarkers` 整型编号（`activeMarkerId` + `markerPhase`）经 `Int8Array` O(1) 对齐目标状态起始时间 |
 | `Sync.stopDistance(speedParam, decelParam)` | 按剩余刹停距离 $d_{\text{remain}} = v^2 / (2a)$ 反查停步动画的初始切入时间 |
 | `Sync.continue(fromEntry, toState, ctx)` | 保持目标状态上次离开时的时间继续播放 |
 

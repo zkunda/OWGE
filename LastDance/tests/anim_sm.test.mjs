@@ -372,6 +372,9 @@ test('AnimSM supports startOffset, Sync.marker, Speed Matching, and Start/Stop D
   };
 
   class LocoSM {
+    static meta = {
+      syncMarkers: ['foot_l', 'foot_r'],
+    };
     params = {
       speed: { type: 'float', value: 0, min: 0, max: 10 },
       hasInput: { type: 'bool', value: false },
@@ -409,8 +412,8 @@ test('AnimSM supports startOffset, Sync.marker, Speed Matching, and Start/Stop D
       this.transitions = [
         { from: 'loco', to: 'start', when: Cond.and(Cond.isTrue('hasInput'), Cond.lt('speed', 0.3)), duration: 0 },
         { from: 'start', to: 'loco', when: Cond.gte('speed', 4.0), duration: 0, sync: Sync.marker },
-        { from: 'loco', to: 'stop_l', when: Cond.and(Cond.isFalse('hasInput'), Cond.gt('speed', 1.0), Cond.marker('foot_l')), duration: 0 },
-        { from: 'loco', to: 'stop_r', when: Cond.and(Cond.isFalse('hasInput'), Cond.gt('speed', 1.0), Cond.marker('foot_r')), duration: 0 },
+        { from: 'loco', to: 'stop_l', when: Cond.and(Cond.isFalse('hasInput'), Cond.gt('speed', 1.0), Cond.marker(0)), duration: 0 },
+        { from: 'loco', to: 'stop_r', when: Cond.and(Cond.isFalse('hasInput'), Cond.gt('speed', 1.0), Cond.marker(1)), duration: 0 },
       ];
     }
   }
@@ -555,4 +558,51 @@ test('AnimSM supports selector states (clip name or index) and dynamic transitio
   assert.equal(sm._blendStack[0].selectedClipName, 'StopC');
   assert.equal(sm._blendStack[0].duration, 0.6);
   assert.equal(applied[applied.length - 1].clip0, 'StopC');
+});
+
+test('AnimSM compiles per-blueprint meta.syncMarkers into O(1) integer IDs while keeping UI names', () => {
+  const M_FOOT_L = 0;
+  const M_FOOT_R = 1;
+
+  const clips = {
+    LandL: { clipId: 0, label: 'LandL', duration: 0.2, loop: false, syncMarkers: [{ at: 0.8, name: 'foot_l' }] },
+    Run: { clipId: 1, label: 'Run', duration: 1.0, loop: true, syncMarkers: [{ at: 0.36, name: 'foot_l' }, { at: 0.87, name: 'foot_r' }] },
+  };
+
+  class IntMarkerSM {
+    static meta = {
+      syncMarkers: ['foot_l', 'foot_r'],
+    };
+    params = { go: { type: 'bool', value: false } };
+    entry = 'land';
+    states = {
+      land: { clip: 'LandL', loop: false },
+      run: { clip: 'Run', loop: true },
+    };
+    constructor({ Cond, Sync }) {
+      this.transitions = [
+        { from: 'land', to: 'run', when: Cond.and(Cond.isTrue('go'), Cond.marker(M_FOOT_L)), duration: 0, sync: Sync.marker },
+      ];
+    }
+  }
+
+  const sm = new AnimSM(IntMarkerSM, null, {
+    validate: true,
+    clipResolver: (name) => clips[name] || null,
+  });
+
+  // Compiled Int8Array indexById tables exist directly on states
+  assert.equal(sm._states.get('run').markerTable.indexById[M_FOOT_L], 0);
+  assert.equal(sm._states.get('run').markerTable.indexById[M_FOOT_R], 1);
+
+  // Advance LandL past 0.8 -> activeMarkerId === 0, UI snapshot shows 'foot_l'
+  sm.update(0.18);
+  assert.equal(sm._ctx.activeMarkerId, M_FOOT_L);
+  assert.equal(sm.getDebugSnapshot().stack[0].marker, 'foot_l');
+
+  // Trigger transition via integer Cond.marker(0) + O(1) Sync.marker -> lands near Run's foot_l (0.36+)
+  sm.set('go', true);
+  sm.update(0.01);
+  assert.equal(sm.activeStateName, 'run');
+  assert.ok(sm._blendStack[0].time >= 0.36 && sm._blendStack[0].time <= 0.48, `got ${sm._blendStack[0].time}`);
 });

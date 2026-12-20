@@ -125,21 +125,39 @@ export function getStatePrimaryClip(sm, state, entry = null) {
   return null;
 }
 
-export function getClipSyncMarkers(sm, clipName, clipObj) {
-  if (clipName && sm._syncMarkers.has(clipName)) {
-    return sm._syncMarkers.get(clipName);
+export function getStatePrimaryMarkerTable(sm, state, entry = null) {
+  if (!state) return null;
+  if (state.type === 'clip') return state.markerTable || null;
+  if (state.type === 'selector') {
+    return entry?.selectedMarkerTable ?? state.selectorClips?.[0]?.markerTable ?? null;
   }
-  const assetMarkers = clipObj?.syncMarkers;
-  return Array.isArray(assetMarkers) && assetMarkers.length > 0 ? assetMarkers : null;
+  if (state.type === 'blend1d' && Array.isArray(state.samples) && state.samples.length > 0) {
+    const val = Number(sm.get(state.param)) || 0;
+    const samples = state.samples;
+    if (samples.length === 1 || val <= samples[0].value) {
+      return samples[0].markerTable || null;
+    }
+    if (val >= samples[samples.length - 1].value) {
+      return samples[samples.length - 1].markerTable || null;
+    }
+    let idx = 0;
+    while (idx + 1 < samples.length && samples[idx + 1].value < val) idx++;
+    const s0 = samples[idx];
+    const s1 = samples[idx + 1];
+    const alpha = (val - s0.value) / Math.max(1e-6, s1.value - s0.value);
+    const chosen = alpha >= 0.5 ? s1 : s0;
+    return chosen.markerTable || null;
+  }
+  return null;
 }
 
 export function getEntryMarkerInfo(sm, entry, outScratch) {
   const out = outScratch;
-  out.marker = null;
+  out.markerId = -1;
   out.phase = 0;
   if (!entry || !entry.state || entry.duration <= 1e-5) return out;
-  const primary = getStatePrimaryClip(sm, entry.state, entry);
-  const markers = primary ? getClipSyncMarkers(sm, primary.name, primary.clip) : null;
+  const table = getStatePrimaryMarkerTable(sm, entry.state, entry);
+  const markers = table?.list;
   if (!markers || markers.length === 0) return out;
 
   const rawNorm = entry.time / entry.duration;
@@ -157,7 +175,7 @@ export function getEntryMarkerInfo(sm, entry, outScratch) {
   let delta = norm - cur.at;
   if (delta < 0) delta += 1.0;
 
-  out.marker = cur.name;
+  out.markerId = cur.id;
   out.phase = Math.max(0, Math.min(1, delta / span));
   return out;
 }
@@ -165,15 +183,16 @@ export function getEntryMarkerInfo(sm, entry, outScratch) {
 export function computeMarkerSyncTime(sm, fromEntry, toState) {
   if (!fromEntry || !toState || toState.duration <= 1e-5) return 0;
   const info = getEntryMarkerInfo(sm, fromEntry, sm._markerScratch);
-  const toPrimary = getStatePrimaryClip(sm, toState);
-  const toMarkers = toPrimary ? getClipSyncMarkers(sm, toPrimary.name, toPrimary.clip) : null;
-  if (!info.marker || !toMarkers || toMarkers.length === 0) {
+  const toTable = getStatePrimaryMarkerTable(sm, toState, null);
+  const indexById = toTable?.indexById;
+  if (info.markerId < 0 || !indexById || info.markerId >= indexById.length) {
     return Sync.normalized(fromEntry, toState, sm._ctx);
   }
-  const idx = toMarkers.findIndex((m) => m.name === info.marker);
+  const idx = indexById[info.markerId];
   if (idx < 0) {
     return Sync.normalized(fromEntry, toState, sm._ctx);
   }
+  const toMarkers = toTable.list;
   const cur = toMarkers[idx];
   const next = toMarkers[(idx + 1) % toMarkers.length];
   let span = next.at - cur.at;
