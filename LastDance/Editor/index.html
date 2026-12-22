@@ -100,6 +100,8 @@
               await sceneWorkspace.saveSceneFile({ saveAs: true });
             } else if (action === 'open-settings') {
               app.openSettings();
+            } else if (action === 'toggle-log-view') {
+              app.toggleLogView();
             }
           } catch (err) {
             app.setStatus(`Menu action "${action}" failed: ${err.message}`);

@@ -373,6 +373,14 @@ function buildEditorApplicationMenu() {
         { role: 'reload' },
         { role: 'forceReload' },
         { role: 'toggleDevTools' },
+        { type: 'separator' },
+        {
+          id: 'toggle-log-view',
+          label: '显示日志',
+          type: 'checkbox',
+          checked: false,
+          click: () => sendAction('toggle-log-view'),
+        },
       ],
     },
   ];

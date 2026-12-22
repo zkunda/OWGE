@@ -65,6 +65,7 @@ export class EditorApp {
     this.currentFps = 0;
     this.maxLogs = 8;
     this.logs = [];
+    this.logViewVisible = false;
     this._logPanelEl = null;
     this._unsavedDialogOpen = false;
     this._cpuUpdateAccumMs = 0;
@@ -183,12 +184,21 @@ export class EditorApp {
     return panel;
   }
 
+  setLogViewVisible(visible) {
+    this.logViewVisible = Boolean(visible);
+    this._renderLogPanel();
+    return this.logViewVisible;
+  }
+
+  toggleLogView() {
+    return this.setLogViewVisible(!this.logViewVisible);
+  }
+
   _renderLogPanel() {
     const panel = this._ensureLogPanel();
     if (!panel) return;
-    if (this.logs.length === 0) {
+    if (!this.logViewVisible || this.logs.length === 0) {
       panel.classList.add('ed-hidden');
-      panel.textContent = '';
       return;
     }
     panel.classList.remove('ed-hidden');
