@@ -402,3 +402,48 @@ test('BakeEnvUniforms, group(3) bake tiles, 8-slot materials, and OOT shader hoo
     }
   }
 });
+
+test('Scene.dispose releases bake tiles, terrain texture arrays, stream observers, and bake buffers', () => {
+  const { gpu } = createMockGPU();
+  const rm = new ResourceManager(gpu);
+  rm.init();
+
+  const makeTex = (label, byteSize) => rm.registerTexture({
+    label,
+    texture: gpu.device.createTexture({ label, format: 'rgba8unorm' }),
+    width: 128,
+    height: 128,
+    format: 'rgba8unorm',
+    byteSize,
+    persistent: false,
+  });
+
+  const aoTex = makeTex('BakeAO', 4 * 1024 * 1024);
+  const shTex = makeTex('BakeSH', 8 * 1024 * 1024);
+  const albArr = makeTex('TerrainAlbArr', 16 * 1024 * 1024);
+  aoTex.stream = { users: new Set() };
+  shTex.stream = { users: new Set() };
+  albArr.stream = { users: new Set() };
+
+  assert.equal(rm.gpuTextureBytes, 28 * 1024 * 1024);
+
+  const scene = new Scene(gpu, { name: 'DisposeBakeScene', resources: rm });
+  scene.setBakeTile(0, { aoShadowTex: aoTex, shUf3Tex: shTex });
+  scene.setTerrainTextureArrays({ alb: albArr });
+  scene.setInstanceBakeSTTable(new Float32Array([1, 1, 0, 0]));
+
+  assert.equal(aoTex.stream.users.size, 1);
+  assert.equal(shTex.stream.users.size, 1);
+  assert.equal(albArr.stream.users.size, 1);
+  assert.ok(scene.instanceBakeSTBuffer);
+
+  scene.dispose();
+
+  assert.equal(aoTex.stream.users.size, 0);
+  assert.equal(shTex.stream.users.size, 0);
+  assert.equal(albArr.stream.users.size, 0);
+  assert.equal(scene.bakeTiles.size, 0);
+  assert.equal(scene.instanceBakeSTBuffer, null);
+  assert.equal(scene.bakeEnvBuffer, null);
+  assert.equal(rm.gpuTextureBytes, 0);
+});

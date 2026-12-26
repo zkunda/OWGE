@@ -181,6 +181,7 @@ export class Scene {
     this.bakeTiles = new Map();
     this.terrainTextureArrays = { alb: null, cmb: null };
     this._bakeStreamObservers = new Set();
+    this._retainedBakeTextures = [];
     this.bakeGroupVersion = 0;
 
     this.particles = new GPUParticleSystem(gpu, this);
@@ -532,7 +533,12 @@ export class Scene {
   }
 
   _subscribeBakeTexture(tex, observer) {
-    if (tex?.stream?.users) {
+    if (!tex) return;
+    if (this.resources?.acquireTexture && !tex.isDefault) {
+      this.resources.acquireTexture(tex);
+      this._retainedBakeTextures.push(tex);
+    }
+    if (tex.stream?.users) {
       tex.stream.users.add(observer);
       this._bakeStreamObservers.add({ stream: tex.stream, observer });
     }
@@ -1049,6 +1055,22 @@ export class Scene {
         }
       }
     }
+    for (const { stream, observer } of this._bakeStreamObservers) {
+      stream?.users?.delete(observer);
+    }
+    this._bakeStreamObservers.clear();
+    if (this.resources?.releaseTexture) {
+      for (const tex of this._retainedBakeTextures) {
+        this.resources.releaseTexture(tex);
+      }
+    }
+    this._retainedBakeTextures.length = 0;
+    this.bakeTiles.clear();
+    this.terrainTextureArrays = { alb: null, cmb: null };
+    this.instanceBakeSTBuffer?.destroy?.();
+    this.instanceBakeSTBuffer = null;
+    this.bakeEnvBuffer?.destroy?.();
+    this.bakeEnvBuffer = null;
     this.particles?.dispose();
     this.animations?.dispose();
     this.physicsDebugDraw?.dispose();

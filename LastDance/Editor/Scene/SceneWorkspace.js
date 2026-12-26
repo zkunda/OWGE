@@ -131,6 +131,7 @@ export class SceneWorkspace {
     const oldScene = this.scene;
     this.scene = null;
     oldScene?.dispose();
+    this.app?.resources?.flushPendingDestroys?.();
   }
 
   async _createFreshScene(name = 'Editor_MainScene') {
@@ -1325,7 +1326,7 @@ export class SceneWorkspace {
     this.app.setStatus(`Loading scene ${sceneDoc.name || ''}...`);
     const loaded = await loadSceneFromData(this.app.gpu, this.app.resources, sceneDoc, {
       loadPhysics: false,
-      persistentModels: true,
+      persistentModels: false,
       skipPrefabs: true,
       tolerant: true,
     });
