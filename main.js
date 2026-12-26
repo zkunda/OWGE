@@ -66,6 +66,7 @@ function buildProjectEntry({ id, name, projectDir, assetsDir, isBuiltin = false 
     name: (typeof cfg?.name === 'string' && cfg.name.trim()) ? cfg.name.trim() : name,
     projectDir: projectDir.replaceAll('\\', '/'),
     assetsDir: assetsDir.replaceAll('\\', '/'),
+    savedDir: getProjectSavedDir(projectDir).replaceAll('\\', '/'),
     hasAssets,
     isBuiltin,
     scenes,
@@ -134,6 +135,33 @@ function writeEditorConfig(patch) {
   return cfg;
 }
 
+function getProjectSavedDir(projectDir) {
+  return path.join(path.resolve(projectDir), 'Saved');
+}
+
+function getProjectSavedStatePath(projectDir) {
+  return path.join(getProjectSavedDir(projectDir), 'editor-state.json');
+}
+
+function readProjectSavedState(projectDir) {
+  try {
+    const p = getProjectSavedStatePath(projectDir);
+    if (!fs.existsSync(p)) return {};
+    return JSON.parse(fs.readFileSync(p, 'utf8')) || {};
+  } catch (err) {
+    console.warn('[ProjectSaved] Failed to read editor-state.json:', err.message);
+    return {};
+  }
+}
+
+function writeProjectSavedState(projectDir, patch) {
+  const state = { ...readProjectSavedState(projectDir), ...patch };
+  const p = getProjectSavedStatePath(projectDir);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, JSON.stringify(state, null, 2) + '\n', 'utf8');
+  return state;
+}
+
 function resolveInitialProject() {
   // 1. CLI 参数优先级最高
   for (let i = 0; i < process.argv.length; i++) {
@@ -189,6 +217,16 @@ function getActiveProjectDescriptor() {
     assetsDir: lastDanceAssetsRoot,
     isBuiltin: false,
   });
+}
+
+function isPathInsideDir(targetPath, baseDir) {
+  if (!targetPath || !baseDir) return false;
+  const resolvedTarget = path.resolve(targetPath);
+  const resolvedBase = path.resolve(baseDir);
+  const a = process.platform === 'win32' ? resolvedBase.toLowerCase() : resolvedBase;
+  const b = process.platform === 'win32' ? resolvedTarget.toLowerCase() : resolvedTarget;
+  const rel = path.relative(a, b);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
 function resolveSafeVfsPath(logicalPath) {
@@ -451,6 +489,80 @@ app.whenReady().then(() => {
       return content; // 返回文件内容给渲染进程
     });
 
+    let activePickFilePromise = null;
+    ipcMain.handle('dialog:pickFile', async (event, options = {}) => {
+      if (activePickFilePromise) return null;
+      const run = async () => {
+        const win = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow() || mainWin;
+        const dialogOptions = { properties: ['openFile'] };
+        const rememberKey = (options && typeof options.rememberDirKey === 'string' && /^[a-zA-Z0-9_-]+$/.test(options.rememberDirKey))
+          ? options.rememberDirKey
+          : null;
+        if (options && typeof options.title === 'string' && options.title) {
+          dialogOptions.title = options.title;
+        }
+        if (options && typeof options.defaultPath === 'string' && options.defaultPath) {
+          dialogOptions.defaultPath = options.defaultPath;
+        } else if (options && options.scopeToProject) {
+          const activeProject = getActiveProjectDescriptor();
+          const projectDir = path.resolve(activeProject.projectDir);
+          const savedState = readProjectSavedState(projectDir);
+          const projectLastDir = rememberKey === 'lastOpenSceneDir'
+            ? (savedState?.lastOpenedScene?.dir
+              || (typeof savedState?.lastOpenedScene?.diskPath === 'string'
+                ? path.dirname(savedState.lastOpenedScene.diskPath)
+                : null))
+            : null;
+          const cfg = readEditorConfig();
+          const lastDir = projectLastDir
+            || (rememberKey && typeof cfg[rememberKey] === 'string' ? cfg[rememberKey] : null);
+          let resolvedDefault = null;
+          if (lastDir && isPathInsideDir(lastDir, projectDir)) {
+            try {
+              if (fs.statSync(lastDir).isDirectory()) resolvedDefault = path.resolve(lastDir);
+            } catch {}
+          }
+          if (!resolvedDefault) {
+            if (fs.existsSync(projectDir)) {
+              resolvedDefault = projectDir;
+            } else if (fs.existsSync(lastDanceAssetsRoot)) {
+              resolvedDefault = lastDanceAssetsRoot;
+            }
+          }
+          if (resolvedDefault) {
+            dialogOptions.defaultPath = resolvedDefault;
+          }
+        }
+        if (options && Array.isArray(options.filters) && options.filters.length > 0) {
+          dialogOptions.filters = options.filters;
+        }
+        const { canceled, filePaths } = win && !win.isDestroyed()
+          ? await dialog.showOpenDialog(win, dialogOptions)
+          : await dialog.showOpenDialog(dialogOptions);
+        if (canceled || !filePaths.length) return null;
+        const filePath = filePaths[0];
+        if (rememberKey) {
+          try {
+            writeEditorConfig({ [rememberKey]: path.dirname(filePath) });
+          } catch (err) {
+            console.warn('[EditorConfig] Failed to save last opened directory:', err.message);
+          }
+        }
+        const buf = await fs.promises.readFile(filePath);
+        return {
+          name: path.basename(filePath),
+          bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+          diskPath: filePath.replaceAll('\\', '/'),
+        };
+      };
+      activePickFilePromise = run();
+      try {
+        return await activePickFilePromise;
+      } finally {
+        activePickFilePromise = null;
+      }
+    });
+
     ipcMain.handle('dialog:readFiles', async (event, paths) => {
       const contents = new Array(paths.length);
       paths.forEach((path, idx) => {
@@ -558,6 +670,52 @@ app.whenReady().then(() => {
 
     ipcMain.handle('projects:getActive', async () => {
       return getActiveProjectDescriptor();
+    });
+
+    ipcMain.handle('projects:getSavedState', async () => {
+      const active = getActiveProjectDescriptor();
+      return readProjectSavedState(active.projectDir);
+    });
+
+    ipcMain.handle('projects:updateSavedState', async (_event, patch) => {
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+        throw new Error('Invalid saved state patch');
+      }
+      const active = getActiveProjectDescriptor();
+      return writeProjectSavedState(active.projectDir, patch);
+    });
+
+    ipcMain.handle('projects:readLastOpenedScene', async () => {
+      const active = getActiveProjectDescriptor();
+      const saved = readProjectSavedState(active.projectDir);
+      const last = saved?.lastOpenedScene;
+      if (!last || typeof last !== 'object') return null;
+
+      let resolvedDiskPath = null;
+      if (typeof last.diskPath === 'string' && last.diskPath.trim()) {
+        resolvedDiskPath = path.resolve(last.diskPath.trim());
+      } else if (typeof last.vfsPath === 'string' && last.vfsPath.trim()) {
+        try {
+          resolvedDiskPath = resolveSafeVfsPath(last.vfsPath.trim());
+        } catch {
+          resolvedDiskPath = null;
+        }
+      }
+      if (!resolvedDiskPath) return null;
+
+      try {
+        const st = await fs.promises.stat(resolvedDiskPath);
+        if (!st.isFile()) return null;
+        const text = await fs.promises.readFile(resolvedDiskPath, 'utf8');
+        return {
+          name: last.name || path.basename(resolvedDiskPath),
+          diskPath: resolvedDiskPath.replaceAll('\\', '/'),
+          vfsPath: typeof last.vfsPath === 'string' ? last.vfsPath : null,
+          text,
+        };
+      } catch {
+        return null;
+      }
     });
 
     ipcMain.handle('projects:getDefault', async () => {

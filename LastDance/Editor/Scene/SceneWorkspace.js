@@ -141,45 +141,69 @@ export class SceneWorkspace {
       : null;
     const activeProject = this.app.activeProject || null;
 
+    let loadedInitialScene = false;
     if (startupScene === 'net_arena') {
       await this.loadNetArenaScene();
-    } else if (activeProject?.defaultScene && await resources.vfs.existsAsync(activeProject.defaultScene)) {
-      try {
-        this.app.setStatus(`Loading default scene ${activeProject.defaultScene}...`);
-        const text = await resources.vfs.readText(activeProject.defaultScene);
-        const doc = JSON.parse(text);
-        this.sceneVfsPath = activeProject.defaultScene;
-        await this.loadSceneDoc(doc);
-        this.app.setStatus(`Loaded ${activeProject.name} — ${activeProject.defaultScene}`);
-      } catch (err) {
-        console.warn('[SceneWorkspace] Failed to auto-load project default scene:', err);
-        this.app.setStatus(`Failed to load ${activeProject.defaultScene}: ${err.message}`);
-      }
-    } else if (!activeProject || activeProject.isBuiltin) {
-      // 参照台阶（方便原地编辑 Root Motion 时直接参照真实高度）
-      this.addBox({ name: 'Ref_Step_0.3m', pos: [2.8, 0.15, 0], scale: [1.2, 0.3, 2.6] });
-      this.addBox({ name: 'Ref_Step_0.6m', pos: [4.0, 0.30, 0], scale: [1.2, 0.6, 2.6] });
+      loadedInitialScene = true;
+    }
 
-      // 若 VFS 中存在 PlayerChild.prefab.json，优先通过 Prefab（显式组合 .glb + AnimSM + Blackboard）装配默认角色
-      const defaultPrefab = '/Player_Child/PlayerChild.prefab.json';
-      const defaultGlb = '/Player_Child/Player_Child.glb';
-      if (await resources.vfs.existsAsync(defaultPrefab)) {
-        try {
-          this.app.setStatus(`Loading ${defaultPrefab}...`);
-          await this.spawnPrefab(defaultPrefab, { pos: [0, 0, 0], scale: [1.35, 1.35, 1.35] });
-        } catch (err) {
-          console.warn('[SceneWorkspace] Failed to auto-load default Prefab:', err);
+    if (!loadedInitialScene && typeof window !== 'undefined' && typeof window.electronAPI?.readLastOpenedScene === 'function') {
+      try {
+        const lastScene = await window.electronAPI.readLastOpenedScene();
+        if (lastScene?.text) {
+          const label = lastScene.vfsPath || lastScene.name || lastScene.diskPath;
+          this.app.setStatus(`Loading last opened scene ${label}...`);
+          const doc = JSON.parse(lastScene.text);
+          this.sceneVfsPath = lastScene.vfsPath || this._resolveVfsPathFromDiskPath(lastScene.diskPath);
+          await this.loadSceneDoc(doc);
+          const projPrefix = activeProject?.name ? `${activeProject.name} — ` : '';
+          this.app.setStatus(`Loaded ${projPrefix}${label}`);
+          loadedInitialScene = true;
         }
-      } else if (await resources.vfs.existsAsync(defaultGlb)) {
-        try {
-          this.app.setStatus(`Loading ${defaultGlb}...`);
-          await this.spawnGLBFromVFS(defaultGlb, { pos: [0, 0, 0], scale: [1.35, 1.35, 1.35] });
-        } catch (err) {
-          console.warn('[SceneWorkspace] Failed to auto-load default GLB:', err);
-        }
+      } catch (err) {
+        console.warn('[SceneWorkspace] Failed to auto-load last opened scene:', err);
       }
-    } else {
-      this.app.setStatus(`Project "${activeProject.name}" loaded (no default scene found)`);
+    }
+
+    if (!loadedInitialScene) {
+      if (activeProject?.defaultScene && await resources.vfs.existsAsync(activeProject.defaultScene)) {
+        try {
+          this.app.setStatus(`Loading default scene ${activeProject.defaultScene}...`);
+          const text = await resources.vfs.readText(activeProject.defaultScene);
+          const doc = JSON.parse(text);
+          this.sceneVfsPath = activeProject.defaultScene;
+          await this.loadSceneDoc(doc);
+          this.app.setStatus(`Loaded ${activeProject.name} — ${activeProject.defaultScene}`);
+        } catch (err) {
+          console.warn('[SceneWorkspace] Failed to auto-load project default scene:', err);
+          this.app.setStatus(`Failed to load ${activeProject.defaultScene}: ${err.message}`);
+        }
+      } else if (!activeProject || activeProject.isBuiltin) {
+        // 参照台阶（方便原地编辑 Root Motion 时直接参照真实高度）
+        this.addBox({ name: 'Ref_Step_0.3m', pos: [2.8, 0.15, 0], scale: [1.2, 0.3, 2.6] });
+        this.addBox({ name: 'Ref_Step_0.6m', pos: [4.0, 0.30, 0], scale: [1.2, 0.6, 2.6] });
+
+        // 若 VFS 中存在 PlayerChild.prefab.json，优先通过 Prefab（显式组合 .glb + AnimSM + Blackboard）装配默认角色
+        const defaultPrefab = '/Player_Child/PlayerChild.prefab.json';
+        const defaultGlb = '/Player_Child/Player_Child.glb';
+        if (await resources.vfs.existsAsync(defaultPrefab)) {
+          try {
+            this.app.setStatus(`Loading ${defaultPrefab}...`);
+            await this.spawnPrefab(defaultPrefab, { pos: [0, 0, 0], scale: [1.35, 1.35, 1.35] });
+          } catch (err) {
+            console.warn('[SceneWorkspace] Failed to auto-load default Prefab:', err);
+          }
+        } else if (await resources.vfs.existsAsync(defaultGlb)) {
+          try {
+            this.app.setStatus(`Loading ${defaultGlb}...`);
+            await this.spawnGLBFromVFS(defaultGlb, { pos: [0, 0, 0], scale: [1.35, 1.35, 1.35] });
+          } catch (err) {
+            console.warn('[SceneWorkspace] Failed to auto-load default GLB:', err);
+          }
+        }
+      } else {
+        this.app.setStatus(`Project "${activeProject.name}" loaded (no default scene found)`);
+      }
     }
 
     this.gizmos = new ViewportGizmos(gpu, this.scene);
@@ -1007,11 +1031,47 @@ export class SceneWorkspace {
     this.refreshPanels();
   }
 
+  _resolveVfsPathFromDiskPath(diskPath) {
+    if (!diskPath || typeof diskPath !== 'string') return null;
+    const assetsDir = this.app.activeProject?.assetsDir;
+    if (!assetsDir) return null;
+    const normDisk = diskPath.replaceAll('\\', '/');
+    const normAssets = assetsDir.replaceAll('\\', '/').replace(/\/+$/, '');
+    const isWin = typeof navigator !== 'undefined' && /Win/i.test(navigator.platform || '');
+    const cmpDisk = isWin ? normDisk.toLowerCase() : normDisk;
+    const cmpAssets = isWin ? normAssets.toLowerCase() : normAssets;
+    if (cmpDisk.startsWith(`${cmpAssets}/`)) {
+      return `/${normDisk.slice(normAssets.length + 1)}`;
+    }
+    return null;
+  }
+
   async openSceneFile() {
-    const picked = await FileIO.pickLocalTextFile({ accept: '.scene.json,.json' });
+    const picked = await FileIO.pickLocalTextFile({
+      accept: '.scene.json,.json',
+      title: 'Open Scene',
+      scopeToProject: true,
+      rememberDirKey: 'lastOpenSceneDir',
+    });
     if (!picked) return null;
     const doc = JSON.parse(picked.text);
+    const vfsPath = this._resolveVfsPathFromDiskPath(picked.diskPath);
+    this.sceneVfsPath = vfsPath;
     await this.loadSceneDoc(doc);
+    if (typeof window !== 'undefined' && window.electronAPI?.updateProjectSavedState) {
+      const diskPath = picked.diskPath ? picked.diskPath.replaceAll('\\', '/') : null;
+      const lastSlash = diskPath ? diskPath.lastIndexOf('/') : -1;
+      const dir = lastSlash > 0 ? diskPath.slice(0, lastSlash) : null;
+      window.electronAPI.updateProjectSavedState({
+        lastOpenedScene: {
+          diskPath,
+          vfsPath,
+          dir,
+          name: picked.name,
+          updatedAt: new Date().toISOString(),
+        },
+      }).catch((err) => console.warn('[SceneWorkspace] Failed to persist lastOpenedScene:', err));
+    }
     this.app.setStatus(`Opened Scene: ${picked.name}`);
     return doc;
   }

@@ -83,10 +83,13 @@ projects/<ProjectName>/
 ├── client/             # 项目 WebGPU 客户端逻辑（调用 /LastDance/src/... 与 /shared/...）
 ├── RawAssets/          # 原始未压缩源资产（美术源文件、PNG/TGA/FBX 等，不参与运行时加载）
 ├── Assets/             # 离线处理后的运行期资产（KTX2/GLB/材质/场景/索引清单，供客户端 VFS 加载）
+├── Saved/              # 项目级本地持久化数据（编辑器状态、缓存等，列入 .gitignore 不入库）
 └── tests/              # 项目规则与联机集成测试
 ```
 
 > **命名注意**：项目自身的前后端共享目录建议命名为 `common/`（而非 `shared/`），避免通过 `WebServer` 托管时与 OWGE 顶层 `/shared/` 路径冲突。
+>
+> **本地数据目录（`Saved/`）**：每个项目（含 `projects/<ProjectName>/Saved/` 与内置项目 `LastDance/Saved/`）均保留 `Saved/` 目录用于存放仅属于本机开发/编辑器的持久化数据，已列入 `.gitignore`、不参与运行时打包。当前用于保存 `Saved/editor-state.json`（如上次打开的场景 `lastOpenedScene`），后续可扩展相机书签、面板布局与本地缓存等。
 
 ### 2.3 项目资产配置规范（`RawAssets/` vs `Assets/`）
 

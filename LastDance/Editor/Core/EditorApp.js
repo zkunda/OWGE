@@ -694,7 +694,10 @@ export class EditorApp {
       if (this.keybindings.matchesEvent('editor.openScene', e)) {
         e.preventDefault();
         (async () => {
-          if (this.activeResourceEditor) await this.closeResourceEditor();
+          if (this.activeResourceEditor) {
+            const closed = await this.closeResourceEditor();
+            if (!closed) return;
+          }
           await this.sceneWorkspace?.openSceneFile();
         })();
         return;

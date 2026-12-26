@@ -3,6 +3,7 @@ import { contextBridge, ipcRenderer } from 'electron';
 contextBridge.exposeInMainWorld('fsAPI', {
     saveFile: (path, content) => ipcRenderer.invoke('dialog:saveFile', path, content),
     openFile: () => ipcRenderer.invoke('dialog:openFile'),
+    pickFile: (options) => ipcRenderer.invoke('dialog:pickFile', options),
     getOpenFilePaths: () => ipcRenderer.invoke('dialog:getOpenFilePaths'),
     readFiles: (paths) => ipcRenderer.invoke('dialog:readFiles', paths),
     readFile: (path) => ipcRenderer.invoke('dialog:readFile', path),
@@ -40,6 +41,9 @@ contextBridge.exposeInMainWorld("electronAPI", {
   stopBattleServer: () => ipcRenderer.invoke('battleServer:stop'),
   listProjects: () => ipcRenderer.invoke('projects:list'),
   getActiveProject: () => ipcRenderer.invoke('projects:getActive'),
+  getProjectSavedState: () => ipcRenderer.invoke('projects:getSavedState'),
+  updateProjectSavedState: (patch) => ipcRenderer.invoke('projects:updateSavedState', patch),
+  readLastOpenedScene: () => ipcRenderer.invoke('projects:readLastOpenedScene'),
   getDefaultProject: () => ipcRenderer.invoke('projects:getDefault'),
   setDefaultProject: (target) => ipcRenderer.invoke('projects:setDefault', target),
   setActiveProject: (target) => ipcRenderer.invoke('projects:setActive', target),

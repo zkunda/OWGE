@@ -95,11 +95,14 @@
             if (action === 'switch-project') {
               app.openProjectPicker();
             } else if (action === 'open-scene') {
-              if (app.activeResourceEditor) await app.exitResourceEditor();
+              if (app.activeResourceEditor) {
+                const closed = await app.closeResourceEditor();
+                if (!closed) return;
+              }
               await sceneWorkspace.openSceneFile();
             } else if (action === 'save-scene') {
               if (app.activeResourceEditor) {
-                await app.activeResourceEditor.save();
+                await app.saveActiveResource();
               } else {
                 await sceneWorkspace.saveSceneFile({ saveAs: false });
               }
