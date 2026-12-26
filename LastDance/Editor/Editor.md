@@ -20,6 +20,7 @@ Electron 主进程把每条 `EditorApp.log()` 消息以及全部贴图流式详�
 
 - **`Saved/editor-state.json`**：记录当前项目的本地编辑器状态（通过 `electronAPI.getProjectSavedState()` / `updateProjectSavedState(patch)` 读写）。
   - `lastOpenedScene`：记录上次通过 `Open Scene` 打开的场景信息（`{ diskPath, vfsPath, dir, name, updatedAt }`）。
+  - `camera`：关闭编辑器前保存主视口相机的位置与朝向（`{ position, yaw, pitch, target, updatedAt }`），下次打开编辑器时自动恢复。
   - **启动自动恢复**：打开编辑器或切换项目后，若未显式指定启动场景参数（如 `--scene=net_arena`），优先加载当前项目 `Saved/editor-state.json` 中记录的 `lastOpenedScene`；若文件不存在或加载失败，再回退到项目 `defaultScene` 或内置默认场景。
   - 再次打开 `File → Open Scene...` 时，先检查上次打开的目录是否位于当前激活项目的 `projectDir` 内且存在；若不在当前项目内，则以当前项目的 `projectDir` 作为文件选择器的初始目录。
 

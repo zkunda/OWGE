@@ -108,6 +108,7 @@ body.ed-is-resizing * {
 .ed-panel {
   background: #060606;
   border-right: 1px solid #1f1f1f;
+  min-height: 0;
   overflow-y: auto;
   padding: 8px;
   display: flex;
@@ -467,6 +468,13 @@ body.ed-is-resizing * {
   background: transparent;
   border-bottom: none;
   border-radius: 0;
+}
+
+.ed-hierarchy .ed-vlist {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+  max-height: none;
 }
 
 .ed-anim-left-shell {

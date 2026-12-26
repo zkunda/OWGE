@@ -149,6 +149,17 @@ export class EditorApp {
       keybindings: this.keybindings,
     });
 
+    if (typeof window !== 'undefined' && typeof window.electronAPI?.getProjectSavedState === 'function') {
+      try {
+        const savedState = await window.electronAPI.getProjectSavedState();
+        if (savedState?.camera) {
+          this.cameraCtrl.setState(savedState.camera);
+        }
+      } catch (err) {
+        console.warn('[EditorApp] Failed to restore camera state:', err.message);
+      }
+    }
+
     this._bindGlobalControls();
     this._updateHeaderUI();
     this.setStatus('Ready');
@@ -969,6 +980,18 @@ export class EditorApp {
     this._logPanelEl = null;
     if (this.pieSession) await this.stopPlay();
     if (this.activeResourceEditor) await this.closeResourceEditor();
+    if (this.cameraCtrl && typeof window !== 'undefined' && typeof window.electronAPI?.updateProjectSavedState === 'function') {
+      try {
+        await window.electronAPI.updateProjectSavedState({
+          camera: {
+            ...this.cameraCtrl.getState(),
+            updatedAt: new Date().toISOString(),
+          },
+        });
+      } catch (err) {
+        console.warn('[EditorApp] Failed to persist camera state:', err);
+      }
+    }
     this.sceneWorkspace?.dispose();
     this.cameraCtrl?.dispose();
     this.renderer?.dispose();

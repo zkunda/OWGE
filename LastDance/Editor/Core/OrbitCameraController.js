@@ -348,6 +348,47 @@ export class OrbitCameraController {
     this.camera.setLookAt([ex, ey, ez], [ex + fx, ey + fy, ez + fz]);
   }
 
+  getState() {
+    return {
+      position: [this.position[0], this.position[1], this.position[2]],
+      yaw: this.yaw,
+      pitch: this.pitch,
+      target: [this.target[0], this.target[1], this.target[2]],
+    };
+  }
+
+  setState(state) {
+    if (!state || typeof state !== 'object') return false;
+    const pos = state.position;
+    if (!Array.isArray(pos) || pos.length < 3 || !pos.every(Number.isFinite)) return false;
+    const yaw = Number(state.yaw);
+    const pitch = Number(state.pitch);
+    if (!Number.isFinite(yaw) || !Number.isFinite(pitch)) return false;
+
+    this.position[0] = pos[0];
+    this.position[1] = pos[1];
+    this.position[2] = pos[2];
+    this.yaw = yaw;
+    this.pitch = Math.max(-1.5, Math.min(1.5, pitch));
+
+    const [fx, fy, fz] = this._getForward();
+    const tgt = state.target;
+    if (Array.isArray(tgt) && tgt.length >= 3 && tgt.every(Number.isFinite)) {
+      this.target[0] = tgt[0];
+      this.target[1] = tgt[1];
+      this.target[2] = tgt[2];
+    } else {
+      this.target[0] = pos[0] + fx * 6.0;
+      this.target[1] = pos[1] + fy * 6.0;
+      this.target[2] = pos[2] + fz * 6.0;
+    }
+    this._orbitPivot[0] = this.target[0];
+    this._orbitPivot[1] = this.target[1];
+    this._orbitPivot[2] = this.target[2];
+    this.camera.setLookAt([pos[0], pos[1], pos[2]], [pos[0] + fx, pos[1] + fy, pos[2] + fz]);
+    return true;
+  }
+
   update(aspect, dt = 0) {
     const [fx, fy, fz] = this._getForward();
     if (this._enabled && dt > 0 && this._keys.size > 0) {
