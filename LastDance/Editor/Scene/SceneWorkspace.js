@@ -11,6 +11,7 @@ import { DefaultPBRShader, createBoxMesh } from '../../src/resource/ResourceMana
 import { MemoryFileSystem, normalizeLogicalPath } from '../../src/resource/VirtualFileSystem.js';
 import { computeNodeWorldTransform } from '../../src/scene/PhysicsSync.js';
 import {
+  loadSceneFromData,
   serializeSceneData,
   serializePrefabData,
   expandNodesWithPrefabs,
@@ -324,7 +325,9 @@ export class SceneWorkspace {
     this.objects.push(entry);
     this.objectMap.set(id, entry);
     this.selectedId = id;
-    this.refreshPanels({ itemsChanged: true, scrollIntoView: true });
+    if (!silent) {
+      this.refreshPanels({ itemsChanged: true, scrollIntoView: true });
+    }
     return entry;
   }
 
@@ -468,7 +471,9 @@ export class SceneWorkspace {
     this.objects.push(entry);
     this.objectMap.set(id, entry);
     this.selectedId = id;
-    this.refreshPanels({ itemsChanged: true, scrollIntoView: true });
+    if (!silent) {
+      this.refreshPanels({ itemsChanged: true, scrollIntoView: true });
+    }
     return entry;
   }
 
@@ -751,7 +756,7 @@ export class SceneWorkspace {
     this.refreshPanels();
   }
 
-  async spawnPrefab(logicalPath, { name = null, pos = [0, 0, 0], rot = [0, 0, 0, 1], scale = [1, 1, 1], overrides = {}, nodeDebugDraw = null } = {}) {
+  async spawnPrefab(logicalPath, { name = null, pos = [0, 0, 0], rot = [0, 0, 0, 1], scale = [1, 1, 1], overrides = {}, nodeDebugDraw = null, silent = false } = {}) {
     const normPath = normalizeLogicalPath(logicalPath);
     const id = `obj_${this._idCounter++}`;
     const rootNodeId = this.scene.createNode({ pos, rot, scale });
@@ -1128,84 +1133,133 @@ export class SceneWorkspace {
       await this.app.stopPlay();
     }
     this._disposeCurrentScene();
-    await this._createFreshScene(sceneDoc.name || 'Editor_MainScene');
     this.sceneDoc = sceneDoc;
 
-    if (sceneDoc.environment?.dirLight) Object.assign(this.scene.dirLight, sceneDoc.environment.dirLight);
-    if (sceneDoc.environment?.ambient) Object.assign(this.scene.ambient, sceneDoc.environment.ambient);
+    // 1. 纯引擎侧统一加载 Scene（环境、烘焙、地形、并行预热模型/材质、批量建节点）
+    const tDoc0 = performance.now();
+    this.app.setStatus(`Loading scene ${sceneDoc.name || ''}...`);
+    const loaded = await loadSceneFromData(this.app.gpu, this.app.resources, sceneDoc, {
+      loadPhysics: false,
+      persistentModels: true,
+      skipPrefabs: true,
+      tolerant: true,
+    });
+    const tLoaded = performance.now();
+    this.scene = loaded.scene;
 
-    const bakeCfg = sceneDoc.bake;
-    if (bakeCfg) {
-      if (bakeCfg.env) this.scene.setBakeEnv(bakeCfg.env);
-      if (Array.isArray(bakeCfg.instanceBakeST) && bakeCfg.instanceBakeST.length >= 4) {
-        this.scene.setInstanceBakeSTTable(bakeCfg.instanceBakeST);
-      }
-      const loadBakeTex = (p) => (p ? this.app.resources.loadTexture(p, { colorSpace: 'linear', mipmapped: true }).catch(() => null) : Promise.resolve(null));
-      if (bakeCfg.terrainTextureArrays) {
-        const [alb, cmb] = await Promise.all([
-          loadBakeTex(bakeCfg.terrainTextureArrays.alb),
-          loadBakeTex(bakeCfg.terrainTextureArrays.cmb),
-        ]);
-        this.scene.setTerrainTextureArrays({ alb, cmb });
-      }
-      if (Array.isArray(bakeCfg.tiles)) {
-        await Promise.all(bakeCfg.tiles.map(async (t) => {
-          const [aoShadowTex, shUf3Tex, shUn3Tex] = await Promise.all([
-            loadBakeTex(t.aoShadow),
-            loadBakeTex(t.shUf3),
-            loadBakeTex(t.shUn3),
-          ]);
-          this.scene.setBakeTile(t.id ?? 0, { aoShadowTex, shUf3Tex, shUn3Tex });
-        }));
+    // 挂载编辑器视口网格辅助线
+    const gizmos = new ViewportGizmos(this.app.gpu, this.scene);
+    await gizmos.init({ halfExtent: 16, step: 1 });
+    this.gizmos = gizmos;
+    const tGizmos = performance.now();
+
+    // 2. 加载完成后统一分析引擎场景对象，批量填充编辑器 Panel 列表
+    await this._populateObjectsFromLoadedScene(loaded, sceneDoc);
+    const tPop = performance.now();
+
+    await this.loadSiblingNavMesh();
+    const tNav = performance.now();
+    await this.app.renderer?.warmUpScene?.(this.scene);
+    const tWarm = performance.now();
+    this.refreshPanels({ itemsChanged: true });
+    const tPanel = performance.now();
+    const p = loaded.profile || {};
+    const msg = `[StartupProfile] loadSceneDoc=${(tPanel - tDoc0).toFixed(1)}ms (engineLoad=${(tLoaded - tDoc0).toFixed(1)} [preload=${p.preloadMs}, bake=${p.bakeMs}, terrain=${p.terrainMs}, nodes=${p.nodesMs}], gizmos=${(tGizmos - tLoaded).toFixed(1)}, populate=${(tPop - tGizmos).toFixed(1)}, nav=${(tNav - tPop).toFixed(1)}, warmUpScene=${(tWarm - tNav).toFixed(1)}, refreshPanels=${(tPanel - tWarm).toFixed(1)})`;
+    console.log(msg);
+    this.app.log(msg, 'info');
+  }
+
+  /**
+   * 场景加载完成后，统一扫描引擎已建好的节点/动画/调试绘制对象，填充编辑器 objects 与 Panel 列表
+   */
+  async _populateObjectsFromLoadedScene(loaded, sceneDoc) {
+    const r2d = 180 / Math.PI;
+    const quatToEulerDeg = (rot) => {
+      const [qx, qy, qz, qw] = rot || [0, 0, 0, 1];
+      const sinrCosp = 2 * (qw * qx + qy * qz);
+      const cosrCosp = 1 - 2 * (qx * qx + qy * qy);
+      const sinp = Math.max(-1, Math.min(1, 2 * (qw * qy - qz * qx)));
+      const sinyCosp = 2 * (qw * qz + qx * qy);
+      const cosyCosp = 1 - 2 * (qy * qy + qz * qz);
+      return [
+        Math.round(Math.atan2(sinrCosp, cosrCosp) * r2d * 100) / 100,
+        Math.round(Math.asin(sinp) * r2d * 100) / 100,
+        Math.round(Math.atan2(sinyCosp, cosyCosp) * r2d * 100) / 100,
+      ];
+    };
+
+    for (const n of loaded.sortedNodes || []) {
+      const nodeId = loaded.idToNodeId.get(n.id);
+      if (nodeId === undefined || nodeId === INVALID_ID) continue;
+      const comps = n.components || {};
+      // 跳过纯相机等非可视编辑占位节点
+      if (comps.camera && !comps.mesh) continue;
+
+      const id = `obj_${this._idCounter++}`;
+      const eulerDeg = quatToEulerDeg(n.rot);
+      const debugDraw = loaded.debugDraws.get(n.id) || null;
+      const debugDrawConfig = comps.nodeDebugDraw ? normalizeNodeDebugDrawConfig(comps.nodeDebugDraw) : null;
+
+      if (comps.mesh?.src) {
+        const glbAsset = loaded.loadedModels.get(comps.mesh.src) || null;
+        const animInst = loaded.animations.get(n.id) || null;
+        const entryName = n.name || comps.mesh.src.split('/').pop();
+        const entry = {
+          id,
+          name: entryName,
+          nameLower: entryName.toLowerCase(),
+          type: animInst ? 'skinned' : 'static',
+          nodeId,
+          glbAsset,
+          animInst,
+          vfsPath: comps.mesh.src,
+          rawBytes: null,
+          eulerDeg,
+          debugDraw,
+          debugDrawConfig,
+        };
+        this.objects.push(entry);
+        this.objectMap.set(id, entry);
+      } else if (comps.mesh?.primitive) {
+        const entryName = n.name || n.id || `Box_${this._idCounter - 1}`;
+        const entry = {
+          id,
+          name: entryName,
+          nameLower: entryName.toLowerCase(),
+          type: comps.mesh.primitive,
+          nodeId,
+          eulerDeg,
+          debugDraw,
+          debugDrawConfig,
+        };
+        this.objects.push(entry);
+        this.objectMap.set(id, entry);
       }
     }
 
+    // 补充可原地编辑的 Prefab 实例（保留 PrefabResourceEditor 所需的 prefabDoc / editableResources 元数据）
     const assets = sceneDoc.assets || {};
     for (const raw of sceneDoc.nodes || []) {
+      const comps = raw.components || {};
+      if (!comps.prefab) continue;
+      const ref = comps.prefab.ref ?? comps.prefab.src;
+      const pPath = typeof ref === 'number' ? assets.prefabs?.[ref] : ref;
+      if (!pPath) continue;
       const pos = raw.pos || [0, 0, 0];
       const rot = raw.rot || [0, 0, 0, 1];
       const scale = typeof raw.scale === 'number' ? [raw.scale, raw.scale, raw.scale] : (raw.scale || [1, 1, 1]);
-      const comps = raw.components || {};
-
-      if (comps.prefab) {
-        const ref = comps.prefab.ref ?? comps.prefab.src;
-        const pPath = typeof ref === 'number' ? assets.prefabs?.[ref] : ref;
-        if (pPath) {
-          await this.spawnPrefab(pPath, {
-            name: raw.name || raw.id,
-            pos,
-            rot,
-            scale,
-            overrides: comps.prefab.overrides || {},
-            nodeDebugDraw: comps.nodeDebugDraw || null,
-          });
-          continue;
-        }
-      }
-      if (comps.mesh?.model !== undefined || comps.mesh?.src) {
-        const mRef = comps.mesh.model ?? comps.mesh.src;
-        const mPath = typeof mRef === 'number' ? assets.models?.[mRef] : mRef;
-        if (mPath && await this.app.resources.vfs.existsAsync(mPath)) {
-          const spawned = await this.spawnGLBFromVFS(mPath, { pos, scale, mesh: comps.mesh, assets });
-          if (spawned && comps.nodeDebugDraw) {
-            await this.attachNodeDebugDraw(spawned, comps.nodeDebugDraw);
-          }
-          continue;
-        }
-      }
-      if (comps.mesh?.primitive === 'box') {
-        const ref = comps.mesh.material;
-        const path = typeof ref === 'number' ? assets.materials?.[ref] : ref;
-        const material = path ? await this.app.resources.loadMaterial(path, { awaitTextures: false }) : this.defaultMat;
-        const box = this.addBox({ name: raw.name || raw.id, pos, rot, scale, material });
-        if (box && comps.nodeDebugDraw) {
-          await this.attachNodeDebugDraw(box, comps.nodeDebugDraw);
-        }
-      }
+      await this.spawnPrefab(pPath, {
+        name: raw.name || raw.id,
+        pos,
+        rot,
+        scale,
+        overrides: comps.prefab.overrides || {},
+        nodeDebugDraw: comps.nodeDebugDraw || null,
+        silent: true,
+      });
     }
-    await this.loadSiblingNavMesh();
-    await this.app.renderer?.warmUpScene?.(this.scene);
-    this.refreshPanels({ itemsChanged: true });
+
+    this.selectedId = this.objects.length > 0 ? this.objects[this.objects.length - 1].id : null;
   }
 
   setObjectTransform(obj, { pos, eulerDeg, scale }) {

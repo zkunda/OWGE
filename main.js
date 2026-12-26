@@ -644,7 +644,9 @@ app.whenReady().then(() => {
     ipcMain.handle('vfs:readAll', async (event, logicalPath) => {
       const fullPath = resolveSafeVfsPath(logicalPath);
       const buf = await fs.promises.readFile(fullPath);
-      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+      const out = new Uint8Array(buf.byteLength);
+      out.set(buf);
+      return out;
     });
 
     ipcMain.handle('vfs:readRange', async (event, logicalPath, offset, length) => {
@@ -657,7 +659,9 @@ app.whenReady().then(() => {
       try {
         const buf = Buffer.allocUnsafe(safeLength);
         const { bytesRead } = await fh.read(buf, 0, safeLength, safeOffset);
-        return new Uint8Array(buf.buffer, buf.byteOffset, bytesRead);
+        const out = new Uint8Array(bytesRead);
+        out.set(buf.subarray(0, bytesRead));
+        return out;
       } finally {
         await fh.close();
       }

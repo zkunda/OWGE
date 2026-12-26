@@ -7,54 +7,68 @@ export function encodeResetAndCullingPasses(renderer, encoder, scene, cache, vie
   const bucketCount = scene.buckets.length;
   const dispatchTable = scene.dispatchTable;
   const activePageCount = dispatchTable.totalActivePages;
-  if (bucketCount === 0 || activePageCount === 0) return;
+  const hasSceneDraws = bucketCount > 0 && activePageCount > 0;
+  const hasTerrain = !!(scene.terrain?.ready && scene.terrain.activePatchCount > 0);
+  if (!hasSceneDraws && !hasTerrain) return;
 
   const { device } = renderer.gpu;
   const totalArgs = viewCount * bucketCount;
   const shadowViewMask = 1 << shadowViewId;
 
-  if (cache.lastResetTotalArgs !== totalArgs) {
-    cache.lastResetTotalArgs = totalArgs;
-    renderer.resetParamsStaging[0] = totalArgs;
-    device.queue.writeBuffer(cache.resetParamsBuffer, 0, renderer.resetParamsStaging);
-  }
-
-  if (cache.lastDispatchTable !== dispatchTable) {
-    cache.lastDispatchTable = dispatchTable;
-    if (dispatchTable.packedPageIds.length > 0) {
-      device.queue.writeBuffer(cache.activePageIdsBuffer, 0, dispatchTable.packedPageIds);
+  if (hasSceneDraws) {
+    if (cache.lastResetTotalArgs !== totalArgs) {
+      cache.lastResetTotalArgs = totalArgs;
+      renderer.resetParamsStaging[0] = totalArgs;
+      device.queue.writeBuffer(cache.resetParamsBuffer, 0, renderer.resetParamsStaging);
     }
-  }
 
-  if (
-    cache.lastCullingTotalInstances !== cache.totalInstancesPerView ||
-    cache.lastCullingActivePages !== activePageCount ||
-    cache.lastCullingShadowMask !== shadowViewMask
-  ) {
-    cache.lastCullingTotalInstances = cache.totalInstancesPerView;
-    cache.lastCullingActivePages = activePageCount;
-    cache.lastCullingShadowMask = shadowViewMask;
-    renderer.cullingParamsStaging[0] = cache.totalInstancesPerView;
-    renderer.cullingParamsStaging[1] = activePageCount;
-    renderer.cullingParamsStaging[2] = shadowViewMask;
-    device.queue.writeBuffer(cache.cullingParamsBuffer, 0, renderer.cullingParamsStaging);
+    if (cache.lastDispatchTable !== dispatchTable) {
+      cache.lastDispatchTable = dispatchTable;
+      if (dispatchTable.packedPageIds.length > 0) {
+        device.queue.writeBuffer(cache.activePageIdsBuffer, 0, dispatchTable.packedPageIds);
+      }
+    }
+
+    if (
+      cache.lastCullingTotalInstances !== cache.totalInstancesPerView ||
+      cache.lastCullingActivePages !== activePageCount ||
+      cache.lastCullingShadowMask !== shadowViewMask
+    ) {
+      cache.lastCullingTotalInstances = cache.totalInstancesPerView;
+      cache.lastCullingActivePages = activePageCount;
+      cache.lastCullingShadowMask = shadowViewMask;
+      renderer.cullingParamsStaging[0] = cache.totalInstancesPerView;
+      renderer.cullingParamsStaging[1] = activePageCount;
+      renderer.cullingParamsStaging[2] = shadowViewMask;
+      device.queue.writeBuffer(cache.cullingParamsBuffer, 0, renderer.cullingParamsStaging);
+    }
   }
 
   track('ResetIndirectPass', () => {
     const resetPass = encoder.beginComputePass({ timestampWrites: renderer.profiler?.timestamp('Reset indirect'), label: 'ResetIndirectPass' });
-    resetPass.setPipeline(renderer.resetPipeline);
-    resetPass.setBindGroup(0, cache.resetBindGroup);
-    resetPass.dispatchWorkgroups(Math.ceil(totalArgs / 64));
+    if (hasSceneDraws) {
+      resetPass.setPipeline(renderer.resetPipeline);
+      resetPass.setBindGroup(0, cache.resetBindGroup);
+      resetPass.dispatchWorkgroups(Math.ceil(totalArgs / 64));
+    }
+    if (hasTerrain) {
+      renderer.terrainRenderer?.encodeReset(resetPass, scene, viewCount);
+    }
     resetPass.end();
   });
 
   track('MultiFrustumCullingPass', () => {
     const cullPass = encoder.beginComputePass({ timestampWrites: renderer.profiler?.timestamp('Culling'), label: 'MultiFrustumCullingPass' });
-    cullPass.setPipeline(renderer.cullingPipeline);
-    cullPass.setBindGroup(0, renderer.engineGroup0);
-    cullPass.setBindGroup(1, scene.sharedReadGroup1);
-    cullPass.setBindGroup(2, cache.cullingGroup2);
-    cullPass.dispatchWorkgroups(activePageCount);
+    if (hasSceneDraws) {
+      cullPass.setPipeline(renderer.cullingPipeline);
+      cullPass.setBindGroup(0, renderer.engineGroup0);
+      cullPass.setBindGroup(1, scene.sharedReadGroup1);
+      cullPass.setBindGroup(2, cache.cullingGroup2);
+      cullPass.dispatchWorkgroups(activePageCount);
+    }
+    if (hasTerrain) {
+      renderer.terrainRenderer?.encodeCull(cullPass, scene, viewCount, shadowViewMask);
+    }
     cullPass.end();
   });
 }
@@ -80,6 +94,7 @@ export function encodeShadowPass(renderer, encoder, scene, cache, shadowViewId, 
     } else {
       renderer.surfacePipelines.recordBucketDraws(scene, cache, shadowPass, shadowViewId, 'shadow');
     }
+    renderer.terrainRenderer?.encodeDraw(shadowPass, scene, shadowViewId, 'shadow');
     shadowPass.end();
   });
 }
@@ -111,6 +126,7 @@ export function encodeGBufferPass(renderer, encoder, scene, cache, gbuf, camIdx,
     } else {
       renderer.surfacePipelines.recordBucketDraws(scene, cache, gbufferPass, camIdx, 'gbuffer');
     }
+    renderer.terrainRenderer?.encodeDraw(gbufferPass, scene, camIdx, 'gbuffer');
     gbufferPass.end();
   });
 }

@@ -96,8 +96,10 @@ export class EditorApp {
   }
 
   async init() {
+    const tInit0 = performance.now();
     this.setStatus('Initializing WebGPU...');
     this.gpu = await GPUContext.create(this.dom.canvas);
+    const tGpu = performance.now();
     const { device } = this.gpu;
 
     this.engineUniformBuffer = device.createBuffer({
@@ -112,6 +114,7 @@ export class EditorApp {
     this.resources.streaming.debugEvents = typeof globalThis.electronAPI?.appendEditorLog === 'function';
 
     const localFS = await this.resources.mountElectronLocalFS();
+    const tFs = performance.now();
     if (localFS && typeof window !== 'undefined' && typeof window.electronAPI?.getActiveProject === 'function') {
       try {
         this.activeProject = await window.electronAPI.getActiveProject();
@@ -137,8 +140,13 @@ export class EditorApp {
 
     this.renderer = new DeferredRenderer(this.gpu, this.resources);
     await this.renderer.init(this.engineUniformBuffer);
+    const tRenderer = performance.now();
     this.renderer.profiler.setEnabled(true);
     await this.renderer.warmUpPipelines();
+    const tWarmup = performance.now();
+    const initMsg = `[StartupProfile] EditorApp.init=${(tWarmup - tInit0).toFixed(1)}ms (gpu=${(tGpu - tInit0).toFixed(1)}, localFS=${(tFs - tGpu).toFixed(1)}, renderer=${(tRenderer - tFs).toFixed(1)}, warmUpPipelines=${(tWarmup - tRenderer).toFixed(1)})`;
+    console.log(initMsg);
+    this.log(initMsg, 'info');
 
     this.cameraCtrl = new OrbitCameraController(this.dom.canvas, {
       yaw: 0.65,

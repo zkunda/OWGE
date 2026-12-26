@@ -11,6 +11,7 @@
 
 import { INVALID_ID } from './LevelPageAllocator.js';
 import { Scene } from './Scene.js';
+import { TerrainSystem } from './TerrainSystem.js';
 import { Camera } from './Camera.js';
 import { AnimSM } from '../anim/AnimSM.js';
 import { createBlackboard } from './EntityBlackboard.js';
@@ -642,6 +643,7 @@ export async function loadSceneFromFile(gpu, resources, logicalPath, options = {
  * @param {{ particleEffects?: Record<string, object> }} [options]
  */
 export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) {
+  const t0 = performance.now();
   if (sceneDoc.version !== undefined && sceneDoc.version !== 1) {
     throw new Error(`[SceneSerializer] Unsupported scene version: ${sceneDoc.version}`);
   }
@@ -656,14 +658,18 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
       return doc;
     },
   };
-  const expanded = await expandNodesWithPrefabs(sceneDoc.nodes || [], sceneDoc.assets, resolver);
+  const skipPrefabs = Boolean(options.skipPrefabs);
+  const rawNodes = skipPrefabs
+    ? (sceneDoc.nodes || []).filter((n) => !n?.components?.prefab)
+    : (sceneDoc.nodes || []);
+  const expanded = await expandNodesWithPrefabs(rawNodes, sceneDoc.assets, resolver);
   const sortedNodes = topoSortNodes(expanded);
 
   // 阶段 2：去重并并行预热资产
   const modelPaths = new Set();
   const materialPaths = new Set();
   const animSMPaths = new Set();
-  let needsPhysics = Boolean(sceneDoc.physics?.enabled);
+  let needsPhysics = options.loadPhysics !== false && Boolean(sceneDoc.physics?.enabled);
   let needsBox = false;
   let needsSphere = false;
 
@@ -683,7 +689,7 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
         }
       }
     }
-    if (n.components.rigidBody || n.components.characterController || n.components.kcc) {
+    if (options.loadPhysics !== false && (n.components.rigidBody || n.components.characterController || n.components.kcc)) {
       needsPhysics = true;
     }
   }
@@ -695,19 +701,41 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
   /** @type {Map<string, Function>} */
   const loadedAnimSMs = new Map();
 
+  const persistentModels = Boolean(options.persistentModels);
+  const tolerant = Boolean(options.tolerant);
   await Promise.all([
     ...Array.from(modelPaths).map(async (p) => {
-      loadedModels.set(p, await resources.loadGLB(p, { lazyAnimations: true, mergeSubMeshes: true }));
+      try {
+        loadedModels.set(p, await resources.loadGLB(p, {
+          persistent: persistentModels,
+          lazyAnimations: true,
+          mergeSubMeshes: true,
+        }));
+      } catch (err) {
+        if (!tolerant) throw err;
+        console.warn(`[SceneSerializer] Skipping missing/invalid model ${p}:`, err.message);
+      }
     }),
     ...Array.from(materialPaths).map(async (p) => {
-      loadedMaterials.set(p, await resources.loadMaterial(p, {awaitTextures:false}));
+      try {
+        loadedMaterials.set(p, await resources.loadMaterial(p, { awaitTextures: false }));
+      } catch (err) {
+        if (!tolerant) throw err;
+        console.warn(`[SceneSerializer] Skipping missing/invalid material ${p}:`, err.message);
+      }
     }),
     ...Array.from(animSMPaths).map(async (p) => {
-      loadedAnimSMs.set(p, await resources.loadAnimSM(p));
+      try {
+        loadedAnimSMs.set(p, await resources.loadAnimSM(p));
+      } catch (err) {
+        if (!tolerant) throw err;
+        console.warn(`[SceneSerializer] Skipping missing/invalid AnimSM ${p}:`, err.message);
+      }
     }),
   ]);
 
   // 阶段 3：创建 Scene 与批量建 Node
+  const tPreloadEnd = performance.now();
   const scene = new Scene(gpu, {
     name: sceneDoc.name || 'LoadedScene',
     maxPages: sceneDoc.settings?.maxPages ?? 128,
@@ -726,6 +754,7 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
   }
 
   // 可选烘焙光照与地形纹理数组配置（P0-2 / P0-3）
+  const tBakeStart = performance.now();
   const bakeCfg = sceneDoc.bake;
   if (bakeCfg) {
     if (bakeCfg.env) scene.setBakeEnv(bakeCfg.env);
@@ -751,6 +780,16 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
       }));
     }
   }
+
+  // 可选四叉树流式地形配置（owge.terrain.v1）
+  const tTerrainStart = performance.now();
+  const terrainCfg = sceneDoc.terrain;
+  if (terrainCfg?.meta) {
+    const terrain = new TerrainSystem(gpu, resources, terrainCfg);
+    await terrain.load(terrainCfg.meta);
+    scene.terrain = terrain;
+  }
+  const tNodesStart = performance.now();
 
   const boxMesh = needsBox ? createBoxMesh(resources, 'SceneBoxMesh') : null;
   const sphereMesh = needsSphere ? createSphereMesh(resources, 'SceneSphereMesh') : null;
@@ -786,7 +825,8 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
     let nodeId = INVALID_ID;
 
     if (meshComp?.src) {
-      const glbAsset = await resolveMeshMaterials(resources, loadedModels.get(meshComp.src), meshComp);
+      const baseGlb = loadedModels.get(meshComp.src);
+      const glbAsset = baseGlb ? await resolveMeshMaterials(resources, baseGlb, meshComp) : null;
       const animComp = n.components.animation;
       if (glbAsset?.skeletons?.length > 0 && animComp) {
         const animInst = scene.animations.instantiateGLB(glbAsset, {
@@ -1035,9 +1075,23 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
     }
   }
 
+  const tEnd = performance.now();
+  const profile = {
+    totalMs: +(tEnd - t0).toFixed(1),
+    preloadMs: +(tPreloadEnd - t0).toFixed(1),
+    bakeMs: +(tTerrainStart - tBakeStart).toFixed(1),
+    terrainMs: +(tNodesStart - tTerrainStart).toFixed(1),
+    nodesMs: +(tEnd - tNodesStart).toFixed(1),
+    models: modelPaths.size,
+    materials: materialPaths.size,
+    nodes: sortedNodes.length,
+  };
   return {
     scene,
     sceneDoc,
+    profile,
+    sortedNodes,
+    loadedModels,
     physics,
     cameras,
     animations: animInstances,

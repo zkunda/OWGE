@@ -27,6 +27,7 @@ import {
   MAX_VIEWS,
 } from './SceneRenderCache.js';
 import { SurfacePipelineCache } from './SurfacePipelineCache.js';
+import { TerrainRenderer } from './TerrainRenderer.js';
 import {
   encodeResetAndCullingPasses,
   encodeShadowPass,
@@ -70,6 +71,7 @@ export class DeferredRenderer {
       ? !new URLSearchParams(location.search).has('nobundle')
       : true;
     this.surfacePipelines = new SurfacePipelineCache(this);
+    this.terrainRenderer = new TerrainRenderer(this);
     this._validatedFirstFrame = false;
 
     this.engineStaging = EngineUniformSchema.createArray(1);
@@ -450,6 +452,7 @@ export class DeferredRenderer {
     });
 
     this._ensureGBufferBindGroups(this.mainGBuffer);
+    await this.terrainRenderer.init();
   }
 
   async warmUpPipelines() {
@@ -949,6 +952,7 @@ export class DeferredRenderer {
     }
 
     const ptCount = this._uploadShadowAndLights(scene, cache, cameras, shadowViewId, viewCount);
+    scene.terrain?.update(cameras[0]);
 
     const encoder = device.createCommandEncoder({ label: 'TieredDeferredFrameEncoder' });
     const track = !this._validatedFirstFrame
@@ -1007,6 +1011,7 @@ export class DeferredRenderer {
 
   dispose() {
     this.profiler.dispose();
+    this.terrainRenderer?.dispose();
     this.mainGBuffer.dispose();
     for (const g of this._allRtGBuffers) {
       g.dispose();

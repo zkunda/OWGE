@@ -131,6 +131,8 @@ export class Scene {
     this.bucketLookup = new Map();
     this.bucketGroupLookup = new Map();
     this.bucketsDirty = true;
+    /** @type {import('./TerrainSystem.js').TerrainSystem | null} */
+    this.terrain = null;
 
     // Tier 1: Scene 独享时间、物理环境与自定义全局参数（供全场景节点/材质/粒子共享）
     this.sceneTime = 0;
@@ -1050,6 +1052,8 @@ export class Scene {
     this.particles?.dispose();
     this.animations?.dispose();
     this.physicsDebugDraw?.dispose();
+    this.terrain?.dispose();
+    this.terrain = null;
     this.forwardRenderables.length = 0;
     this.sceneUniformBuffer?.destroy();
     this.nodesBuffer?.destroy();
