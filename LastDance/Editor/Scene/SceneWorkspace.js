@@ -83,31 +83,84 @@ export class SceneWorkspace {
     this.sceneSettingsTab = 'nav';
   }
 
-  async init() {
-    const { gpu, resources, renderer } = this.app;
-    this.scene = new Scene(gpu, { name: 'Editor_MainScene', maxPages: 128, resources });
-    await this.scene.init();
+  _disposeCurrentScene() {
+    for (const obj of [...this.objects]) {
+      this._disposeObjectRuntime(obj);
+    }
+    this.objects.length = 0;
+    this.objectMap.clear();
+    this.selectedId = null;
 
-    this.scene.dirLight.direction = [-0.45, -0.82, -0.35];
-    this.scene.dirLight.color = [1.0, 0.97, 0.92];
-    this.scene.dirLight.intensity = 3.0;
-    this.scene.dirLight.shadowExtent = 18;
-    this.scene.ambient = { color: [0.26, 0.30, 0.38], intensity: 0.8 };
+    this.navMesh = null;
+    this.navMeshStats = null;
+    this.navMeshSavedPath = null;
+    this.navMeshConfig = { ...DEFAULT_NAVMESH_CONFIG };
+    if (this.navMeshFill) {
+      this.scene?.removeForwardRenderable?.(this.navMeshFill);
+      this.navMeshFill.dispose();
+      this.navMeshFill = null;
+    }
+    if (this.navMeshLines) {
+      this.scene?.removeForwardRenderable?.(this.navMeshLines);
+      this.navMeshLines.dispose();
+      this.navMeshLines = null;
+    }
 
-    this.scene.addPointLight({
+    if (this.gizmos) {
+      this.gizmos.dispose();
+      this.gizmos = null;
+    }
+
+    const oldScene = this.scene;
+    this.scene = null;
+    oldScene?.dispose();
+  }
+
+  async _createFreshScene(name = 'Editor_MainScene') {
+    const { gpu, resources } = this.app;
+    const scene = new Scene(gpu, { name, maxPages: 128, resources });
+    await scene.init();
+
+    scene.dirLight.direction = [-0.45, -0.82, -0.35];
+    scene.dirLight.color = [1.0, 0.97, 0.92];
+    scene.dirLight.intensity = 3.0;
+    scene.dirLight.shadowExtent = 18;
+    scene.ambient = { color: [0.26, 0.30, 0.38], intensity: 0.8 };
+
+    scene.addPointLight({
       nodeId: INVALID_ID,
       localOffset: [-5, 4.5, 5],
       color: [0.4, 0.78, 1.0],
       intensity: 12.0,
       radius: 16.0,
     });
-    this.scene.addPointLight({
+    scene.addPointLight({
       nodeId: INVALID_ID,
       localOffset: [5, 4.5, -5],
       color: [1.0, 0.62, 0.35],
       intensity: 12.0,
       radius: 16.0,
     });
+
+    // 地面（非编辑对象，仅作阴影接收面）
+    scene.createMeshNode({
+      mesh: this.boxMesh,
+      material: this.floorMat,
+      pos: [0, -0.25, 0],
+      scale: [40, 0.5, 40],
+      castShadow: false,
+    });
+
+    const gizmos = new ViewportGizmos(gpu, scene);
+    await gizmos.init({ halfExtent: 16, step: 1 });
+
+    this.scene = scene;
+    this.gizmos = gizmos;
+    return scene;
+  }
+
+  async init() {
+    const { resources, renderer } = this.app;
 
     this.boxMesh = createBoxMesh(resources, 'Editor_BoxMesh');
     this.floorMat = resources.createMaterial({
@@ -125,15 +178,6 @@ export class SceneWorkspace {
       metallic: 0.15,
       roughness: 0.5,
       persistent: true,
-    });
-
-    // 地面（非编辑对象，仅作阴影接收面）
-    this.scene.createMeshNode({
-      mesh: this.boxMesh,
-      material: this.floorMat,
-      pos: [0, -0.25, 0],
-      scale: [40, 0.5, 40],
-      castShadow: false,
     });
 
     const startupScene = typeof window !== 'undefined'
@@ -174,11 +218,19 @@ export class SceneWorkspace {
           this.sceneVfsPath = activeProject.defaultScene;
           await this.loadSceneDoc(doc);
           this.app.setStatus(`Loaded ${activeProject.name} — ${activeProject.defaultScene}`);
+          loadedInitialScene = true;
         } catch (err) {
           console.warn('[SceneWorkspace] Failed to auto-load project default scene:', err);
           this.app.setStatus(`Failed to load ${activeProject.defaultScene}: ${err.message}`);
         }
-      } else if (!activeProject || activeProject.isBuiltin) {
+      }
+    }
+
+    if (!loadedInitialScene) {
+      if (!this.scene) {
+        await this._createFreshScene('Editor_MainScene');
+      }
+      if (!activeProject || activeProject.isBuiltin) {
         // 参照台阶（方便原地编辑 Root Motion 时直接参照真实高度）
         this.addBox({ name: 'Ref_Step_0.3m', pos: [2.8, 0.15, 0], scale: [1.2, 0.3, 2.6] });
         this.addBox({ name: 'Ref_Step_0.6m', pos: [4.0, 0.30, 0], scale: [1.2, 0.6, 2.6] });
@@ -204,13 +256,9 @@ export class SceneWorkspace {
       } else {
         this.app.setStatus(`Project "${activeProject.name}" loaded (no default scene found)`);
       }
+      await renderer.warmUpScene(this.scene);
+      this.refreshPanels();
     }
-
-    this.gizmos = new ViewportGizmos(gpu, this.scene);
-    await this.gizmos.init({ halfExtent: 16, step: 1 });
-
-    await renderer.warmUpScene(this.scene);
-    this.refreshPanels();
   }
 
   /**
@@ -293,6 +341,8 @@ export class SceneWorkspace {
       scale,
       vfsPath: logicalPath,
       rawBytes: null,
+      bakeTileId: mesh?.bakeTileId ?? 0,
+      bakeSTIndex: mesh?.bakeSTIndex ?? 0,
     });
   }
 
@@ -362,7 +412,7 @@ export class SceneWorkspace {
     return obj;
   }
 
-  _spawnGLBAsset(glbAsset, { name, pos, scale, vfsPath, rawBytes }) {
+  _spawnGLBAsset(glbAsset, { name, pos, scale, vfsPath, rawBytes, bakeTileId = 0, bakeSTIndex = 0 }) {
     const id = `obj_${this._idCounter++}`;
     let nodeId = INVALID_ID;
     let animInst = null;
@@ -392,6 +442,8 @@ export class SceneWorkspace {
       nodeId = this.scene.createMeshNode({
         mesh: firstMesh.mesh || firstMesh.primitives?.[0]?.mesh,
         materials: firstMesh.materials || [firstMesh.primitives?.[0]?.material || this.defaultMat],
+        bakeTileId,
+        custom0: bakeSTIndex,
         pos,
         scale,
         castShadow: true,
@@ -912,12 +964,6 @@ export class SceneWorkspace {
     const vfs = this.app.resources?.vfs;
     const navVfsPath = this._resolveSiblingNavMeshVfsPath();
     if (!vfs || !await vfs.existsAsync(navVfsPath)) {
-      this.navMesh = null;
-      this.navMeshStats = null;
-      this.navMeshSavedPath = null;
-      this.navMeshConfig = { ...DEFAULT_NAVMESH_CONFIG };
-      if (this.navMeshFill) this.navMeshFill.visible = false;
-      if (this.navMeshLines) this.navMeshLines.visible = false;
       return false;
     }
 
@@ -1018,11 +1064,12 @@ export class SceneWorkspace {
 
   setNavMeshVisible(visible) {
     this.navMeshVisible = Boolean(visible);
+    const show = this.navMeshVisible && Boolean(this.navMesh);
     if (this.navMeshFill) {
-      this.navMeshFill.visible = this.navMeshVisible;
+      this.navMeshFill.visible = show;
     }
     if (this.navMeshLines) {
-      this.navMeshLines.visible = this.navMeshVisible;
+      this.navMeshLines.visible = show;
     }
   }
 
@@ -1077,17 +1124,41 @@ export class SceneWorkspace {
   }
 
   async loadSceneDoc(sceneDoc) {
-    this.sceneDoc = sceneDoc;
-    for (const obj of [...this.objects]) {
-      this._disposeObjectRuntime(obj);
+    if (this.app?.pieSession) {
+      await this.app.stopPlay();
     }
-    this.objects.length = 0;
-    this.objectMap.clear();
-    this.selectedId = null;
+    this._disposeCurrentScene();
+    await this._createFreshScene(sceneDoc.name || 'Editor_MainScene');
+    this.sceneDoc = sceneDoc;
 
-    if (sceneDoc.name) this.scene.name = sceneDoc.name;
     if (sceneDoc.environment?.dirLight) Object.assign(this.scene.dirLight, sceneDoc.environment.dirLight);
     if (sceneDoc.environment?.ambient) Object.assign(this.scene.ambient, sceneDoc.environment.ambient);
+
+    const bakeCfg = sceneDoc.bake;
+    if (bakeCfg) {
+      if (bakeCfg.env) this.scene.setBakeEnv(bakeCfg.env);
+      if (Array.isArray(bakeCfg.instanceBakeST) && bakeCfg.instanceBakeST.length >= 4) {
+        this.scene.setInstanceBakeSTTable(bakeCfg.instanceBakeST);
+      }
+      const loadBakeTex = (p) => (p ? this.app.resources.loadTexture(p, { colorSpace: 'linear', mipmapped: true }).catch(() => null) : Promise.resolve(null));
+      if (bakeCfg.terrainTextureArrays) {
+        const [alb, cmb] = await Promise.all([
+          loadBakeTex(bakeCfg.terrainTextureArrays.alb),
+          loadBakeTex(bakeCfg.terrainTextureArrays.cmb),
+        ]);
+        this.scene.setTerrainTextureArrays({ alb, cmb });
+      }
+      if (Array.isArray(bakeCfg.tiles)) {
+        await Promise.all(bakeCfg.tiles.map(async (t) => {
+          const [aoShadowTex, shUf3Tex, shUn3Tex] = await Promise.all([
+            loadBakeTex(t.aoShadow),
+            loadBakeTex(t.shUf3),
+            loadBakeTex(t.shUn3),
+          ]);
+          this.scene.setBakeTile(t.id ?? 0, { aoShadowTex, shUf3Tex, shUn3Tex });
+        }));
+      }
+    }
 
     const assets = sceneDoc.assets || {};
     for (const raw of sceneDoc.nodes || []) {
@@ -1133,6 +1204,7 @@ export class SceneWorkspace {
       }
     }
     await this.loadSiblingNavMesh();
+    await this.app.renderer?.warmUpScene?.(this.scene);
     this.refreshPanels({ itemsChanged: true });
   }
 
@@ -1171,18 +1243,6 @@ export class SceneWorkspace {
   dispose() {
     this._hierarchyView?.dispose();
     this._hierarchyView = null;
-    for (const obj of this.objects) {
-      if (obj.nodeDebugDraw) obj.nodeDebugDraw.dispose();
-      if (obj.animInst) obj.animInst.dispose();
-    }
-    this.objects.length = 0;
-    this.objectMap.clear();
-    this.navMeshFill?.dispose();
-    this.navMeshFill = null;
-    this.navMeshLines?.dispose();
-    this.navMeshLines = null;
-    this.navMesh = null;
-    this.gizmos?.dispose();
-    this.scene?.dispose();
+    this._disposeCurrentScene();
   }
 }
