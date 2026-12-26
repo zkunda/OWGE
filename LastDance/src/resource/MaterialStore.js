@@ -26,7 +26,11 @@ export const TEXTURE_SLOT_DEFAULT_COLORSPACE = Object.freeze({
   emissive: 'srgb',
   custom0: 'linear',
   custom1: 'linear',
+  custom2: 'linear',
+  custom3: 'linear',
 });
+
+export const MATERIAL_TEXTURE_SLOTS = Object.freeze(Object.keys(TEXTURE_SLOT_DEFAULT_COLORSPACE));
 
 export const DefaultPBRShader = {
   id: 'default_pbr',
@@ -67,6 +71,16 @@ export class MaterialStore {
   _extractTextureView(texSlot, fallbackView) {
     if (!texSlot) return fallbackView;
     if (typeof texSlot === 'object' && 'view' in texSlot) {
+      if (texSlot.isArray && texSlot.texture) {
+        if (!texSlot.view2d) {
+          texSlot.view2d = texSlot.texture.createView({
+            dimension: '2d',
+            baseArrayLayer: 0,
+            arrayLayerCount: 1,
+          });
+        }
+        return texSlot.view2d;
+      }
       return texSlot.view ?? fallbackView;
     }
     return texSlot;
@@ -92,6 +106,8 @@ export class MaterialStore {
         { binding: 5, resource: this._extractTextureView(t.custom0, d.black.view) },
         { binding: 6, resource: this._extractTextureView(t.custom1, d.black.view) },
         { binding: 7, resource: mat.sampler },
+        { binding: 8, resource: this._extractTextureView(t.custom2, d.black.view) },
+        { binding: 9, resource: this._extractTextureView(t.custom3, d.black.view) },
       ],
     });
   }
@@ -180,6 +196,8 @@ export class MaterialStore {
         emissive: this._retainTextureSlot(textures.emissive),
         custom0: this._retainTextureSlot(textures.custom0),
         custom1: this._retainTextureSlot(textures.custom1),
+        custom2: this._retainTextureSlot(textures.custom2),
+        custom3: this._retainTextureSlot(textures.custom3),
       },
       sampler: resolvedSampler,
       bindGroup: null,
@@ -391,7 +409,7 @@ export class MaterialStore {
     if (!mat || mat.disposed) return;
 
     let changed = false;
-    for (const slot of ['albedo', 'normal', 'mr', 'emissive', 'custom0', 'custom1']) {
+    for (const slot of MATERIAL_TEXTURE_SLOTS) {
       if (slot in texturePatch) {
         const nextTex = this._retainTextureSlot(texturePatch[slot]);
         this._releaseTextureSlot(mat.textures[slot]);
@@ -426,7 +444,7 @@ export class MaterialStore {
       needRebuild = true;
     }
     if (textures) {
-      for (const slot of ['albedo', 'normal', 'mr', 'emissive', 'custom0', 'custom1']) {
+      for (const slot of MATERIAL_TEXTURE_SLOTS) {
         if (slot in textures) {
           const nextTex = this._retainTextureSlot(textures[slot]);
           this._releaseTextureSlot(mat.textures[slot]);

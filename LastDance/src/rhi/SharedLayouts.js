@@ -82,7 +82,7 @@ export function getSharedLayouts(gpu) {
     ],
   });
 
-  // @group(2) 材质参数与贴图槽位（原 @group(3) 前移，空出 @group(3) 供 IBL/SSAO 等扩展使用）
+  // @group(2) 材质参数与 8 槽贴图（0:UBO, 1..6:基础6槽, 7:sampler, 8..9:custom2/custom3 向后兼容扩展）
   const materialGroup2Layout = device.createBindGroupLayout({
     label: 'Tier2_MaterialGroupLayout',
     entries: [
@@ -94,6 +94,23 @@ export function getSharedLayouts(gpu) {
       { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 9, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+    ],
+  });
+
+  // @group(3) Geometry Pass 场景烘焙图集与地形纹理数组槽位（不占 Lighting Pass 预留的 IBL/SSAO 槽位）
+  const sceneBakeGroup3Layout = device.createBindGroupLayout({
+    label: 'Tier3_SceneBakeGroupLayout',
+    entries: [
+      { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d' } },
+      { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 4, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 5, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      { binding: 7, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
     ],
   });
 
@@ -104,6 +121,7 @@ export function getSharedLayouts(gpu) {
     sceneViewDrawGroup1Layout,
     forwardViewGroup1Layout,
     materialGroup2Layout,
+    sceneBakeGroup3Layout,
     // 兼容旧名称别名
     materialGroup3Layout: materialGroup2Layout,
   };

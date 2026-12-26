@@ -4,13 +4,15 @@ import { computeNodeWorldTransform } from '../scene/PhysicsSync.js';
 const dim = (n, mip) => Math.max(1, n >> mip);
 const bytes = (info, mip, format) =>
   Math.ceil(dim(info.width,mip) / format.blockWidth) *
-  Math.ceil(dim(info.height,mip) / format.blockHeight) * format.bytesPerBlock;
+  Math.ceil(dim(info.height,mip) / format.blockHeight) * format.bytesPerBlock * Math.max(1, info.layerCount || 1);
 
 function parseGroup(buffer, info, group, h = parseKTX2Header(buffer)) {
+  const expectedLayerCount = info.layerCount ?? h.layerCount;
+  const layers = Math.max(1, h.layerCount);
   if (h.width !== dim(info.width,group.firstMip) || h.height !== dim(info.height,group.firstMip) ||
-      h.levelCount !== group.mipCount || h.faceCount !== 1 || h.layerCount || h.pixelDepth ||
+      h.levelCount !== group.mipCount || h.faceCount !== 1 || h.layerCount !== expectedLayerCount || h.depth ||
       (h.levelCount > 1 && (h.width % h.formatInfo.blockWidth || h.height % h.formatInfo.blockHeight)) ||
-      h.levels.some(l => l.byteLength !== l.bytesPerRow*l.rowsPerImage ||
+      h.levels.some(l => l.byteLength !== l.bytesPerRow*l.rowsPerImage*layers ||
         l.byteOffset < 80+24*h.levelCount || l.byteOffset+l.byteLength > buffer.byteLength)) {
     throw Error('Invalid texture group: '+group.path);
   }
@@ -48,13 +50,19 @@ export class TextureStreaming {
     return stat ? [stat.size,stat.mtimeMs].join(':') : null;
   }
 
+  _usesAbortSignal(entry) {
+    const provider = this.rm.vfs.resolveHandle(entry.label)?.provider;
+    return Boolean(provider?.batch || provider?.baseUrl);
+  }
+
   cancel(entry) {
     const s = entry.stream;
     if (!s?.job) return;
     const job = s.job;
     s.job = null;
+    job.cancelled = true;
     this.reserved -= job.reserve;
-    job.controller.abort();
+    if (job.controller) job.controller.abort('cancelled');
   }
 
   emit(type, entry, previous = null, error = null) {
@@ -94,29 +102,32 @@ export class TextureStreaming {
     this.nextScan = 0;
   }
 
-  async download(entry, target, signal) {
+  async download(entry, target, job) {
+    const signal = job?.controller?.signal;
+    const isCancelled = () => Boolean(job?.cancelled || signal?.aborted);
     const {info,level} = entry.stream;
     if (level < 0) {
-      const buffer = await this.rm.vfs.readAll(entry.label,{signal});
-      signal.throwIfAborted();
+      const buffer = await this.rm.vfs.readAll(entry.label, signal ? {signal} : {});
+      if (isCancelled()) return null;
       const h = parseKTX2Header(buffer);
       const description = readTextureGroups(buffer,entry.label,h) ?? {
         width:h.width, height:h.height,
         groups:[{path:entry.label,firstMip:0,mipCount:h.levelCount,size:buffer.byteLength}]
       };
+      description.layerCount = h.layerCount;
       return [{...parseGroup(buffer,description,description.groups[0],h),description}];
     }
     const parts = [];
     for (const group of info.groups.slice(level+1,target+1)) {
       const {hash,size,path} = group;
-      const buffer = await this.rm.vfs.readAll(path,{signal,hash,size});
-      signal.throwIfAborted();
+      const buffer = await this.rm.vfs.readAll(path, signal ? {signal,hash,size} : {hash,size});
+      if (isCancelled()) return null;
       if (buffer.byteLength !== size) throw Error('Invalid texture group size: '+path);
       const digest = new Uint8Array(await crypto.subtle.digest('SHA-256',buffer));
       if (Array.from(digest,x=>x.toString(16).padStart(2,'0')).join('') !== hash) {
         throw Error('Texture group content mismatch: '+path);
       }
-      signal.throwIfAborted();
+      if (isCancelled()) return null;
       if (readTextureGroups(buffer,path)) throw Error('Unexpected nested texture chain: '+path);
       parts.push(parseGroup(buffer,info,group));
     }
@@ -139,16 +150,22 @@ export class TextureStreaming {
     const oldFirst = level < 0 ? end : info.groups[level].firstMip;
     const fmt = level < 0 ? parts[0].h.formatInfo : s.format;
     if (fmt.isASTC && !rm.gpu.supportsASTC) throw Error('Device does not support ASTC: '+entry.label);
+    if (fmt.isBC && !rm.gpu.supportsBC) throw Error('Device does not support BC: '+entry.label);
     if (parts.some(p=>p.h.formatInfo.gpuFormat !== fmt.gpuFormat)) {
       throw Error('Unsupported or mixed texture formats: '+entry.label);
     }
+    const isArray = (info.layerCount || 0) > 0;
+    const layers = Math.max(1, info.layerCount || 1);
     const width = dim(info.width,first), height = dim(info.height,first);
     if (width > device.limits?.maxTextureDimension2D || height > device.limits?.maxTextureDimension2D) {
       throw Error('Texture exceeds device limit');
     }
+    if (isArray && device.limits?.maxTextureArrayLayers && layers > device.limits.maxTextureArrayLayers) {
+      throw Error('Texture array layers exceed device limit');
+    }
     let byteSize = 0;
     for (let m=first;m<end;m++) byteSize += bytes(info,m,fmt);
-    const texture = device.createTexture({label:entry.label, size:[Math.max(width,fmt.blockWidth),Math.max(height,fmt.blockHeight),1],
+    const texture = device.createTexture({label:entry.label, size:[Math.max(width,fmt.blockWidth),Math.max(height,fmt.blockHeight),layers],
       format:fmt.gpuFormat, mipLevelCount:end-first,
       usage:GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC});
     let view;
@@ -157,7 +174,7 @@ export class TextureStreaming {
         for (const l of h.levels.slice().reverse()) {
           device.queue.writeTexture({texture,mipLevel:group.firstMip+l.level-first},
             new Uint8Array(buffer,l.byteOffset,l.byteLength),
-            {bytesPerRow:l.bytesPerRow,rowsPerImage:l.rowsPerImage},[l.copyWidth,l.copyHeight,1]);
+            {bytesPerRow:l.bytesPerRow,rowsPerImage:l.rowsPerImage},[l.copyWidth,l.copyHeight,layers]);
         }
       }
       if (level >= 0) {
@@ -166,11 +183,13 @@ export class TextureStreaming {
           const w = Math.ceil(dim(info.width,m)/fmt.blockWidth)*fmt.blockWidth;
           const h = Math.ceil(dim(info.height,m)/fmt.blockHeight)*fmt.blockHeight;
           encoder.copyTextureToTexture({texture:entry.texture,mipLevel:m-oldFirst},
-            {texture,mipLevel:m-first},[w,h,1]);
+            {texture,mipLevel:m-first},[w,h,layers]);
         }
         device.queue.submit([encoder.finish()]);
       }
-      view = texture.createView();
+      view = isArray
+        ? texture.createView({dimension:'2d-array', baseArrayLayer:0, arrayLayerCount:layers})
+        : texture.createView();
     } catch (err) {
       texture.destroy();
       throw err;
@@ -181,7 +200,7 @@ export class TextureStreaming {
     if (entry.texture) rm._pendingDestroyResources.push(entry.texture);
     rm.gpuTextureBytes += byteSize-entry.byteSize;
     const previous = this.debugEvents && level >= 0 ? {width:entry.width,height:entry.height} : null;
-    Object.assign(entry,{texture,view,width,height,format:fmt.gpuFormat,byteSize,version:(entry.version||0)+1});
+    Object.assign(entry,{texture,view,view2d:null,width,height,layerCount:info.layerCount || 0,isArray,format:fmt.gpuFormat,byteSize,version:(entry.version||0)+1});
     if (level < 0) {
       s.info = info;
       s.costs = null;
@@ -190,11 +209,22 @@ export class TextureStreaming {
     }
     s.format = fmt;
     s.level = target;
-    for (const mat of s.users) {
-      rm._materialStore.rebuildMaterialBindGroup(mat);
-      rm._materialStore.markMaterialDirty(mat);
-    }
+    this._notifyUsers(entry);
     this.emit(level < 0 ? 'LOAD' : target > level ? 'UPGRADE' : 'DOWNGRADE',entry,previous);
+  }
+
+  _notifyUsers(entry) {
+    const rm = this.rm;
+    for (const user of entry.stream.users) {
+      if (typeof user === 'function') {
+        user(entry);
+      } else if (typeof user.onTextureUpdated === 'function') {
+        user.onTextureUpdated(entry);
+      } else {
+        rm._materialStore.rebuildMaterialBindGroup(user);
+        rm._materialStore.markMaterialDirty(user);
+      }
+    }
   }
 
   // Direct loadTexture callers may await a usable base without a running render loop.
@@ -206,11 +236,11 @@ export class TextureStreaming {
     // Reuse a pending base read if the scene scheduler already started it.
     const pending = s.job?.promise;
     if (!pending) this.cancel(entry);
-    const controller = s.job?.controller ?? new AbortController();
-    const job = s.job ?? {controller,reserve:0};
+    const controller = s.job?.controller ?? (this._usesAbortSignal(entry) ? new AbortController() : null);
+    const job = s.job ?? {controller,reserve:0,cancelled:false};
     s.job = job;
-    const base = (pending ?? this.download(entry,0,controller.signal)).then(parts=>{
-      if (s.job !== job) throw Error('Expired texture request');
+    const base = (pending ?? this.download(entry,0,job)).then(parts=>{
+      if (s.job !== job || !parts) throw Error('Expired texture request');
       this.commit(entry,0,parts);
       return entry;
     }).catch(err=>{
@@ -250,7 +280,13 @@ export class TextureStreaming {
     for (const e of this.entries) {
       const s = e.stream;
       s.distance = Infinity;
-      for (const mat of s.users) s.distance = Math.min(s.distance,distances.get(mat.materialId) ?? Infinity);
+      for (const user of s.users) {
+        if (typeof user === 'object' && user && 'materialId' in user) {
+          s.distance = Math.min(s.distance, distances.get(user.materialId) ?? Infinity);
+        } else if (typeof user === 'object' && user && typeof user.getStreamingDistance === 'function') {
+          s.distance = Math.min(s.distance, user.getStreamingDistance(eye) ?? Infinity);
+        }
+      }
       this.setTarget(s);
       if (s.target >= s.level || s.lastUse == null) s.lastUse = now;
       if (s.job && !s.base && s.job.target > s.target) this.cancel(e);
@@ -292,12 +328,9 @@ export class TextureStreaming {
         this.emit('EVICT',e);
         this.rm.gpuTextureBytes -= e.byteSize;
         this.rm._pendingDestroyResources.push(e.texture);
-        Object.assign(e,{texture:null,view:null,width:0,height:0,byteSize:0,version:e.version+1});
+        Object.assign(e,{texture:null,view:null,view2d:null,width:0,height:0,byteSize:0,version:e.version+1});
         s.level = -1;
-        for (const mat of s.users) {
-          this.rm._materialStore.rebuildMaterialBindGroup(mat);
-          this.rm._materialStore.markMaterialDirty(mat);
-        }
+        this._notifyUsers(e);
         continue;
       }
       if (s.level > Math.max(0,s.target) && now-s.lastUse > 2000 && uploaded < this.maxUploadBytes) {
@@ -329,15 +362,16 @@ export class TextureStreaming {
         if (target === 0 || reserve+this.reserved+this.rm.gpuTextureBytes <= this.maxResidentBytes) break;
       }
       if (target === s.level) continue;
-      const job = {target,reserve,controller:new AbortController()};
+      const controller = this._usesAbortSignal(e) ? new AbortController() : null;
+      const job = {target,reserve,controller,cancelled:false};
       s.job = job;
       this.reserved += reserve;
       if (small) this.activeSmall++;
       else this.active++;
-      const promise = this.download(e,target,job.controller.signal);
+      const promise = this.download(e,target,job);
       Object.assign(job,{promise});
       promise.then(parts=>{
-        if (s.job === job) Object.assign(job,{parts});
+        if (s.job === job && parts) Object.assign(job,{parts});
       }).catch(err=>{
         if (s.job !== job || s.base) return;
         this.failure(e,err);

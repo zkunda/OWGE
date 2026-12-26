@@ -14,6 +14,7 @@ import {
   ViewUniformSchema,
   SceneNodeSchema,
   MaterialDataSchema,
+  BakeEnvUniformSchema,
   ParticleSchema,
   EmitterUniformSchema,
 } from '../rhi/StructSchema.js';
@@ -39,7 +40,7 @@ struct DrawOffsetUniform {
     pad2 : u32,
 };
 
-struct VertexInput {
+struct BaseVertexInput {
     @location(0) position : vec3f,
     @location(1) normal   : vec3f,
     @location(2) uv       : vec2f,
@@ -55,11 +56,33 @@ struct SkinnedVertexInput {
     @location(5) weights  : vec4f,
 };
 
+struct ExtVertexInput {
+    @location(6) uv1    : vec2f,
+    @location(7) uvBake : vec2f,
+    @location(8) color0 : vec4f,
+    @location(9) color1 : vec4f,
+};
+
+struct VertexInput {
+    position : vec3f,
+    normal   : vec3f,
+    uv       : vec2f,
+    tangent  : vec4f,
+    uv1      : vec2f,
+    uvBake   : vec2f,
+    color0   : vec4f,
+    color1   : vec4f,
+};
+
 struct VertexSurface {
     localPos     : vec3f,
     localNormal  : vec3f,
     localTangent : vec3f,
     uv           : vec2f,
+    uv1          : vec2f,
+    uvBake       : vec2f,
+    color0       : vec4f,
+    color1       : vec4f,
     worldOffset  : vec3f,
 };
 
@@ -70,6 +93,10 @@ struct VertexOut {
     @location(2) worldTangent  : vec4f,
     @location(3) uv            : vec2f,
     @location(4) @interpolate(flat) nodeId : u32,
+    @location(5) uv1           : vec2f,
+    @location(6) uvBake        : vec2f,
+    @location(7) color0        : vec4f,
+    @location(8) color1        : vec4f,
 };
 
 struct SurfaceOutput {
@@ -104,7 +131,7 @@ const SURFACE_FIXED_BINDINGS_WGSL = /* wgsl */ `
 @group(1) @binding(4) var<storage, read> visibleInstanceIds : array<u32>;
 @group(1) @binding(5) var<uniform> uDrawOffset : DrawOffsetUniform;
 
-// Tier 2: 当前材质参数与贴图槽位（槽位 3 预留给 IBL/SSAO 等全局扩展）
+// Tier 2: 当前材质参数与 8 槽贴图（0:UBO, 1..6:基础6槽, 7:sampler, 8..9:custom2/custom3）
 @group(2) @binding(0) var<uniform> uMaterial : MaterialData;
 @group(2) @binding(1) var albedoTex    : texture_2d<f32>;
 @group(2) @binding(2) var normalTex    : texture_2d<f32>;
@@ -113,6 +140,18 @@ const SURFACE_FIXED_BINDINGS_WGSL = /* wgsl */ `
 @group(2) @binding(5) var customTex0   : texture_2d<f32>;
 @group(2) @binding(6) var customTex1   : texture_2d<f32>;
 @group(2) @binding(7) var matSampler   : sampler;
+@group(2) @binding(8) var customTex2   : texture_2d<f32>;
+@group(2) @binding(9) var customTex3   : texture_2d<f32>;
+
+// Tier 3: Geometry Pass 场景烘焙图集与地形纹理数组（按需读取，无烘焙时绑全局默认哑对象）
+@group(3) @binding(0) var<uniform> uBakeEnv : BakeEnvUniforms;
+@group(3) @binding(1) var<storage, read> instanceBakeST : array<vec4f>;
+@group(3) @binding(2) var bakeAoShadowTex : texture_2d<f32>;
+@group(3) @binding(3) var bakeShUf3Tex    : texture_2d_array<f32>;
+@group(3) @binding(4) var bakeShUn3Tex    : texture_2d_array<f32>;
+@group(3) @binding(5) var bakeSampler     : sampler;
+@group(3) @binding(6) var terrainAlbArray : texture_2d_array<f32>;
+@group(3) @binding(7) var terrainCmbArray : texture_2d_array<f32>;
 `;
 
 const SURFACE_HELPERS_AND_DEFAULTS_WGSL = /* wgsl */ `
@@ -122,10 +161,75 @@ fn sampleMR(uv : vec2f) -> vec4f { return textureSample(mrTex, matSampler, uv); 
 fn sampleEmissive(uv : vec2f) -> vec4f { return textureSample(emissiveTex, matSampler, uv); }
 fn sampleCustomTex0(uv : vec2f) -> vec4f { return textureSample(customTex0, matSampler, uv); }
 fn sampleCustomTex1(uv : vec2f) -> vec4f { return textureSample(customTex1, matSampler, uv); }
+fn sampleCustomTex2(uv : vec2f) -> vec4f { return textureSample(customTex2, matSampler, uv); }
+fn sampleCustomTex3(uv : vec2f) -> vec4f { return textureSample(customTex3, matSampler, uv); }
 
 fn sampleAlbedoLod(uv : vec2f, lod : f32) -> vec4f { return textureSampleLevel(albedoTex, matSampler, uv, lod); }
 fn sampleCustomTex0Lod(uv : vec2f, lod : f32) -> vec4f { return textureSampleLevel(customTex0, matSampler, uv, lod); }
 fn sampleCustomTex1Lod(uv : vec2f, lod : f32) -> vec4f { return textureSampleLevel(customTex1, matSampler, uv, lod); }
+fn sampleCustomTex2Lod(uv : vec2f, lod : f32) -> vec4f { return textureSampleLevel(customTex2, matSampler, uv, lod); }
+fn sampleCustomTex3Lod(uv : vec2f, lod : f32) -> vec4f { return textureSampleLevel(customTex3, matSampler, uv, lod); }
+
+fn sampleTerrainAlb(uv : vec2f, layer : i32) -> vec4f { return textureSample(terrainAlbArray, matSampler, uv, layer); }
+fn sampleTerrainCmb(uv : vec2f, layer : i32) -> vec4f { return textureSample(terrainCmbArray, matSampler, uv, layer); }
+
+fn getBakeUV(in : VertexOut) -> vec2f {
+    let idx = nodes[in.nodeId].custom0;
+    let st = instanceBakeST[idx];
+    return in.uvBake * st.xy + st.zw;
+}
+
+fn sampleBakeAoShadow(bakeUV : vec2f) -> vec2f {
+    return textureSample(bakeAoShadowTex, bakeSampler, bakeUV).rg;
+}
+
+fn engine_evalGeomericsChannel(l0 : f32, l1 : vec3f, nWorld : vec3f) -> f32 {
+    let r0 = l0 * 0.2820948;
+    let l1Len = max(length(l1), 1e-5);
+    let r1 = l1Len * 0.1628680;
+    let q = clamp(dot(nWorld, l1 / l1Len) * 0.5 + 0.5, 0.0, 1.0);
+    let p = 1.0 + 2.0 * clamp(r1 / max(r0, 1e-5), 0.0, 1.0);
+    let a = clamp((r0 - r1) / max(r0 + r1, 1e-5), 0.0, 1.0);
+    return mix(2.0 * (r0 + r1) * pow(q, p), r0, a);
+}
+
+fn evalBakeMonoSH(bakeUV : vec2f, nWorld : vec3f) -> vec3f {
+    let y00 : f32 = 0.2820948;
+    let localL0 = textureSample(bakeShUf3Tex, bakeSampler, bakeUV, 0).rgb * uBakeEnv.bakeLightScale;
+    let localDir = (textureSample(bakeShUn3Tex, bakeSampler, bakeUV, 0).brg * 2.0 - 1.0) * 2.0;
+
+    let skyVis = textureSample(bakeShUf3Tex, bakeSampler, bakeUV, 1).r;
+    let skyDir = (textureSample(bakeShUn3Tex, bakeSampler, bakeUV, 1).brg * 2.0 - 1.0) * 2.0;
+
+    let bounceRaw = textureSample(bakeShUf3Tex, bakeSampler, bakeUV, 2).rgb;
+    let bounceDir = (textureSample(bakeShUn3Tex, bakeSampler, bakeUV, 2).brg * 2.0 - 1.0) * 2.0;
+
+    let skyScale = uBakeEnv.envScale * y00;
+    let skyV1 = skyDir * skyVis;
+    let skyL0 = (skyVis * uBakeEnv.skyShL0
+               + skyV1.x * uBakeEnv.skyShL1x
+               + skyV1.y * uBakeEnv.skyShL1y
+               + skyV1.z * uBakeEnv.skyShL1z) * skyScale;
+    let skyL1x = (skyV1.x * uBakeEnv.skyShL0 + skyVis * uBakeEnv.skyShL1x) * skyScale;
+    let skyL1y = (skyV1.y * uBakeEnv.skyShL0 + skyVis * uBakeEnv.skyShL1y) * skyScale;
+    let skyL1z = (skyV1.z * uBakeEnv.skyShL0 + skyVis * uBakeEnv.skyShL1z) * skyScale;
+
+    let bounceTint = (uBakeEnv.sunColor * uBakeEnv.dirBounceScale
+                    + uBakeEnv.skyShL0 * (y00 * uBakeEnv.skyBounceScale)) * uBakeEnv.envScale;
+    let bounceL0 = bounceRaw * bounceTint;
+
+    let L0  = localL0 + skyL0 + bounceL0;
+    let L1x = localL0 * localDir.x + skyL1x + bounceL0 * bounceDir.x;
+    let L1y = localL0 * localDir.y + skyL1y + bounceL0 * bounceDir.y;
+    let L1z = localL0 * localDir.z + skyL1z + bounceL0 * bounceDir.z;
+
+    let irr = vec3f(
+        engine_evalGeomericsChannel(L0.r, vec3f(L1x.r, L1y.r, L1z.r), nWorld),
+        engine_evalGeomericsChannel(L0.g, vec3f(L1x.g, L1y.g, L1z.g), nWorld),
+        engine_evalGeomericsChannel(L0.b, vec3f(L1x.b, L1y.b, L1z.b), nWorld)
+    );
+    return max(irr, vec3f(0.0));
+}
 
 fn engine_transformUV(uv : vec2f, mat : MaterialData) -> vec2f {
     let scaled = uv * mat.uvOffsetScale.zw;
@@ -162,6 +266,10 @@ fn default_vertex(in : VertexInput) -> VertexSurface {
     surf.localNormal = in.normal;
     surf.localTangent = in.tangent.xyz;
     surf.uv = in.uv;
+    surf.uv1 = in.uv1;
+    surf.uvBake = in.uvBake;
+    surf.color0 = in.color0;
+    surf.color1 = in.color1;
     surf.worldOffset = vec3f(0.0);
     return surf;
 }
@@ -189,8 +297,9 @@ fn default_fragment(in : VertexOut, mat : MaterialData) -> SurfaceOutput {
 
 export class ShaderAssembler {
   static validateHookCode(hookName, code) {
+    const stripped = ShaderAssembler.stripComments(code);
     for (const rule of FORBIDDEN_HOOK_PATTERNS) {
-      if (rule.regex.test(code)) {
+      if (rule.regex.test(stripped)) {
         throw new Error(`[ShaderAssembler] Invalid ${hookName}: ${rule.message}`);
       }
     }
@@ -244,6 +353,7 @@ export class ShaderAssembler {
       ViewUniformSchema.wgsl,
       SceneNodeSchema.wgsl,
       MaterialDataSchema.wgsl,
+      BakeEnvUniformSchema.wgsl,
       SURFACE_FIXED_STRUCTS_WGSL,
     ].join('\n\n');
 
@@ -307,10 +417,15 @@ fn user_fragment(in : VertexOut, mat : MaterialData) -> SurfaceOutput {
       ? 'let nodeId = visibleInstanceIds[instanceIdx];'
       : 'let nodeId = visibleInstanceIds[uDrawOffset.firstInstance + instanceIdx];';
 
+    const useExtAttrs = Boolean(effect.hasExtAttrs) && needsFragment;
     const skinningHelper = effect.skinned ? /* wgsl */ `
 fn engine_skinVertex(rawIn : SkinnedVertexInput, node : SceneNode) -> VertexInput {
     var outIn : VertexInput;
     outIn.uv = rawIn.uv;
+    outIn.uv1 = rawIn.uv;
+    outIn.uvBake = vec2f(0.0);
+    outIn.color0 = vec4f(1.0);
+    outIn.color1 = vec4f(0.0);
     if (node.skinOffset == ENGINE_INVALID_ID) {
         outIn.position = rawIn.position;
         outIn.normal = rawIn.normal;
@@ -343,11 +458,26 @@ fn engine_skinVertex(rawIn : SkinnedVertexInput, node : SceneNode) -> VertexInpu
 }
 ` : '';
 
+    const extParam = useExtAttrs ? ', extIn : ExtVertexInput' : '';
     const vsSignature = effect.skinned
-      ? 'fn vs_main(rawIn : SkinnedVertexInput, @builtin(instance_index) instanceIdx : u32) -> VertexOut {'
-      : 'fn vs_main(in : VertexInput, @builtin(instance_index) instanceIdx : u32) -> VertexOut {';
-    const vsSkinStep = effect.skinned
-      ? '    let in = engine_skinVertex(rawIn, node);'
+      ? `fn vs_main(rawIn : SkinnedVertexInput${extParam}, @builtin(instance_index) instanceIdx : u32) -> VertexOut {`
+      : `fn vs_main(rawIn : BaseVertexInput${extParam}, @builtin(instance_index) instanceIdx : u32) -> VertexOut {`;
+    const vsBuildInput = effect.skinned
+      ? (useExtAttrs ? '    var in = engine_skinVertex(rawIn, node);' : '    let in = engine_skinVertex(rawIn, node);')
+      : `    var in : VertexInput;
+    in.position = rawIn.position;
+    in.normal = rawIn.normal;
+    in.uv = rawIn.uv;
+    in.tangent = rawIn.tangent;
+    in.uv1 = rawIn.uv;
+    in.uvBake = vec2f(0.0);
+    in.color0 = vec4f(1.0);
+    in.color1 = vec4f(0.0);`;
+    const vsExtStep = useExtAttrs
+      ? `    in.uv1 = extIn.uv1;
+    in.uvBake = extIn.uvBake;
+    in.color0 = extIn.color0;
+    in.color1 = extIn.color1;`
       : '';
 
     const vsEntry = /* wgsl */ `
@@ -356,7 +486,8 @@ ${skinningHelper}
 ${vsSignature}
     ${instanceLookup}
     let node = nodes[nodeId];
-${vsSkinStep}
+${vsBuildInput}
+${vsExtStep}
     let surf = user_vertex(in, node, instanceIdx);
 
     let worldPosH = node.worldMatrix * vec4f(surf.localPos, 1.0);
@@ -374,6 +505,10 @@ ${vsSkinStep}
     out.worldTangent = vec4f(normalize(normalMat * surf.localTangent), in.tangent.w);
     out.uv = surf.uv;
     out.nodeId = nodeId;
+    out.uv1 = surf.uv1;
+    out.uvBake = surf.uvBake;
+    out.color0 = surf.color0;
+    out.color1 = surf.color1;
     return out;
 }`;
 

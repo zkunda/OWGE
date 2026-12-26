@@ -23,7 +23,8 @@ export class SurfacePipelineCache {
     const alphaMode = rs?.alphaMode ?? (effect.alphaMask ? 'mask' : 'opaque');
     const doubleSided = Boolean(rs?.doubleSided ?? effect.doubleSided ?? false);
     const skinned = Boolean((mesh && mesh.isSkinned) || effect.skinned);
-    const variantKey = `${effect.id}|${alphaMode}|${doubleSided ? 'ds' : 'ccw'}|${skinned ? 'skin' : 'static'}`;
+    const hasExtAttrs = Boolean((mesh && mesh.hasExtAttrs) || effect.hasExtAttrs);
+    const variantKey = `${effect.id}|${alphaMode}|${doubleSided ? 'ds' : 'ccw'}|${skinned ? 'skin' : 'static'}|${hasExtAttrs ? 'ext' : 'base'}`;
     return {
       ...effect,
       id: effect.id,
@@ -31,6 +32,7 @@ export class SurfacePipelineCache {
       alphaMask: alphaMode === 'mask',
       doubleSided,
       skinned,
+      hasExtAttrs,
       variantKey,
     };
   }
@@ -66,6 +68,17 @@ export class SurfacePipelineCache {
         attributes: [
           { shaderLocation: 4, offset: 0, format: 'uint16x4' },
           { shaderLocation: 5, offset: 8, format: 'unorm16x4' },
+        ],
+      });
+    }
+    if (effect.hasExtAttrs && (passMode === 'gbuffer' || effect.alphaMask)) {
+      vertexBuffers.push({
+        arrayStride: 24,
+        attributes: [
+          { shaderLocation: 6, offset: 0, format: 'float32x2' },
+          { shaderLocation: 7, offset: 8, format: 'float32x2' },
+          { shaderLocation: 8, offset: 16, format: 'unorm8x4' },
+          { shaderLocation: 9, offset: 20, format: 'unorm8x4' },
         ],
       });
     }
@@ -217,6 +230,7 @@ export class SurfacePipelineCache {
 
     let lastPipeline = null;
     let lastMaterialId = -1;
+    let lastBakeTileId = -1;
     let lastMeshId = -1;
     let drawCount = 0;
 
@@ -232,6 +246,10 @@ export class SurfacePipelineCache {
         continue;
       }
       if (variant.skinned && !mesh.skinVertexBuffer) {
+        continue;
+      }
+      const needsExt = variant.hasExtAttrs && (passMode === 'gbuffer' || variant.alphaMask);
+      if (needsExt && !mesh.extVertexBuffer) {
         continue;
       }
 
@@ -257,13 +275,27 @@ export class SurfacePipelineCache {
         lastMaterialId = b.materialId;
       }
 
-      if (isBundle || b.meshId !== lastMeshId) {
-        passEncoder.setVertexBuffer(0, mesh.vertexBuffer);
-        if (mesh.skinVertexBuffer) {
-          passEncoder.setVertexBuffer(1, mesh.skinVertexBuffer);
+      const bakeTileId = b.bakeTileId ?? 0;
+      if (isBundle || bakeTileId !== lastBakeTileId) {
+        const bakeGroup3 = scene.getBakeGroup3
+          ? scene.getBakeGroup3(bakeTileId, renderer)
+          : renderer.defaultBakeGroup3;
+        passEncoder.setBindGroup(3, bakeGroup3);
+        lastBakeTileId = bakeTileId;
+      }
+
+      const meshBindKey = `${b.meshId}:${variant.skinned ? 1 : 0}:${needsExt ? 1 : 0}`;
+      if (isBundle || meshBindKey !== lastMeshId) {
+        let vbSlot = 0;
+        passEncoder.setVertexBuffer(vbSlot++, mesh.vertexBuffer);
+        if (variant.skinned) {
+          passEncoder.setVertexBuffer(vbSlot++, mesh.skinVertexBuffer);
+        }
+        if (needsExt) {
+          passEncoder.setVertexBuffer(vbSlot++, mesh.extVertexBuffer);
         }
         passEncoder.setIndexBuffer(mesh.indexBuffer, mesh.indexFormat);
-        lastMeshId = b.meshId;
+        lastMeshId = meshBindKey;
       }
 
       passEncoder.drawIndexedIndirect(cache.indirectArgsBuffer, argIdx * 20);

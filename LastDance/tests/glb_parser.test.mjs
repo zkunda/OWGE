@@ -8,6 +8,8 @@ globalThis.GPUTextureUsage ??= { TEXTURE_BINDING: 4, COPY_DST: 2, RENDER_ATTACHM
 import { GLB_MAGIC, GLB_VERSION, GLB_CHUNK_JSON, GLB_CHUNK_BIN, parseGLB } from '../src/resource/GLBParser.js';
 import { MemoryFileSystem } from '../src/resource/VirtualFileSystem.js';
 import { ResourceManager } from '../src/resource/ResourceManager.js';
+import { LocalBonePoseSchema } from '../src/rhi/StructSchema.js';
+import { encodeGLB } from '../Editor/Animation/glb-codec.js';
 
 const textEncoder = new TextEncoder();
 
@@ -49,11 +51,15 @@ function buildTestGLB(jsonObj, binParts) {
 }
 
 function createMockGPU() {
+  const writes = [];
   let texId = 0;
   let bgId = 0;
   const device = {
     features: new Set(['indirect-first-instance', 'texture-compression-astc']),
     createBindGroupLayout: (desc) => ({ ...desc }),
+    createPipelineLayout: (desc) => ({ ...desc }),
+    createShaderModule: (desc) => ({ ...desc }),
+    createComputePipeline: (desc) => ({ ...desc, getBindGroupLayout: () => ({}) }),
     createSampler: (desc) => ({ ...desc }),
     createBuffer: (desc) => ({ ...desc, destroy: () => {} }),
     createTexture: (desc) => {
@@ -66,13 +72,26 @@ function createMockGPU() {
       };
     },
     createBindGroup: (desc) => ({ id: ++bgId, ...desc }),
+    createCommandEncoder: () => ({ copyBufferToBuffer: () => {}, finish: () => ({}) }),
     queue: {
       writeTexture: () => {},
-      writeBuffer: () => {},
+      writeBuffer: (buffer, bufferOffset, data, dataOffset = 0, size = undefined) => {
+        writes.push({ label: buffer.label, bufferOffset, data, dataOffset, size });
+      },
+      submit: () => {},
       onSubmittedWorkDone: () => Promise.resolve(),
     },
   };
-  return { device, supportsASTC: true, supportsIndirectFirstInstance: true };
+  return {
+    gpu: {
+      device,
+      supportsASTC: true,
+      supportsIndirectFirstInstance: true,
+      createShaderModule: async (label, code) => ({ label, code }),
+      trackValidation: (_label, fn) => fn(),
+    },
+    writes,
+  };
 }
 
 test('GLBParser parses skinned mesh, topologically sorts reverse-ordered skeleton, maps PBR material, and loads via ResourceManager.loadGLB', async () => {
@@ -236,7 +255,7 @@ test('GLBParser parses skinned mesh, topologically sorts reverse-ordered skeleto
   assert.equal(parsed.animations[0].duration, 1.0);
 
   // End-to-end loadGLB through ResourceManager + VFS
-  const rm = new ResourceManager(createMockGPU());
+  const rm = new ResourceManager(createMockGPU().gpu);
   rm.init();
   const fs = new MemoryFileSystem('glb-test');
   fs.setFile('/models/hero.glb', glbBytes);
@@ -249,4 +268,207 @@ test('GLBParser parses skinned mesh, topologically sorts reverse-ordered skeleto
   assert.equal(loaded.materials[0].renderState.doubleSided, true);
   assert.equal(loaded.meshes[0].primitives[0].mesh.isSkinned, true);
   assert.equal(loaded.meshes[0].primitives[0].mesh.skeletonId, loaded.skeletons[0].skeletonId);
+});
+
+function buildMinimalMeshGLB(extras = null) {
+  const positions = new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]);
+  const indices = new Uint16Array([0, 1, 2, 0]);
+  const joints = new Uint8Array([0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+  const weights = new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+  const ibms = new Float32Array([
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+  ]);
+
+  const bin = Buffer.concat([
+    Buffer.from(positions.buffer),
+    Buffer.from(indices.buffer),
+    Buffer.from(joints.buffer),
+    Buffer.from(weights.buffer),
+    Buffer.from(ibms.buffer),
+  ]);
+
+  let off = 0;
+  const bvPos = { buffer: 0, byteOffset: off, byteLength: positions.byteLength }; off += positions.byteLength;
+  const bvIdx = { buffer: 0, byteOffset: off, byteLength: 6 }; off += indices.byteLength;
+  const bvJnt = { buffer: 0, byteOffset: off, byteLength: joints.byteLength }; off += joints.byteLength;
+  const bvWgt = { buffer: 0, byteOffset: off, byteLength: weights.byteLength }; off += weights.byteLength;
+  const bvIbm = { buffer: 0, byteOffset: off, byteLength: ibms.byteLength };
+
+  const gltf = {
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0, 2] }],
+    nodes: [
+      { name: 'Bone_Root', children: [1], translation: [0, 0, 0] },
+      { name: 'Bone_Arm', translation: [0, 1, 0] },
+      { name: 'SkinnedMesh', mesh: 0, skin: 0 },
+    ],
+    skins: [{ name: 'Rig', joints: [0, 1], inverseBindMatrices: 4 }],
+    meshes: [{
+      name: 'Tri',
+      primitives: [{
+        attributes: { POSITION: 0, JOINTS_0: 2, WEIGHTS_0: 3 },
+        indices: 1,
+      }],
+    }],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 3, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
+      { bufferView: 1, componentType: 5123, count: 3, type: 'SCALAR' },
+      { bufferView: 2, componentType: 5121, count: 3, type: 'VEC4' },
+      { bufferView: 3, componentType: 5126, count: 3, type: 'VEC4' },
+      { bufferView: 4, componentType: 5126, count: 2, type: 'MAT4' },
+    ],
+    bufferViews: [bvPos, bvIdx, bvJnt, bvWgt, bvIbm],
+    buffers: [{ byteLength: bin.byteLength }],
+  };
+  if (extras) gltf.extras = extras;
+
+  return encodeGLB(gltf, bin);
+}
+
+function buildExternalAnimGLB(clipName = 'ExtWave', tx = 5) {
+  const times = new Float32Array([0.0, 0.5]);
+  const translations = new Float32Array([tx, 6, 7, tx, 6, 7]);
+  const bin = Buffer.concat([Buffer.from(times.buffer), Buffer.from(translations.buffer)]);
+
+  const gltf = {
+    asset: { version: '2.0' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [
+      { name: 'Dummy_ExtraNode', children: [1] },
+      { name: 'Bone_Root', children: [2] },
+      { name: 'Bone_Arm' },
+    ],
+    animations: [{
+      name: clipName,
+      samplers: [{ input: 0, interpolation: 'LINEAR', output: 1 }],
+      channels: [{ sampler: 0, target: { node: 2, path: 'translation' } }],
+    }],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 2, type: 'SCALAR', min: [0], max: [0.5] },
+      { bufferView: 1, componentType: 5126, count: 2, type: 'VEC3' },
+    ],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: times.byteLength },
+      { buffer: 0, byteOffset: times.byteLength, byteLength: translations.byteLength },
+    ],
+    buffers: [{ byteLength: bin.byteLength }],
+  };
+
+  return encodeGLB(gltf, bin);
+}
+
+test('loadAnimationGLB binds external animation-only GLB by bone name even when node indices differ', async () => {
+  const { gpu, writes } = createMockGPU();
+  const rm = new ResourceManager(gpu);
+  rm.init();
+
+  const meshGlb = buildMinimalMeshGLB();
+  const animGlb = buildExternalAnimGLB();
+  const memFs = new MemoryFileSystem('ext-anim-test');
+  memFs.setFile('/char/mesh.glb', meshGlb);
+  memFs.setFile('/char/Animations/wave.glb', animGlb);
+  rm.vfs.mount('/', memFs);
+
+  const meshAsset = await rm.loadGLB('/char/mesh.glb', { lazyAnimations: true });
+  assert.equal(meshAsset.animations.length, 0);
+  assert.equal(meshAsset.skeletons.length, 1);
+
+  const res = await rm.loadAnimationGLB('/char/Animations/wave.glb', meshAsset, { lazyAnimations: true });
+  assert.equal(res.count, 1);
+  assert.equal(meshAsset.animations.length, 1);
+  assert.equal(meshAsset.animationNameMap.get('ExtWave'), 0);
+
+  const resDup = await rm.loadAnimationGLB('/char/Animations/wave.glb', meshAsset, { lazyAnimations: true });
+  assert.equal(resDup.count, 0);
+  assert.equal(meshAsset.animations.length, 1);
+
+  const clip = rm.ensureGLBAnimationClip(meshAsset, 'ExtWave', { sampleRate: 30, loop: true });
+  assert.ok(clip);
+  assert.equal(clip.label, 'ExtWave');
+
+  const poseWrite = writes.filter((w) => w.label === 'SharedClipPosesArenaBuffer').pop();
+  assert.ok(poseWrite);
+  const f32 = poseWrite.data;
+  const poseFloats = LocalBonePoseSchema.f32Length;
+  const armBoneBase = 1 * poseFloats;
+  assert.ok(Math.abs(f32[armBoneBase + 0] - 5) < 1e-5);
+  assert.ok(Math.abs(f32[armBoneBase + 1] - 6) < 1e-5);
+  assert.ok(Math.abs(f32[armBoneBase + 2] - 7) < 1e-5);
+});
+
+test('extras.externalAnimations enables auto-discovery, concurrent dedupe, and setClipAsync race protection', async () => {
+  const { gpu } = createMockGPU();
+  const rm = new ResourceManager(gpu);
+  rm.init();
+
+  const meshGlb = buildMinimalMeshGLB({
+    externalAnimations: {
+      files: ['Animations/slow.glb', 'Animations/fast.glb'],
+      clips: {
+        SlowDance: [0, 0, 0.5],
+        FastRun: [1, 0, 0.5],
+      },
+    },
+  });
+  const slowGlb = buildExternalAnimGLB('SlowDance', 9);
+  const fastGlb = buildExternalAnimGLB('FastRun', 3);
+
+  const memFs = new MemoryFileSystem('extras-auto-test');
+  memFs.setFile('/hero/hero.glb', meshGlb);
+  memFs.setFile('/hero/Animations/slow.glb', slowGlb);
+  memFs.setFile('/hero/Animations/fast.glb', fastGlb);
+  rm.vfs.mount('/', memFs);
+
+  let slowReadCount = 0;
+  let releaseSlow;
+  const origReadAll = rm.vfs.readAll.bind(rm.vfs);
+  rm.vfs.readAll = async (p) => {
+    if (p.endsWith('slow.glb')) {
+      slowReadCount++;
+      await new Promise((r) => { releaseSlow = r; });
+    }
+    return origReadAll(p);
+  };
+
+  const asset = await rm.loadGLB('/hero/hero.glb', { lazyAnimations: true });
+  assert.equal(asset.hasAnimation('SlowDance'), true);
+  assert.equal(asset.hasAnimation('FastRun'), true);
+  assert.deepEqual(asset.allAnimationNames, ['SlowDance', 'FastRun']);
+
+  const p1 = rm.ensureGLBAnimationClipAsync(asset, 'SlowDance');
+  const p2 = rm.ensureGLBAnimationClipAsync(asset, 'SlowDance');
+  const p3 = rm.ensureGLBAnimationClipAsync(asset, 'SlowDance');
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(slowReadCount, 1);
+  releaseSlow();
+  const [c1, c2, c3] = await Promise.all([p1, p2, p3]);
+  assert.equal(c1.clipId, c2.clipId);
+  assert.equal(c2.clipId, c3.clipId);
+
+  const { GPUAnimInstance } = await import('../src/scene/GPUAnimationSystem.js');
+  const fakeSystem = { scene: { resources: rm }, removeInstance() {} };
+  const inst = new GPUAnimInstance(fakeSystem, {
+    skeleton: asset.skeletons[0],
+    nodeId: 0,
+    skinOffset: 0,
+    alignedBoneCount: 16,
+    glbAsset: asset,
+  });
+
+  asset._loadedAnimGlbPaths.delete('/hero/Animations/slow.glb');
+  asset.animationNameMap.delete('SlowDance');
+
+  const slowPromise = inst.setClipAsync('SlowDance');
+  await new Promise((r) => setTimeout(r, 5));
+  const fastResult = await inst.setClipAsync('FastRun');
+  assert.equal(fastResult.label, 'FastRun');
+  assert.equal(inst.currentClip.label, 'FastRun');
+
+  releaseSlow();
+  const staleResult = await slowPromise;
+  assert.equal(staleResult, null);
+  assert.equal(inst.currentClip.label, 'FastRun');
 });

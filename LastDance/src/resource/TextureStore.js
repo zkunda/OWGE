@@ -68,6 +68,31 @@ export class TextureStore {
     return { texture: tex, view: tex.createView() };
   }
 
+  createSolidTextureArray(label, rgba, format, layers = 1) {
+    const { device } = this.rm.gpu;
+    const count = Math.max(1, layers | 0);
+    const tex = device.createTexture({
+      label,
+      size: [1, 1, count],
+      format,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    const pixels = new Uint8Array(count * 4);
+    for (let i = 0; i < count; i++) {
+      pixels.set(rgba, i * 4);
+    }
+    device.queue.writeTexture(
+      { texture: tex },
+      pixels,
+      { bytesPerRow: 4, rowsPerImage: 1 },
+      [1, 1, count]
+    );
+    return {
+      texture: tex,
+      view: tex.createView({ dimension: '2d-array', baseArrayLayer: 0, arrayLayerCount: count }),
+    };
+  }
+
   /**
    * 注册受管纹理资源（支持按 key 全局共享、引用计数、字节预算统计与槽位回收）
    */

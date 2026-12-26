@@ -112,6 +112,10 @@ export class ResourceManager {
       flatNormal: this._textureStore.createSolidTexture('DefaultNormal', [128, 128, 255, 255], 'rgba8unorm'),
       mrDefault: this._textureStore.createSolidTexture('DefaultMR', [255, 255, 255, 255], 'rgba8unorm'),
       black: this._textureStore.createSolidTexture('DefaultBlack', [0, 0, 0, 255], 'rgba8unorm'),
+      blackArray3: this._textureStore.createSolidTextureArray('DefaultBlackArray3', [0, 0, 0, 0], 'rgba8unorm', 3),
+      neutralDirArray3: this._textureStore.createSolidTextureArray('DefaultNeutralDirArray3', [128, 128, 128, 255], 'rgba8unorm', 3),
+      whiteArray1: this._textureStore.createSolidTextureArray('DefaultWhiteArray1', [255, 255, 255, 255], 'rgba8unorm', 1),
+      flatNormalArray1: this._textureStore.createSolidTextureArray('DefaultNormalArray1', [128, 128, 255, 255], 'rgba8unorm', 1),
     };
 
     this._animStore.ensureSkeletonBuffer(this.skeletonSlabAllocator.totalCapacityBones);
@@ -150,6 +154,12 @@ export class ResourceManager {
     }
     this.manifestManager = manager;
     return manager;
+  }
+
+  setTextureBudgetBytes(bytes) {
+    if (Number.isFinite(bytes) && bytes > 0) {
+      this.streaming.maxResidentBytes = bytes;
+    }
   }
 
   // --- 纹理与采样器（委托 TextureStore） ---

@@ -7,6 +7,9 @@ import {
   computeNodeWorldTransform,
   extractMeshTriangles,
 } from '../src/scene/PhysicsSync.js';
+import { PlayerInput } from '../src/input/PlayerInput.js';
+import { FollowCameraController } from '../src/scene/FollowCameraController.js';
+import { CharacterController } from '../src/scene/CharacterController.js';
 import { LevelPageAllocator, INVALID_ID } from '../src/scene/LevelPageAllocator.js';
 import { Quat } from '../src/math/Math.js';
 
@@ -229,4 +232,79 @@ test('PhysicsSync dynamic & kinematic sync and zero-dirty-churn when stationary'
   scene.dirtyNodes.clear();
   sync.syncToScene();
   assert.equal(scene.dirtyNodes.size, 0);
+});
+
+test('PlayerInput normalizes diagonal movement and consumes one-shot triggers', () => {
+  const inp = new PlayerInput();
+  inp._keys.add('KeyW');
+  inp._keys.add('KeyD');
+  inp._keys.add('ShiftLeft');
+  inp._jumpQueued = true;
+  inp._lookDeltaX = 0.25;
+
+  const s1 = inp.sample();
+  assert.ok(Math.abs(Math.hypot(s1.moveX, s1.moveY) - 1) < 1e-6);
+  assert.equal(s1.stickLength, 1);
+  assert.equal(s1.sprint, true);
+  assert.equal(s1.jump, true);
+  assert.equal(s1.lookDeltaX, 0.25);
+
+  const s2 = inp.sample();
+  assert.equal(s2.jump, false);
+  assert.equal(s2.lookDeltaX, 0);
+});
+
+test('FollowCameraController projects input to world XZ and clamps pitch/distance', () => {
+  const camCtrl = new FollowCameraController({ yaw: 0, pitch: 0.35, distance: 9 });
+  const dir = camCtrl.inputToWorldDir(0, 1);
+  assert.ok(Math.abs(dir[0]) < 1e-6);
+  assert.ok(Math.abs(dir[1] - (-1)) < 1e-6);
+
+  camCtrl.applyLook(0, 100, -100);
+  assert.equal(camCtrl.pitch, camCtrl.maxPitch);
+  assert.equal(camCtrl.distance, camCtrl.minDistance);
+});
+
+test('CharacterController keeps full speed during 90-deg ground turn without sideways drift', () => {
+  const scene = createMockScene();
+  const { world, objMoving, objStatic } = createTestWorld();
+  world.settings.gravity = [0, -22, 0];
+  crashcat.rigidBody.create(world, {
+    shape: crashcat.box.create({ halfExtents: [50, 0.5, 50] }),
+    objectLayer: objStatic,
+    motionType: crashcat.MotionType.STATIC,
+    position: [0, -0.5, 0],
+  });
+  const sync = new PhysicsSync(scene, world);
+  const physics = { crashcat, world, sync, objMoving, objStatic };
+
+  const nodeId = scene.createNode(INVALID_ID, { pos: [0, 0.05, 0] });
+  const cc = new CharacterController({
+    scene,
+    nodeId,
+    physics,
+    spawnPos: [0, 0.05, 0],
+    config: { runSpeed: 5.4, groundAccel: 20, turnRate: 10 },
+  });
+
+  for (let i = 0; i < 40; i++) {
+    cc.step({ moveDir: [0, 1], stickLength: 1 }, 1 / 60);
+  }
+  assert.equal(cc.isOnGround(), true);
+  const speedBeforeTurn = Math.hypot(cc.velX, cc.velZ);
+  assert.ok(Math.abs(speedBeforeTurn - 5.4) < 0.05, `expected ~5.4, got ${speedBeforeTurn}`);
+
+  for (let i = 0; i < 20; i++) {
+    cc.step({ moveDir: [1, 0], stickLength: 1 }, 1 / 60);
+    const spd = Math.hypot(cc.velX, cc.velZ);
+    assert.ok(Math.abs(spd - 5.4) < 0.05, `frame ${i}: speed dropped to ${spd}`);
+    const dot = (cc.velX / spd) * Math.sin(cc.facingYaw) + (cc.velZ / spd) * Math.cos(cc.facingYaw);
+    assert.ok(dot > 0.999, `frame ${i}: velocity drifted from facingYaw (dot=${dot})`);
+  }
+
+  cc.teleport([0, 0.05, 6]);
+  assert.equal(cc.velX, 0);
+  assert.equal(cc.velZ, 0);
+  assert.ok(Math.abs(cc.getPosition()[2] - 6) < 1e-4);
+  cc.dispose();
 });

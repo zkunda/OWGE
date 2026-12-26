@@ -725,6 +725,33 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
     scene.wind = [dir[0] ?? 1, dir[1] ?? 0, dir[2] ?? 0, spd ?? 0];
   }
 
+  // 可选烘焙光照与地形纹理数组配置（P0-2 / P0-3）
+  const bakeCfg = sceneDoc.bake;
+  if (bakeCfg) {
+    if (bakeCfg.env) scene.setBakeEnv(bakeCfg.env);
+    if (Array.isArray(bakeCfg.instanceBakeST) && bakeCfg.instanceBakeST.length >= 4) {
+      scene.setInstanceBakeSTTable(bakeCfg.instanceBakeST);
+    }
+    const loadBakeTex = (p) => (p ? resources.loadTexture(p, { colorSpace: 'linear', mipmapped: true }).catch(() => null) : Promise.resolve(null));
+    if (bakeCfg.terrainTextureArrays) {
+      const [alb, cmb] = await Promise.all([
+        loadBakeTex(bakeCfg.terrainTextureArrays.alb),
+        loadBakeTex(bakeCfg.terrainTextureArrays.cmb),
+      ]);
+      scene.setTerrainTextureArrays({ alb, cmb });
+    }
+    if (Array.isArray(bakeCfg.tiles)) {
+      await Promise.all(bakeCfg.tiles.map(async (t) => {
+        const [aoShadowTex, shUf3Tex, shUn3Tex] = await Promise.all([
+          loadBakeTex(t.aoShadow),
+          loadBakeTex(t.shUf3),
+          loadBakeTex(t.shUn3),
+        ]);
+        scene.setBakeTile(t.id ?? 0, { aoShadowTex, shUf3Tex, shUn3Tex });
+      }));
+    }
+  }
+
   const boxMesh = needsBox ? createBoxMesh(resources, 'SceneBoxMesh') : null;
   const sphereMesh = needsSphere ? createSphereMesh(resources, 'SceneSphereMesh') : null;
   let fallbackMat = null;
@@ -831,6 +858,8 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
             parentId: nodeId,
             mesh: mGroup.mesh,
             materials: mats.length > 0 ? mats : [getFallbackMat()],
+            bakeTileId: meshComp.bakeTileId ?? 0,
+            custom0: meshComp.bakeSTIndex ?? 0,
             castShadow: meshComp.castShadow !== false,
           });
         }

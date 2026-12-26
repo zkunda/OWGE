@@ -135,6 +135,35 @@ function readAccessor(json, binBytes, accessorIndex, targetArrayType = 'float32'
   return out;
 }
 
+function readColorAccessor(json, binBytes, accessorIndex) {
+  const accessor = json.accessors?.[accessorIndex];
+  if (!accessor) {
+    throw new Error(`[GLBParser] Invalid color accessor index: ${accessorIndex}`);
+  }
+  const numComponents = TYPE_COMPONENT_COUNTS[accessor.type];
+  if (numComponents !== 3 && numComponents !== 4) {
+    throw new Error(`[GLBParser] Unsupported COLOR accessor type: ${accessor.type}`);
+  }
+  const raw = readAccessor(json, binBytes, accessorIndex, 'float32');
+  const count = accessor.count;
+  const needNorm = !accessor.normalized && (accessor.componentType === 5121 || accessor.componentType === 5123);
+  const scale = needNorm ? (accessor.componentType === 5121 ? (1 / 255) : (1 / 65535)) : 1.0;
+
+  if (numComponents === 4 && scale === 1.0) {
+    return raw;
+  }
+  const out = new Float32Array(count * 4);
+  for (let i = 0; i < count; i++) {
+    const s = i * numComponents;
+    const d = i * 4;
+    out[d + 0] = raw[s + 0] * scale;
+    out[d + 1] = raw[s + 1] * scale;
+    out[d + 2] = raw[s + 2] * scale;
+    out[d + 3] = numComponents === 4 ? raw[s + 3] * scale : 1.0;
+  }
+  return out;
+}
+
 function computeBoundingSphere(positions) {
   const count = positions.length / 3;
   if (count === 0) return [0, 0, 0, 1];
@@ -521,6 +550,22 @@ export function parseGLB(buffer, { lazyAnimations = false } = {}) {
         ? readAccessor(json, binBytes, prim.attributes.TANGENT, 'float32')
         : null;
 
+      const uv1 = prim.attributes.TEXCOORD_1 !== undefined
+        ? readAccessor(json, binBytes, prim.attributes.TEXCOORD_1, 'float32')
+        : null;
+
+      const uvBake = prim.attributes.TEXCOORD_2 !== undefined
+        ? readAccessor(json, binBytes, prim.attributes.TEXCOORD_2, 'float32')
+        : null;
+
+      const color0 = prim.attributes.COLOR_0 !== undefined
+        ? readColorAccessor(json, binBytes, prim.attributes.COLOR_0)
+        : null;
+
+      const color1 = prim.attributes.COLOR_1 !== undefined
+        ? readColorAccessor(json, binBytes, prim.attributes.COLOR_1)
+        : null;
+
       let joints = null;
       let weights = null;
       if (prim.attributes.JOINTS_0 !== undefined && prim.attributes.WEIGHTS_0 !== undefined) {
@@ -543,6 +588,10 @@ export function parseGLB(buffer, { lazyAnimations = false } = {}) {
         normals,
         uvs,
         tangents,
+        uv1,
+        uvBake,
+        color0,
+        color1,
         indices,
         joints,
         weights,

@@ -15,6 +15,7 @@ import {
   FrustumSchema,
   DirectionalLightSchema,
   PointLightSchema,
+  BakeEnvUniformSchema,
 } from '../rhi/StructSchema.js';
 import { getSharedLayouts } from '../rhi/SharedLayouts.js';
 import { createSphereMesh } from '../resource/ResourceManager.js';
@@ -125,13 +126,65 @@ export class DeferredRenderer {
 
     this.sphereMesh = createSphereMesh(this.resources, 'LightVolumeSphere', 10, 16);
 
-    // 1. 构建 3+1 层显式 BindGroupLayouts & PipelineLayouts（合并 @group(1) Scene + View，空出 @group(3) 供 IBL/SSAO）
+    // 1. 构建 4 层显式 BindGroupLayouts & PipelineLayouts（Geometry Pass @group(3) 挂接场景烘焙图集与地形纹理数组）
     this.geometryPipelineLayout = device.createPipelineLayout({
       label: 'SharedGeometryPipelineLayout',
       bindGroupLayouts: [
         this.layouts.engineGroupLayout,
         this.layouts.sceneViewDrawGroup1Layout,
         this.layouts.materialGroup2Layout,
+        this.layouts.sceneBakeGroup3Layout,
+      ],
+    });
+
+    this.bakeSampler = this.resources.getSampler({
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+      magFilter: 'linear',
+      minFilter: 'linear',
+      mipmapFilter: 'linear',
+    });
+
+    this.defaultBakeEnvBuffer = device.createBuffer({
+      label: 'DefaultBakeEnvUniform',
+      size: BakeEnvUniformSchema.byteSize,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    {
+      const stg = BakeEnvUniformSchema.createArray(1);
+      const o = BakeEnvUniformSchema.f32Offsets;
+      stg.f32.set([0.0, 0.0, 0.0], o.skyShL0);
+      stg.f32[o.bakeLightScale] = 1.0;
+      stg.f32[o.envScale] = 1.0;
+      stg.f32[o.dirBounceScale] = 1.0;
+      stg.f32[o.skyBounceScale] = 1.0;
+      stg.f32.set([1.0, 0.96, 0.88], o.sunColor);
+      stg.f32[o.bakeAoRate] = 1.0;
+      stg.f32.set([0.0, 0.0, 0.0], o.ambientFallback);
+      stg.f32[o.bakeGiRate] = 0.0;
+      device.queue.writeBuffer(this.defaultBakeEnvBuffer, 0, stg.buffer);
+    }
+
+    this.defaultInstanceBakeSTBuffer = device.createBuffer({
+      label: 'DefaultInstanceBakeST',
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.defaultInstanceBakeSTBuffer, 0, new Float32Array([1, 1, 0, 0]));
+
+    const dt = this.resources.defaultTextures;
+    this.defaultBakeGroup3 = device.createBindGroup({
+      label: 'Tier3_DefaultSceneBakeGroup',
+      layout: this.layouts.sceneBakeGroup3Layout,
+      entries: [
+        { binding: 0, resource: { buffer: this.defaultBakeEnvBuffer } },
+        { binding: 1, resource: { buffer: this.defaultInstanceBakeSTBuffer } },
+        { binding: 2, resource: dt.linearWhite.view },
+        { binding: 3, resource: dt.blackArray3.view },
+        { binding: 4, resource: dt.neutralDirArray3.view },
+        { binding: 5, resource: this.bakeSampler },
+        { binding: 6, resource: dt.whiteArray1.view },
+        { binding: 7, resource: dt.flatNormalArray1.view },
       ],
     });
 
@@ -871,6 +924,12 @@ export class DeferredRenderer {
 
     if (cache.lastSceneBindGroupVersion !== scene.bindGroupVersion) {
       this._rebuildSceneBindGroups(scene, cache);
+    }
+
+    scene.syncBakeResources?.(this);
+    if (cache.lastBakeGroupVersion !== (scene.bakeGroupVersion ?? 0)) {
+      cache.invalidateRenderBundles();
+      cache.lastBakeGroupVersion = scene.bakeGroupVersion ?? 0;
     }
 
     if (cache.lastMaterialDirtyVersion !== this.resources.materialDirtyVersion) {

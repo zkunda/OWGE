@@ -242,6 +242,21 @@ export const DirectionalLightSchema = defineStruct('DirectionalLight', [
   ['pad0', 'f32'],
 ]);
 
+export const BakeEnvUniformSchema = defineStruct('BakeEnvUniforms', [
+  ['skyShL0', 'vec3f'],
+  ['bakeLightScale', 'f32'],
+  ['skyShL1x', 'vec3f'],
+  ['envScale', 'f32'],
+  ['skyShL1y', 'vec3f'],
+  ['dirBounceScale', 'f32'],
+  ['skyShL1z', 'vec3f'],
+  ['skyBounceScale', 'f32'],
+  ['sunColor', 'vec3f'],
+  ['bakeAoRate', 'f32'],
+  ['ambientFallback', 'vec3f'],
+  ['bakeGiRate', 'f32'],
+]);
+
 export const ParticleSchema = defineStruct('Particle', [
   ['position', 'vec3f'],
   ['life', 'f32'],

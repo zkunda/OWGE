@@ -118,6 +118,7 @@ export class SceneRenderCache {
     this.gbufferBundles = [];
     this.bundlePipelineVersion = -1;
     this.lastMaterialDirtyVersion = -1;
+    this.lastBakeGroupVersion = -1;
   }
 
   invalidateRenderBundles() {

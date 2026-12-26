@@ -28,6 +28,10 @@ export class MeshAndGLBLoader {
     normals = null,
     uvs = null,
     tangents = null,
+    uv1 = null,
+    uvBake = null,
+    color0 = null,
+    color1 = null,
     indices = null,
     joints = null,
     weights = null,
@@ -57,6 +61,10 @@ export class MeshAndGLBLoader {
           normals,
           uvs,
           tangents,
+          uv1,
+          uvBake,
+          color0,
+          color1,
           indices,
           joints,
           weights,
@@ -67,6 +75,7 @@ export class MeshAndGLBLoader {
     let totalVertexCount = 0;
     let totalIndexCount = 0;
     let isSkinned = false;
+    let hasExtAttrs = false;
     let useU32Index = false;
 
     for (let p = 0; p < primList.length; p++) {
@@ -75,6 +84,7 @@ export class MeshAndGLBLoader {
       totalVertexCount += vc;
       totalIndexCount += pr.indices.length;
       if (pr.joints && pr.weights) isSkinned = true;
+      if (pr.uv1 || pr.uvBake || pr.color0 || pr.color1) hasExtAttrs = true;
       if (vc > 65535 || pr.indices instanceof Uint32Array) {
         useU32Index = true;
       }
@@ -82,6 +92,9 @@ export class MeshAndGLBLoader {
 
     const interleaved = new Float32Array(totalVertexCount * strideFloats);
     const skinInterleaved = isSkinned ? new Uint16Array(totalVertexCount * 8) : null;
+    const extBufferData = hasExtAttrs ? new ArrayBuffer(totalVertexCount * 24) : null;
+    const extF32 = extBufferData ? new Float32Array(extBufferData) : null;
+    const extU8 = extBufferData ? new Uint8Array(extBufferData) : null;
     const indexArray = useU32Index ? new Uint32Array(totalIndexCount) : new Uint16Array(totalIndexCount);
 
     let maxJoint = 0;
@@ -193,6 +206,45 @@ export class MeshAndGLBLoader {
         }
       }
 
+      if (extF32 && extU8) {
+        const prUv1 = pr.uv1;
+        const prUvBake = pr.uvBake;
+        const prColor0 = pr.color0;
+        const prColor1 = pr.color1;
+        for (let i = 0; i < vc; i++) {
+          const fDst = (vertexCursor + i) * 6;
+          const bDst = (vertexCursor + i) * 24;
+          if (prUv1) {
+            extF32[fDst + 0] = prUv1[i * 2 + 0];
+            extF32[fDst + 1] = prUv1[i * 2 + 1];
+          } else if (uv) {
+            extF32[fDst + 0] = uv[i * 2 + 0];
+            extF32[fDst + 1] = uv[i * 2 + 1];
+          }
+          if (prUvBake) {
+            extF32[fDst + 2] = prUvBake[i * 2 + 0];
+            extF32[fDst + 3] = prUvBake[i * 2 + 1];
+          }
+          if (prColor0) {
+            extU8[bDst + 16] = Math.round(Math.max(0, Math.min(1, prColor0[i * 4 + 0])) * 255);
+            extU8[bDst + 17] = Math.round(Math.max(0, Math.min(1, prColor0[i * 4 + 1])) * 255);
+            extU8[bDst + 18] = Math.round(Math.max(0, Math.min(1, prColor0[i * 4 + 2])) * 255);
+            extU8[bDst + 19] = Math.round(Math.max(0, Math.min(1, prColor0[i * 4 + 3])) * 255);
+          } else {
+            extU8[bDst + 16] = 255;
+            extU8[bDst + 17] = 255;
+            extU8[bDst + 18] = 255;
+            extU8[bDst + 19] = 255;
+          }
+          if (prColor1) {
+            extU8[bDst + 20] = Math.round(Math.max(0, Math.min(1, prColor1[i * 4 + 0])) * 255);
+            extU8[bDst + 21] = Math.round(Math.max(0, Math.min(1, prColor1[i * 4 + 1])) * 255);
+            extU8[bDst + 22] = Math.round(Math.max(0, Math.min(1, prColor1[i * 4 + 2])) * 255);
+            extU8[bDst + 23] = Math.round(Math.max(0, Math.min(1, prColor1[i * 4 + 3])) * 255);
+          }
+        }
+      }
+
       for (let i = 0; i < ic; i++) {
         indexArray[indexCursor + i] = idxArr[i];
       }
@@ -252,13 +304,29 @@ export class MeshAndGLBLoader {
       device.queue.writeBuffer(skinVertexBuffer, 0, skinInterleaved);
     }
 
+    let extVertexBuffer = null;
+    if (extBufferData) {
+      extVertexBuffer = device.createBuffer({
+        label: `${label}_ExtVB`,
+        size: extBufferData.byteLength,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(extVertexBuffer, 0, extBufferData);
+    }
+
     const alignedIndexBytes = Math.ceil(indexArray.byteLength / 4) * 4;
     const indexBuffer = device.createBuffer({
       label: `${label}_IB`,
       size: alignedIndexBytes,
       usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
     });
-    device.queue.writeBuffer(indexBuffer, 0, indexArray);
+    if (alignedIndexBytes === indexArray.byteLength) {
+      device.queue.writeBuffer(indexBuffer, 0, indexArray);
+    } else {
+      const padded = new Uint8Array(alignedIndexBytes);
+      padded.set(new Uint8Array(indexArray.buffer, indexArray.byteOffset, indexArray.byteLength));
+      device.queue.writeBuffer(indexBuffer, 0, padded);
+    }
 
     const resolvedSubMeshes = Array.isArray(subMeshes) && subMeshes.length > 0
       ? subMeshes.map((s, idx) => ({
@@ -281,6 +349,8 @@ export class MeshAndGLBLoader {
       label,
       vertexBuffer,
       skinVertexBuffer,
+      extVertexBuffer,
+      hasExtAttrs,
       indexBuffer,
       indexFormat: useU32Index ? 'uint32' : 'uint16',
       indexCount: indexArray.length,
@@ -355,6 +425,7 @@ export class MeshAndGLBLoader {
       rm._freeMeshIds.push(mesh.meshId);
       if (mesh.vertexBuffer) rm._pendingDestroyResources.push(mesh.vertexBuffer);
       if (mesh.skinVertexBuffer) rm._pendingDestroyResources.push(mesh.skinVertexBuffer);
+      if (mesh.extVertexBuffer) rm._pendingDestroyResources.push(mesh.extVertexBuffer);
       if (mesh.indexBuffer) rm._pendingDestroyResources.push(mesh.indexBuffer);
     }
   }
@@ -455,25 +526,9 @@ export class MeshAndGLBLoader {
       return tex;
     };
 
-    // Start external requests together so the HTTP provider can batch small material files.
-    const externalMaterials = await Promise.all(parsed.materials.map(async m => {
-      const name = m.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-      const file = `${glbDir}/materials/${name}.material.json`;
-      if (!decodeTextures) return null;
-      try {
-        return await rm.loadMaterial(file, { persistent, awaitTextures: false });
-      } catch (err) {
-        if (err.code === 'ENOENT' && err.path === normalizeLogicalPath(file)) return null;
-        throw err;
-      }
-    }));
     const materials = [];
     for (let i = 0; i < parsed.materials.length; i++) {
       const m = parsed.materials[i];
-      if (externalMaterials[i]) {
-        materials.push(externalMaterials[i]);
-        continue;
-      }
       const [albedoTex, normalTex, mrTex, emissiveTex] = await Promise.all([
         decodeEmbeddedImage(m.textureIndices.albedo, 'srgb'),
         decodeEmbeddedImage(m.textureIndices.normal, 'linear'),

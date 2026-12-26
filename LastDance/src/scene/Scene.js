@@ -13,7 +13,7 @@ import { GPUParticleSystem } from './GPUParticleSystem.js';
 import { GPUAnimationSystem } from './GPUAnimationSystem.js';
 import { PhysicsDebugDraw } from './PhysicsDebugDraw.js';
 import { SkinMesh } from './SkinMesh.js';
-import { SceneUniformSchema, SceneNodeSchema, NodePatchSchema } from '../rhi/StructSchema.js';
+import { SceneUniformSchema, SceneNodeSchema, NodePatchSchema, BakeEnvUniformSchema } from '../rhi/StructSchema.js';
 import { getSharedLayouts } from '../rhi/SharedLayouts.js';
 import { PagedSlabAllocator } from '../rhi/PagedSlabAllocator.js';
 import {
@@ -157,6 +157,30 @@ export class Scene {
     this.pointLights = [];
 
     this.sceneUniformStaging = SceneUniformSchema.createArray(1);
+    this.bakeEnv = {
+      skyShL0: [0.35, 0.45, 0.65],
+      bakeLightScale: 1.0,
+      skyShL1x: [0.0, 0.0, 0.0],
+      envScale: 1.0,
+      skyShL1y: [0.15, 0.2, 0.3],
+      dirBounceScale: 1.0,
+      skyShL1z: [0.0, 0.0, 0.0],
+      skyBounceScale: 1.0,
+      sunColor: [1.0, 0.96, 0.88],
+      bakeAoRate: 1.0,
+      ambientFallback: [0.22, 0.26, 0.34],
+      bakeGiRate: 1.0,
+    };
+    this.bakeEnvStaging = BakeEnvUniformSchema.createArray(1);
+    this.bakeEnvBuffer = null;
+    this.bakeEnvDirty = true;
+    this.instanceBakeSTBuffer = null;
+    this.instanceBakeSTCount = 0;
+    this.bakeTiles = new Map();
+    this.terrainTextureArrays = { alb: null, cmb: null };
+    this._bakeStreamObservers = new Set();
+    this.bakeGroupVersion = 0;
+
     this.particles = new GPUParticleSystem(gpu, this);
     this.animations = new GPUAnimationSystem(gpu, this);
     this.physicsDebugDraw = new PhysicsDebugDraw(gpu, this);
@@ -343,8 +367,9 @@ export class Scene {
     this.bindGroupVersion++;
   }
 
-  getOrCreateBucket(meshId, materialId, subMeshIndex = 0) {
-    const key = `${meshId}:${subMeshIndex}:${materialId}`;
+  getOrCreateBucket(meshId, materialId, subMeshIndex = 0, bakeTileId = 0) {
+    const tileId = bakeTileId | 0;
+    const key = `${meshId}:${subMeshIndex}:${materialId}:${tileId}`;
     let bucketId = this.bucketLookup.get(key);
     if (bucketId !== undefined) return bucketId;
 
@@ -354,6 +379,7 @@ export class Scene {
       meshId,
       subMeshIndex,
       materialId,
+      bakeTileId: tileId,
       refCount: 0,
     });
     this.bucketLookup.set(key, bucketId);
@@ -365,7 +391,8 @@ export class Scene {
    * 为多 SubMesh 模型分配一段连续的 DrawBucket 区间，使单 SceneNode 经一次整体视锥裁剪后
    * 可在 GPU 端直接向 [bucketStart .. bucketStart + subMeshCount - 1] 批量发射可见实例。
    */
-  getOrCreateBucketGroup(mesh, materials) {
+  getOrCreateBucketGroup(mesh, materials, bakeTileId = 0) {
+    const tileId = bakeTileId | 0;
     const subMeshes = mesh.subMeshes;
     const subCount = Array.isArray(subMeshes) && subMeshes.length > 0 ? subMeshes.length : 1;
     const matList = Array.isArray(materials) ? materials : [materials];
@@ -373,7 +400,7 @@ export class Scene {
     if (subCount === 1) {
       const mat0 = matList[0];
       return {
-        bucketId: this.getOrCreateBucket(mesh.meshId, mat0.materialId, 0),
+        bucketId: this.getOrCreateBucket(mesh.meshId, mat0.materialId, 0, tileId),
         bucketCount: 1,
       };
     }
@@ -383,7 +410,7 @@ export class Scene {
       const m = matList[s] || matList[0];
       matIds[s] = m.materialId;
     }
-    const groupKey = `${mesh.meshId}|${matIds.join(',')}`;
+    const groupKey = `${mesh.meshId}|${matIds.join(',')}|${tileId}`;
     const cached = this.bucketGroupLookup.get(groupKey);
     if (cached) return cached;
 
@@ -394,6 +421,7 @@ export class Scene {
         meshId: mesh.meshId,
         subMeshIndex: s,
         materialId: matIds[s],
+        bakeTileId: tileId,
         refCount: 0,
       });
     }
@@ -430,6 +458,7 @@ export class Scene {
     mesh,
     material = null,
     materials = null,
+    bakeTileId = 0,
     parentId = INVALID_ID,
     pos = [0, 0, 0],
     rot = [0, 0, 0, 1],
@@ -445,7 +474,7 @@ export class Scene {
     if (!resolvedMaterials || resolvedMaterials.length === 0 || !resolvedMaterials[0]) {
       throw new Error(`[Scene.createMeshNode] Missing material/materials for mesh "${mesh?.label || mesh?.meshId}"`);
     }
-    const { bucketId, bucketCount } = this.getOrCreateBucketGroup(mesh, resolvedMaterials);
+    const { bucketId, bucketCount } = this.getOrCreateBucketGroup(mesh, resolvedMaterials, bakeTileId);
     return this.createNode({
       parentId,
       pos,
@@ -463,6 +492,157 @@ export class Scene {
       custom0,
       custom1,
     });
+  }
+
+  setBakeEnv(patch = {}) {
+    Object.assign(this.bakeEnv, patch);
+    this.bakeEnvDirty = true;
+  }
+
+  /**
+   * 一次性上传每实例 bakeST 表（array<vec4f>，每项 scale.xy, offset.xy），
+   * 由 SceneNode.custom0 索引，加载时写一次、每帧 0 提交。
+   * @param {Float32Array | number[]} data
+   */
+  setInstanceBakeSTTable(data) {
+    const f32 = data instanceof Float32Array ? data : new Float32Array(data);
+    const count = Math.max(1, f32.length >>> 2);
+    const payload = f32.length >= 4 ? f32 : new Float32Array([1, 1, 0, 0]);
+    const { device } = this.gpu;
+    const prev = this.instanceBakeSTBuffer;
+    const byteSize = Math.max(16, count * 16);
+    this.instanceBakeSTBuffer = device.createBuffer({
+      label: `${this.name}_InstanceBakeST`,
+      size: byteSize,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(this.instanceBakeSTBuffer, 0, payload.buffer, payload.byteOffset, count * 16);
+    this.instanceBakeSTCount = count;
+    if (prev) {
+      if (this.resources?._pendingDestroyResources) {
+        this.resources._pendingDestroyResources.push(prev);
+      } else {
+        prev.destroy?.();
+      }
+    }
+    for (const tile of this.bakeTiles.values()) tile.dirty = true;
+    this.bakeGroupVersion++;
+  }
+
+  _subscribeBakeTexture(tex, observer) {
+    if (tex?.stream?.users) {
+      tex.stream.users.add(observer);
+      this._bakeStreamObservers.add({ stream: tex.stream, observer });
+    }
+  }
+
+  setBakeTile(bakeTileId, { aoShadowTex = null, shUf3Tex = null, shUn3Tex = null } = {}) {
+    const id = bakeTileId | 0;
+    const tile = {
+      bakeTileId: id,
+      aoShadowTex,
+      shUf3Tex,
+      shUn3Tex,
+      bindGroup: null,
+      dirty: true,
+    };
+    const observer = {
+      onTextureUpdated: () => {
+        tile.dirty = true;
+        this.bakeGroupVersion++;
+      },
+      getStreamingDistance: () => 0,
+    };
+    this._subscribeBakeTexture(aoShadowTex, observer);
+    this._subscribeBakeTexture(shUf3Tex, observer);
+    this._subscribeBakeTexture(shUn3Tex, observer);
+    this.bakeTiles.set(id, tile);
+    this.bakeGroupVersion++;
+    return tile;
+  }
+
+  setTerrainTextureArrays({ alb = null, cmb = null } = {}) {
+    this.terrainTextureArrays = { alb, cmb };
+    const observer = {
+      onTextureUpdated: () => {
+        for (const tile of this.bakeTiles.values()) tile.dirty = true;
+        this.bakeGroupVersion++;
+      },
+      getStreamingDistance: () => 0,
+    };
+    this._subscribeBakeTexture(alb, observer);
+    this._subscribeBakeTexture(cmb, observer);
+    if (!this.bakeTiles.has(0)) {
+      this.setBakeTile(0, {});
+    } else {
+      for (const tile of this.bakeTiles.values()) tile.dirty = true;
+    }
+    this.bakeGroupVersion++;
+  }
+
+  syncBakeResources(renderer) {
+    const hasCustomBake = this.bakeTiles.size > 0 || this.instanceBakeSTBuffer !== null ||
+      this.terrainTextureArrays.alb !== null || this.terrainTextureArrays.cmb !== null;
+    if (!hasCustomBake) return;
+
+    const { device } = this.gpu;
+    if (!this.bakeEnvBuffer) {
+      this.bakeEnvBuffer = device.createBuffer({
+        label: `${this.name}_BakeEnvUniform`,
+        size: BakeEnvUniformSchema.byteSize,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      this.bakeEnvDirty = true;
+    }
+
+    if (this.bakeEnvDirty) {
+      const { f32, buffer } = this.bakeEnvStaging;
+      const o = BakeEnvUniformSchema.f32Offsets;
+      const e = this.bakeEnv;
+      f32.set(e.skyShL0, o.skyShL0);
+      f32[o.bakeLightScale] = e.bakeLightScale;
+      f32.set(e.skyShL1x, o.skyShL1x);
+      f32[o.envScale] = e.envScale;
+      f32.set(e.skyShL1y, o.skyShL1y);
+      f32[o.dirBounceScale] = e.dirBounceScale;
+      f32.set(e.skyShL1z, o.skyShL1z);
+      f32[o.skyBounceScale] = e.skyBounceScale;
+      f32.set(e.sunColor, o.sunColor);
+      f32[o.bakeAoRate] = e.bakeAoRate;
+      f32.set(e.ambientFallback, o.ambientFallback);
+      f32[o.bakeGiRate] = e.bakeGiRate;
+      device.queue.writeBuffer(this.bakeEnvBuffer, 0, buffer);
+      this.bakeEnvDirty = false;
+    }
+
+    const dt = renderer.resources.defaultTextures;
+    const stBuf = this.instanceBakeSTBuffer || renderer.defaultInstanceBakeSTBuffer;
+    const albView = this.terrainTextureArrays.alb?.view || dt.whiteArray1.view;
+    const cmbView = this.terrainTextureArrays.cmb?.view || dt.flatNormalArray1.view;
+
+    for (const tile of this.bakeTiles.values()) {
+      if (!tile.dirty && tile.bindGroup) continue;
+      tile.bindGroup = device.createBindGroup({
+        label: `${this.name}_BakeGroup3_Tile${tile.bakeTileId}`,
+        layout: renderer.layouts.sceneBakeGroup3Layout,
+        entries: [
+          { binding: 0, resource: { buffer: this.bakeEnvBuffer } },
+          { binding: 1, resource: { buffer: stBuf } },
+          { binding: 2, resource: tile.aoShadowTex?.view || dt.linearWhite.view },
+          { binding: 3, resource: tile.shUf3Tex?.view || dt.blackArray3.view },
+          { binding: 4, resource: tile.shUn3Tex?.view || dt.neutralDirArray3.view },
+          { binding: 5, resource: renderer.bakeSampler },
+          { binding: 6, resource: albView },
+          { binding: 7, resource: cmbView },
+        ],
+      });
+      tile.dirty = false;
+    }
+  }
+
+  getBakeGroup3(bakeTileId, renderer) {
+    const tile = this.bakeTiles.get(bakeTileId | 0) || this.bakeTiles.get(0);
+    return tile?.bindGroup || renderer.defaultBakeGroup3;
   }
 
   createSkinMesh(options) {
