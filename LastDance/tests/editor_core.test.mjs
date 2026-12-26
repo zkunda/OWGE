@@ -243,11 +243,34 @@ function createMockElement(tagName) {
     tagName: tagName.toUpperCase(),
     style: {},
     dataset: {},
+    attrs: {},
     children: [],
     parentElement: null,
     textContent: '',
     clientHeight: 260,
     scrollTop: 0,
+    get innerHTML() {
+      return '';
+    },
+    set innerHTML(_val) {
+      for (const c of this.children) c.parentElement = null;
+      this.children.length = 0;
+    },
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+      this[k] = v;
+    },
+    getAttribute(k) {
+      return this.attrs[k] ?? null;
+    },
+    contains(node) {
+      let cur = node;
+      while (cur) {
+        if (cur === el) return true;
+        cur = cur.parentElement;
+      }
+      return false;
+    },
     get firstChild() {
       return this.children[0] || null;
     },
@@ -754,4 +777,273 @@ test('EditorLogFile appends on same date, rotates archives, and recovers after f
   await fs.unlink(log2.directory);
   await log2.append([{ message: 'recovered' }]);
   assert.match(await fs.readFile(log2.file, 'utf8'), /recovered/);
+});
+
+test('VirtualList.setItems preserveAnchor keeps viewport pixel-locked on upstream insert/delete', () => {
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => createMockElement(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: text }),
+  };
+
+  try {
+    const vlist = new VirtualList({
+      rowHeight: 20,
+      overscan: 2,
+      getKey: (item) => item.id,
+      renderRow: (rowEl, item) => { rowEl.textContent = item.name; },
+    });
+    vlist.el.clientHeight = 100;
+
+    const makeItems = (start, end) =>
+      Array.from({ length: end - start }, (_, i) => ({ id: `id_${start + i}`, name: `Obj ${start + i}` }));
+
+    // 0..99, scroll to item 30 + 7px sub-offset (scrollTop = 607)
+    vlist.setItems(makeItems(0, 100));
+    vlist.el.scrollTop = 30 * 20 + 7;
+    vlist.render();
+
+    // Insert 4 items before item 30 -> scrollTop shifts down by +80px so id_30 stays at exact same pixel
+    const withInserted = [
+      { id: 'new_0', name: 'New 0' },
+      { id: 'new_1', name: 'New 1' },
+      { id: 'new_2', name: 'New 2' },
+      { id: 'new_3', name: 'New 3' },
+      ...makeItems(0, 100),
+    ];
+    vlist.setItems(withInserted, { preserveAnchor: true });
+    assert.equal(vlist.el.scrollTop, 34 * 20 + 7);
+
+    // Delete 5 items above id_30 -> scrollTop shifts up by -100px
+    const withDeleted = withInserted.slice(5);
+    vlist.setItems(withDeleted, { preserveAnchor: true });
+    assert.equal(vlist.el.scrollTop, 29 * 20 + 7);
+
+    // Delete the exact top visible row (id_30) -> anchors to surviving neighbor id_31 without jump
+    const withoutTopRow = withDeleted.filter((it) => it.id !== 'id_30');
+    vlist.setItems(withoutTopRow, { preserveAnchor: true });
+    assert.equal(vlist.el.scrollTop, 28 * 20 + 7);
+
+    vlist.dispose();
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test('SceneWorkspace time-slices dynamic updates at 50/frame, freezes during edit, and protects Inspector & ResourceEditor', async () => {
+  const { SceneWorkspace } = await import('../Editor/Scene/SceneWorkspace.js');
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const mockWin = createMockEventTarget();
+  globalThis.window = mockWin;
+  globalThis.document = {
+    createElement: (tag) => createMockElement(tag),
+    createTextNode: (text) => ({ nodeType: 3, textContent: text }),
+  };
+
+  try {
+    const destroyedNodes = [];
+    const visibilityCalls = [];
+    const allocator = new LevelPageAllocator(8);
+    const localPos = new Float32Array(512 * 3);
+    const localScale = new Float32Array(512 * 3).fill(1);
+    const fakeScene = {
+      allocator,
+      localPos,
+      localScale,
+      destroyNode(id) {
+        destroyedNodes.push(id);
+        if (allocator.active[id]) allocator.freeSubtree(id);
+      },
+      setNodeVisible(id, visible) {
+        visibilityCalls.push({ id, visible });
+      },
+      dispose() {},
+    };
+
+    const leftPanelEl = createMockElement('div');
+    const rightPanelEl = createMockElement('div');
+    const statusLog = [];
+    const fakeApp = {
+      dom: { leftPanelEl, rightPanelEl },
+      activeResourceEditor: null,
+      setStatus: (msg) => statusLog.push(msg),
+    };
+
+    const ws = new SceneWorkspace(fakeApp);
+    ws.scene = fakeScene;
+    assert.equal(ws.hierarchyBatchSize, 50);
+
+    // 初始注册 3 个对象并选中 obj_2
+    const initEntries = [1, 2, 3].map((n) => ({
+      id: `obj_${n}`,
+      name: `Init_${n}`,
+      type: 'box',
+      nodeId: allocator.allocNode(INVALID_ID),
+      eulerDeg: [0, 0, 0],
+    }));
+    ws.registerObjects(initEntries, { selectLast: false, immediate: true });
+    ws.selectObject('obj_2');
+
+    let inspectorRenders = 0;
+    const origRenderInspector = ws._renderInspectorNow.bind(ws);
+    ws._renderInspectorNow = () => {
+      inspectorRenders++;
+      origRenderInspector();
+    };
+
+    // 1. 强编辑锁（方案 B）：冻结期间突发新增 120 个对象，其中 10 个还没上屏就被删除（O(1) 抵消），再删 1 个已上屏的非选中对象 obj_1
+    ws.beginHierarchyFreeze('inspector-edit');
+    for (let i = 0; i < 120; i++) {
+      ws.registerObject({
+        id: `dyn_${i}`,
+        name: `ChunkObj_${i}`,
+        type: 'box',
+        nodeId: allocator.allocNode(INVALID_ID),
+        eulerDeg: [0, 0, 0],
+      }, { select: false, immediate: false });
+    }
+    const cancelledIds = Array.from({ length: 10 }, (_, i) => `dyn_${i}`);
+    ws.deleteObjects([...cancelledIds, 'obj_1'], { dynamic: true });
+
+    // 冻结期间：update() 不会消费队列，Hierarchy 快照保持 3 条，Inspector 0 次重绘，角标显示 +110 / -1
+    ws.update(1 / 60);
+    assert.equal(ws.objects.length, 112);
+    assert.equal(ws.selectedId, 'obj_2');
+    assert.equal(inspectorRenders, 0);
+    assert.equal(ws._hierarchyView.vlist.items.length, 3);
+    assert.deepEqual(ws.getPendingHierarchyDelta(), { added: 110, removed: 1, total: 111 });
+    assert.equal(ws._hierarchyView.pendingBanner.classList.contains('ed-hidden'), false);
+
+    // 2. 释放编辑锁：先推进 1 帧步长（固定 50 条预算：扫描删除 obj_1 + 消费剩余新增预算），不卡顿、不重建 Inspector
+    ws.endHierarchyFreeze('inspector-edit');
+    assert.equal(inspectorRenders, 0);
+    assert.ok(ws._hierarchyView.vlist.items.length > 3 && ws._hierarchyView.vlist.items.length <= 53);
+    assert.ok(ws._hierarchyView.hasPendingWork());
+
+    // 3. 分帧追平期间：用户主动新增 1 个对象（immediate: true）直接插队立即可见
+    ws.registerObject({
+      id: 'user_box',
+      name: 'UserBox',
+      type: 'box',
+      nodeId: allocator.allocNode(INVALID_ID),
+      eulerDeg: [0, 0, 0],
+    }, { select: false, immediate: true });
+    assert.ok(ws._hierarchyView.vlist.items.some((it) => it.id === 'user_box'));
+
+    // 4. 逐帧调用 update()，每帧最多推进 50 条直到全部追平，被抵消的 dyn_0..9 绝不出现
+    let frames = 0;
+    while (ws._hierarchyView.hasPendingWork() && frames < 10) {
+      const beforeLen = ws._hierarchyView.vlist.items.length;
+      ws.update(1 / 60);
+      const delta = ws._hierarchyView.vlist.items.length - beforeLen;
+      assert.ok(delta <= 50, `expected <= 50 items per frame, got ${delta}`);
+      frames++;
+    }
+    assert.equal(ws._hierarchyView.hasPendingWork(), false);
+    assert.equal(ws._hierarchyView.vlist.items.length, 113);
+    assert.equal(ws._hierarchyView.pendingBanner.classList.contains('ed-hidden'), true);
+    assert.equal(ws._hierarchyView.vlist.items.some((it) => it.id === 'dyn_0'), false);
+    assert.equal(ws._hierarchyView.vlist.items.some((it) => it.id === 'obj_1'), false);
+    assert.equal(inspectorRenders, 0);
+    assert.equal(ws.selectedId, 'obj_2');
+
+    // 5. 冻结期间动态删除当前选中对象 obj_2 -> 清空选区并立即刷新 Inspector（防止编辑已销毁节点）
+    ws.beginHierarchyFreeze('hierarchy-hover');
+    ws.deleteObjects(['obj_2'], { dynamic: true });
+    assert.equal(ws.selectedId, null);
+    assert.equal(inspectorRenders, 1);
+    ws.flushPendingPanelRefresh({ force: true, ignoreFreeze: true });
+    assert.equal(ws._hierarchyView.vlist.items.some((it) => it.id === 'obj_2'), false);
+    ws.endHierarchyFreeze('hierarchy-hover');
+
+    // 6. ResourceEditor 原地编辑目标对象被动态删除 -> 解绑 targetNodeId，允许继续保存，exit 不误操作旧节点
+    const targetObj = ws.objectMap.get('obj_3');
+    const targetNodeId = targetObj.nodeId;
+    const resEd = new ResourceEditor(fakeApp, { id: 'test', title: 'Test' });
+    await resEd.enter({ scene: fakeScene, targetObject: targetObj, anchorTransform: { pos: [0, 0, 0], rot: [0, 0, 0, 1], scale: [1, 1, 1] } });
+    fakeApp.activeResourceEditor = resEd;
+    visibilityCalls.length = 0;
+
+    ws.deleteObjects(['obj_3'], { dynamic: true });
+    assert.equal(resEd.targetNodeId, INVALID_ID);
+    assert.equal(resEd.targetObject, null);
+    assert.ok(destroyedNodes.includes(targetNodeId));
+    assert.ok(statusLog.some((m) => m.includes('in-place edits can still be saved')));
+
+    await resEd.exit();
+    assert.equal(visibilityCalls.length, 0, 'ResourceEditor.exit must not touch destroyed targetNodeId');
+
+    ws.dispose();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});
+
+test('EditorApp status bar displays VRAM and VFS IO traffic telemetry with warning tones', async () => {
+  const { VirtualFileSystem, MemoryFileSystem } = await import('../src/resource/VirtualFileSystem.js');
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => {
+      const node = createMockElement(tag);
+      node.append = (...items) => { for (const it of items) node.appendChild(it); };
+      return node;
+    },
+    createTextNode: (text) => ({ nodeType: 3, textContent: text }),
+  };
+
+  try {
+    const vfs = new VirtualFileSystem();
+    const mem = new MemoryFileSystem('io-test');
+    mem.setFile('/a.bin', new Uint8Array(1024 * 1024));
+    vfs.mount('/', mem);
+
+    const statusEl = createMockElement('div');
+    statusEl.append = (...items) => { for (const it of items) statusEl.appendChild(it); };
+    const app = new EditorApp({ statusEl });
+    app.currentFps = 60;
+    app.resources = {
+      gpuTextureBytes: 100 * 1024 * 1024,
+      streaming: { maxResidentBytes: 256 * 1024 * 1024 },
+      meshes: [{ vertexBuffer: { size: 4 * 1024 * 1024 }, indexBuffer: { size: 2 * 1024 * 1024 } }],
+      vfs,
+    };
+    app.sceneWorkspace = {
+      scene: { terrain: { getGpuMemoryBytes: () => 50 * 1024 * 1024 } },
+    };
+
+    // Baseline sample (0 IO delta)
+    const t0 = app._collectResourceTelemetry(0.5);
+    assert.equal(t0.vramBytes, 156 * 1024 * 1024);
+    assert.equal(t0.ioBytesPerSec, 0);
+
+    // Trigger 30 MB of reads over a 0.5s window -> 60 MB/s (hot tone)
+    for (let i = 0; i < 30; i++) {
+      await vfs.readAll('/a.bin');
+    }
+    assert.equal(vfs.ioStats.readRequests, 30);
+    assert.equal(vfs.ioStats.readBytes, 30 * 1024 * 1024);
+    assert.equal(vfs.ioStats.inFlight, 0);
+
+    const t1 = app._collectResourceTelemetry(0.5);
+    app._perfSummary = {
+      cpuTotal: 3.5,
+      cpuUpdate: 1.5,
+      cpuRender: 2.0,
+      gpuSupported: false,
+      gpuSpan: null,
+      gpuModules: [],
+      ...t1,
+    };
+    app._renderStatus();
+
+    assert.equal(app._statusNodes.vramEl.textContent, 'VRAM 156.0 MB');
+    assert.match(app._statusNodes.vramEl.title, /Textures: 100\.0 MB \| Terrain: 50\.0 MB \| Meshes: 6\.0 MB/);
+    assert.equal(app._statusNodes.ioEl.textContent, 'IO 60.0 MB/s (60/s)');
+    assert.equal(app._statusNodes.ioEl.classList.contains('ed-perf-hot'), true);
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });

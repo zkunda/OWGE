@@ -37,6 +37,7 @@ class TerrainChunkPool {
     this.layersPerSlot = layersPerSlot;
     this.bytesPerRow = bytesPerRow;
     this.rowsPerImage = rowsPerImage;
+    this.byteSize = capacity * layersPerSlot * bytesPerRow * rowsPerImage;
 
     this.texture = device.createTexture({
       label,
@@ -59,6 +60,19 @@ class TerrainChunkPool {
     }));
     /** @type {Map<string, number>} */
     this.keyToSlot = new Map();
+  }
+
+  /**
+   * 检查池中是否存在空槽或超过冷却期（非近 2 帧活跃使用）的可淘汰槽位，避免活跃叶节点互踢抖动
+   * @param {number} frameId
+   */
+  hasColdSlot(frameId) {
+    for (let i = 0; i < this.capacity; i++) {
+      const s = this.slots[i];
+      if (s.key === null) return true;
+      if (!s.pinned && s.lastUsedFrame < frameId - 2) return true;
+    }
+    return false;
   }
 
   getSlot(key, frameId) {
@@ -103,7 +117,7 @@ class TerrainChunkPool {
             oldestIdx = i;
           }
         }
-        if (oldestIdx < 0) return -1;
+        if (oldestIdx < 0 || oldestFrame >= frameId - 2) return -1;
         const oldKey = this.slots[oldestIdx].key;
         if (oldKey !== null) this.keyToSlot.delete(oldKey);
         slotIdx = oldestIdx;
@@ -122,6 +136,15 @@ class TerrainChunkPool {
       [this.width, this.height, this.layersPerSlot]
     );
     return slotIdx;
+  }
+
+  getGpuMemoryBytes() {
+    return (
+      (this.heightPool?.byteSize || 0) +
+      (this.materialPool?.byteSize || 0) +
+      (this.aoPool?.byteSize || 0) +
+      (this.giPool?.byteSize || 0)
+    );
   }
 
   dispose() {
@@ -210,8 +233,10 @@ export class TerrainSystem {
     this._frustumPlanes = new Float32Array(24);
     /** @type {Set<string>} */
     this._inFlight = new Set();
-    /** @type {Array<{ pool: TerrainChunkPool, key: string, pixelData: Uint8Array, pinned: boolean }>} */
+    /** @type {Array<{ pool: TerrainChunkPool, key: string, tag: string, pixelData: Uint8Array, pinned: boolean }>} */
     this._pendingUploads = [];
+    /** @type {Set<string>} */
+    this._pendingUploadTags = new Set();
     /** @type {Array<{ pool: TerrainChunkPool, path: string, key: string, priority: number, pinned: boolean }>} */
     this._loadQueue = [];
     /** @type {Set<string>} */
@@ -376,13 +401,15 @@ export class TerrainSystem {
           rowsPerImage: 4,
         });
 
+    const maxArrayLayers = device.limits?.maxTextureArrayLayers || 256;
+    const giCapacity = Math.min(64, Math.max(2, Math.floor(maxArrayLayers / 6)));
     this.giPool = new TerrainChunkPool(device, hasBC
       ? {
           label: `Terrain_${this.meta.name}_GiPool`,
           width: texDim,
           height: texDim,
           format: 'bc6h-rgb-float',
-          capacity: 32,
+          capacity: giCapacity,
           layersPerSlot: 6,
           bytesPerRow: bcBlocksX * 16,
           rowsPerImage: bcBlocksY,
@@ -464,8 +491,9 @@ export class TerrainSystem {
 
   _enqueueLoad(pool, path, key, priority, pinned = false) {
     if (!path || pool.has(key)) return;
+    if (!pinned && !pool.hasColdSlot(this._frameId)) return;
     const tag = `${pool.label}:${key}`;
-    if (this._inFlight.has(tag) || this._queuedKeys.has(tag)) return;
+    if (this._inFlight.has(tag) || this._pendingUploadTags.has(tag) || this._queuedKeys.has(tag)) return;
     this._queuedKeys.add(tag);
     this._loadQueue.push({ pool, path, key, priority, pinned, tag });
   }
@@ -475,23 +503,37 @@ export class TerrainSystem {
     let uploads = 0;
     while (this._pendingUploads.length > 0 && uploads < this.maxUploadsPerFrame) {
       const item = this._pendingUploads.shift();
+      this._pendingUploadTags.delete(item.tag);
       item.pool.upload(item.key, item.pixelData, this._frameId, item.pinned);
       uploads++;
     }
 
-    // 2. 按优先级（越小越优先）发起新的异步读取
-    if (this._loadQueue.length > 0 && this._inFlight.size < this.maxConcurrentLoads) {
+    // 2. 按优先级（越小越优先）发起新的异步读取，带背压保护防止 _pendingUploads 积压
+    const maxPendingUploads = this.maxConcurrentLoads * 2;
+    if (
+      this._loadQueue.length > 0 &&
+      this._inFlight.size < this.maxConcurrentLoads &&
+      this._pendingUploads.length < maxPendingUploads
+    ) {
       this._loadQueue.sort((a, b) => a.priority - b.priority);
-      while (this._loadQueue.length > 0 && this._inFlight.size < this.maxConcurrentLoads) {
+      while (
+        this._loadQueue.length > 0 &&
+        this._inFlight.size < this.maxConcurrentLoads &&
+        this._pendingUploads.length < maxPendingUploads
+      ) {
         const req = this._loadQueue.shift();
         this._queuedKeys.delete(req.tag);
-        if (req.pool.has(req.key)) continue;
+        if (req.pool.has(req.key) || this._pendingUploadTags.has(req.tag)) continue;
+        if (!req.pinned && !req.pool.hasColdSlot(this._frameId)) continue;
         this._inFlight.add(req.tag);
         this._fetchKtx2Mip0(req.path)
           .then((pixelData) => {
+            if (req.pool.has(req.key) || this._pendingUploadTags.has(req.tag)) return;
+            this._pendingUploadTags.add(req.tag);
             this._pendingUploads.push({
               pool: req.pool,
               key: req.key,
+              tag: req.tag,
               pixelData,
               pinned: req.pinned,
             });
@@ -615,15 +657,15 @@ export class TerrainSystem {
       // 刷新当前活跃节点所引用槽位的 LRU 时间戳
       if (node.hghtSource) this.heightPool.getSlot(node.hghtSource.key, frameId);
       if (node.mateSource) this.materialPool.getSlot(node.mateSource.key, frameId);
-      if (this.enableBakeLighting && this.gpu.supportsBC) {
+      if (this.enableBakeLighting && this.gpu.supportsBC && inFrustum) {
         if (node.aoSource) {
           if (this.aoPool.getSlot(node.aoSource.key, frameId) < 0) {
-            this._enqueueLoad(this.aoPool, node.aoSource.path, node.aoSource.key, (inFrustum ? 0 : 10000) + dist);
+            this._enqueueLoad(this.aoPool, node.aoSource.path, node.aoSource.key, dist);
           }
         }
         if (node.giSource) {
           if (this.giPool.getSlot(node.giSource.key, frameId) < 0) {
-            this._enqueueLoad(this.giPool, node.giSource.path, node.giSource.key, (inFrustum ? 0 : 10000) + dist + 0.5);
+            this._enqueueLoad(this.giPool, node.giSource.path, node.giSource.key, dist + 0.5);
           }
         }
       }
@@ -733,7 +775,21 @@ export class TerrainSystem {
     }
   }
 
+  getGpuMemoryBytes() {
+    return (
+      (this.heightPool?.byteSize || 0) +
+      (this.materialPool?.byteSize || 0) +
+      (this.aoPool?.byteSize || 0) +
+      (this.giPool?.byteSize || 0)
+    );
+  }
+
   dispose() {
+    this._pendingUploads.length = 0;
+    this._pendingUploadTags.clear();
+    this._loadQueue.length = 0;
+    this._queuedKeys.clear();
+    this._inFlight.clear();
     this.heightPool?.dispose();
     this.materialPool?.dispose();
     this.aoPool?.dispose();

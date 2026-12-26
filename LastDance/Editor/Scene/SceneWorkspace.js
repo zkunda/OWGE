@@ -60,6 +60,16 @@ export class SceneWorkspace {
     this._idCounter = 1;
     this._qTmp = new Float32Array(4);
     this._hierarchyView = null;
+    this._objectsRevision = 0;
+    this._hierarchyDirty = false;
+    this._hierarchyScrollToSelected = false;
+    this._inspectorDirty = false;
+    this._inspectorRenderedSnapshot = null;
+    this._pendingAdded = 0;
+    this._pendingRemoved = 0;
+    /** @type {Set<string>} */
+    this._hierarchyFreezeReasons = new Set();
+    this.hierarchyBatchSize = 50;
     /** @type {MemoryFileSystem | null} */
     this._prefabMemFS = null;
     /** @type {Map<string, object>} vfsPath -> prefab JSON doc */
@@ -91,6 +101,12 @@ export class SceneWorkspace {
     this.objects.length = 0;
     this.objectMap.clear();
     this.selectedId = null;
+    this._objectsRevision++;
+    this._pendingAdded = 0;
+    this._pendingRemoved = 0;
+    this._hierarchyDirty = true;
+    this._inspectorDirty = true;
+    this._inspectorRenderedSnapshot = null;
 
     this.navMesh = null;
     this.navMeshStats = null;
@@ -292,7 +308,18 @@ export class SceneWorkspace {
     this.app.setStatus(doc.name || 'NetArena_30x20');
   }
 
-  addBox({ material = this.defaultMat, name = null, pos = [0, 0.5, 0], rot = [0, 0, 0, 1], scale = [1, 1, 1] } = {}) {
+  addBox({
+    material = this.defaultMat,
+    name = null,
+    pos = [0, 0.5, 0],
+    rot = [0, 0, 0, 1],
+    scale = [1, 1, 1],
+    dynamic = false,
+    select = !dynamic,
+    scrollIntoView = !dynamic,
+    immediate = !dynamic,
+    silent = false,
+  } = {}) {
     const id = `obj_${this._idCounter++}`;
     const nodeId = this.scene.createMeshNode({
       mesh: this.boxMesh,
@@ -322,16 +349,23 @@ export class SceneWorkspace {
         Math.round(Math.atan2(sinyCosp, cosyCosp) * r2d * 100) / 100,
       ],
     };
-    this.objects.push(entry);
-    this.objectMap.set(id, entry);
-    this.selectedId = id;
-    if (!silent) {
-      this.refreshPanels({ itemsChanged: true, scrollIntoView: true });
-    }
-    return entry;
+    return this.registerObject(entry, { select, scrollIntoView, immediate, silent });
   }
 
-  async spawnGLBFromVFS(logicalPath, { mesh = null, assets = null, pos = [0, 0, 0], scale = [1, 1, 1] } = {}) {
+  async spawnGLBFromVFS(
+    logicalPath,
+    {
+      mesh = null,
+      assets = null,
+      pos = [0, 0, 0],
+      scale = [1, 1, 1],
+      dynamic = false,
+      select = !dynamic,
+      scrollIntoView = !dynamic,
+      immediate = !dynamic,
+      silent = false,
+    } = {}
+  ) {
     const glbAsset = await this.app.resources.loadGLB(logicalPath, {
       persistent: true,
       lazyAnimations: true,
@@ -346,6 +380,11 @@ export class SceneWorkspace {
       rawBytes: null,
       bakeTileId: mesh?.bakeTileId ?? 0,
       bakeSTIndex: mesh?.bakeSTIndex ?? 0,
+      dynamic,
+      select,
+      scrollIntoView,
+      immediate,
+      silent,
     });
   }
 
@@ -415,7 +454,23 @@ export class SceneWorkspace {
     return obj;
   }
 
-  _spawnGLBAsset(glbAsset, { name, pos, scale, vfsPath, rawBytes, bakeTileId = 0, bakeSTIndex = 0 }) {
+  _spawnGLBAsset(
+    glbAsset,
+    {
+      name,
+      pos,
+      scale,
+      vfsPath,
+      rawBytes,
+      bakeTileId = 0,
+      bakeSTIndex = 0,
+      dynamic = false,
+      select = !dynamic,
+      scrollIntoView = !dynamic,
+      immediate = !dynamic,
+      silent = false,
+    }
+  ) {
     const id = `obj_${this._idCounter++}`;
     let nodeId = INVALID_ID;
     let animInst = null;
@@ -468,13 +523,78 @@ export class SceneWorkspace {
       rawBytes,
       eulerDeg: [0, 0, 0],
     };
+    return this.registerObject(entry, { select, scrollIntoView, immediate, silent });
+  }
+
+  /**
+   * 统一注册单个动态/用户创建的对象到 SceneWorkspace。
+   * 动态流式加载默认不抢占选区与滚动，并走节流合并刷新（冻结期间仅累积待刷新计数）。
+   */
+  registerObject(entry, { select = false, scrollIntoView = false, immediate = false, silent = false } = {}) {
+    if (!entry) return null;
+    if (!entry.id) entry.id = `obj_${this._idCounter++}`;
+    if (entry.nameLower == null && typeof entry.name === 'string') {
+      entry.nameLower = entry.name.toLowerCase();
+    }
     this.objects.push(entry);
-    this.objectMap.set(id, entry);
-    this.selectedId = id;
+    this.objectMap.set(entry.id, entry);
+    this._objectsRevision++;
+
+    let selectionChanged = false;
+    if (select && this.selectedId !== entry.id) {
+      this.selectedId = entry.id;
+      selectionChanged = true;
+    }
+
     if (!silent) {
-      this.refreshPanels({ itemsChanged: true, scrollIntoView: true });
+      this._notifyObjectsDelta({
+        added: [entry],
+        selectionChanged,
+        scrollIntoView,
+        immediate,
+      });
     }
     return entry;
+  }
+
+  /**
+   * 批量注册多个对象（如 HTTP 场景块流式加载），默认入队并按每帧 50 条分帧同步到 Hierarchy。
+   */
+  registerObjects(entries, { selectLast = false, scrollIntoView = false, immediate = false, silent = false } = {}) {
+    if (!Array.isArray(entries) || entries.length === 0) return [];
+    const added = [];
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry) continue;
+      if (!entry.id) entry.id = `obj_${this._idCounter++}`;
+      if (entry.nameLower == null && typeof entry.name === 'string') {
+        entry.nameLower = entry.name.toLowerCase();
+      }
+      this.objects.push(entry);
+      this.objectMap.set(entry.id, entry);
+      added.push(entry);
+    }
+    if (added.length === 0) return added;
+    this._objectsRevision++;
+
+    let selectionChanged = false;
+    if (selectLast) {
+      const lastId = added[added.length - 1].id;
+      if (this.selectedId !== lastId) {
+        this.selectedId = lastId;
+        selectionChanged = true;
+      }
+    }
+
+    if (!silent) {
+      this._notifyObjectsDelta({
+        added,
+        selectionChanged,
+        scrollIntoView,
+        immediate,
+      });
+    }
+    return added;
   }
 
   getSelectedObject() {
@@ -488,27 +608,81 @@ export class SceneWorkspace {
   }
 
   selectObject(id, { scrollIntoView = false } = {}) {
+    const changed = this.selectedId !== id;
     this.selectedId = id;
     if (this.app.activeResourceEditor) return;
     if (this._hierarchyView?.isMounted()) {
       this._hierarchyView.setSelectedId(id, { scrollIntoView });
-      renderSceneInspector(this.app.dom.rightPanelEl, this);
+      if (changed || this._needsInspectorRender()) {
+        this._renderInspectorNow();
+      }
     } else {
-      this.refreshPanels();
+      this.refreshPanels({ inspectorChanged: true, scrollIntoView });
     }
   }
 
-  deleteObject(id) {
-    const idx = this.objects.findIndex((o) => o.id === id);
-    if (idx === -1) return;
-    const obj = this.objects[idx];
-    this._disposeObjectRuntime(obj);
-    this.objects.splice(idx, 1);
-    this.objectMap.delete(id);
-    if (this.selectedId === id) {
-      this.selectedId = this.objects[Math.min(idx, this.objects.length - 1)]?.id || null;
+  /**
+   * O(N) 批量删除对象：
+   * - 删除其他对象时保持当前选区与 Inspector DOM 不变（不打断正在进行的输入）；
+   * - 动态删除当前选中对象时清空选区，避免用户误编辑邻近对象；用户主动删除则回退到邻近项；
+   * - 若被删对象正处于 ResourceEditor 编辑中，仅解绑原 targetNodeId 并提示，允许继续编辑保存。
+   */
+  deleteObjects(ids, { dynamic = false, immediate = !dynamic, silent = false } = {}) {
+    if (!ids) return 0;
+    const idSet = ids instanceof Set ? ids : new Set(ids);
+    if (idSet.size === 0) return 0;
+
+    let removedCount = 0;
+    let selectedDeletedIdx = -1;
+    const deletedIds = [];
+    const activeEd = this.app?.activeResourceEditor || null;
+    const remaining = [];
+
+    for (let i = 0; i < this.objects.length; i++) {
+      const obj = this.objects[i];
+      if (!idSet.has(obj.id)) {
+        remaining.push(obj);
+        continue;
+      }
+      if (this.selectedId === obj.id) {
+        selectedDeletedIdx = remaining.length;
+      }
+      if (activeEd && (activeEd.targetObject === obj || activeEd.targetObject?.id === obj.id)) {
+        activeEd.targetNodeId = INVALID_ID;
+        activeEd.targetObject = null;
+        this.app?.setStatus?.(`Target "${obj.name}" was removed from scene; in-place edits can still be saved.`);
+      }
+      this._disposeObjectRuntime(obj);
+      this.objectMap.delete(obj.id);
+      deletedIds.push(obj.id);
+      removedCount++;
     }
-    this.refreshPanels({ itemsChanged: true });
+
+    if (removedCount === 0) return 0;
+    this.objects = remaining;
+    this._objectsRevision++;
+
+    let selectionChanged = false;
+    if (selectedDeletedIdx !== -1) {
+      const nextId = dynamic
+        ? null
+        : (remaining[Math.min(selectedDeletedIdx, remaining.length - 1)]?.id || null);
+      this.selectedId = nextId;
+      selectionChanged = true;
+    }
+
+    if (!silent) {
+      this._notifyObjectsDelta({
+        removedIds: deletedIds,
+        selectionChanged,
+        immediate,
+      });
+    }
+    return removedCount;
+  }
+
+  deleteObject(id, opts = {}) {
+    return this.deleteObjects([id], opts) > 0;
   }
 
   _disposeObjectRuntime(obj) {
@@ -756,7 +930,22 @@ export class SceneWorkspace {
     this.refreshPanels();
   }
 
-  async spawnPrefab(logicalPath, { name = null, pos = [0, 0, 0], rot = [0, 0, 0, 1], scale = [1, 1, 1], overrides = {}, nodeDebugDraw = null, silent = false } = {}) {
+  async spawnPrefab(
+    logicalPath,
+    {
+      name = null,
+      pos = [0, 0, 0],
+      rot = [0, 0, 0, 1],
+      scale = [1, 1, 1],
+      overrides = {},
+      nodeDebugDraw = null,
+      dynamic = false,
+      select = !dynamic,
+      scrollIntoView = !dynamic,
+      immediate = !dynamic,
+      silent = false,
+    } = {}
+  ) {
     const normPath = normalizeLogicalPath(logicalPath);
     const id = `obj_${this._idCounter++}`;
     const rootNodeId = this.scene.createNode({ pos, rot, scale });
@@ -791,12 +980,8 @@ export class SceneWorkspace {
     if (mergedDebugDrawConfig) {
       await this.attachNodeDebugDraw(entry, mergedDebugDrawConfig);
     }
-    this.objects.push(entry);
-    this.objectMap.set(id, entry);
-    this.selectedId = id;
     await this.app.renderer.warmUpScene(this.scene);
-    this.refreshPanels({ itemsChanged: true, scrollIntoView: true });
-    return entry;
+    return this.registerObject(entry, { select, scrollIntoView, immediate, silent });
   }
 
   async importLocalPrefab() {
@@ -1260,6 +1445,7 @@ export class SceneWorkspace {
     }
 
     this.selectedId = this.objects.length > 0 ? this.objects[this.objects.length - 1].id : null;
+    this._objectsRevision++;
   }
 
   setObjectTransform(obj, { pos, eulerDeg, scale }) {
@@ -1276,25 +1462,210 @@ export class SceneWorkspace {
     }
   }
 
-  refreshPanels({ itemsChanged = false, scrollIntoView = false } = {}) {
-    if (this.app.activeResourceEditor) return;
+  beginHierarchyFreeze(reason = 'manual') {
+    const wasFrozen = this.isHierarchyFrozen();
+    this._hierarchyFreezeReasons.add(reason);
+    if (!wasFrozen) {
+      this._hierarchyView?.updatePendingBadge?.();
+    }
+  }
+
+  endHierarchyFreeze(reason = 'manual') {
+    if (!this._hierarchyFreezeReasons.delete(reason)) return;
+    if (this._hierarchyFreezeReasons.size === 0) {
+      this._hierarchyView?.updatePendingBadge?.();
+      // 解冻后立即推进 1 帧步长（默认 50 条），剩余由 update() 每帧平滑追平
+      this.stepHierarchySync();
+    }
+  }
+
+  isHierarchyFrozen() {
+    return this._hierarchyFreezeReasons.size > 0;
+  }
+
+  getPendingHierarchyDelta() {
     if (this._hierarchyView?.isMounted()) {
-      if (itemsChanged) {
-        this._hierarchyView.syncItems();
+      const c = this._hierarchyView.getPendingCounts();
+      return { added: c.added, removed: c.removed, total: c.added + c.removed };
+    }
+    return {
+      added: this._pendingAdded,
+      removed: this._pendingRemoved,
+      total: this._pendingAdded + this._pendingRemoved,
+    };
+  }
+
+  _getInspectorSnapshot() {
+    return {
+      selectedId: this.selectedId,
+      selectedObj: this.getSelectedObject(),
+      inspectorTab: this.inspectorTab,
+      sceneSettingsTab: this.sceneSettingsTab,
+    };
+  }
+
+  _needsInspectorRender() {
+    const prev = this._inspectorRenderedSnapshot;
+    if (!prev) return true;
+    const cur = this._getInspectorSnapshot();
+    return (
+      prev.selectedId !== cur.selectedId ||
+      prev.selectedObj !== cur.selectedObj ||
+      prev.inspectorTab !== cur.inspectorTab ||
+      prev.sceneSettingsTab !== cur.sceneSettingsTab
+    );
+  }
+
+  _renderInspectorNow() {
+    if (!this.app?.dom?.rightPanelEl) return;
+    renderSceneInspector(this.app.dom.rightPanelEl, this);
+    this._inspectorRenderedSnapshot = this._getInspectorSnapshot();
+    this._inspectorDirty = false;
+  }
+
+  _notifyObjectsDelta({ added = [], removedIds = [], selectionChanged = false, scrollIntoView = false, immediate = false } = {}) {
+    if (selectionChanged) {
+      this._inspectorDirty = true;
+    }
+
+    if (this.app?.activeResourceEditor) {
+      this._hierarchyDirty = true;
+      this._pendingAdded += added.length;
+      this._pendingRemoved += removedIds.length;
+      return;
+    }
+
+    if (!this._hierarchyView?.isMounted()) {
+      this._hierarchyDirty = true;
+      this._pendingAdded += added.length;
+      this._pendingRemoved += removedIds.length;
+      if (immediate) {
+        this.flushPendingPanelRefresh({ force: true, ignoreFreeze: true });
       }
-      this._hierarchyView.setSelectedId(this.selectedId, { scrollIntoView });
-    } else {
+      return;
+    }
+
+    if (immediate) {
+      // 用户主动增删（如 + Add Box / 手动 Delete）直接插队立即生效
+      this._hierarchyView.applyImmediateDelta({ added, removedIds, scrollIntoView });
+      if (this._inspectorDirty || this._needsInspectorRender()) {
+        this._renderInspectorNow();
+      }
+      return;
+    }
+
+    // 后台/HTTP 动态增删仅 O(Δ) 入队，由每帧 update() 按固定步长（50 条）分帧同步
+    this._hierarchyView.enqueueDelta({ added, removedIds });
+    if (this._inspectorDirty || this._needsInspectorRender()) {
+      this._renderInspectorNow();
+    }
+  }
+
+  /**
+   * 每帧推进一次 Hierarchy 分帧同步（固定每帧最多同步 hierarchyBatchSize 条，默认 50 条）。
+   * 冻结态下暂停消费队列，仅在选中对象失效时刷新 Inspector。
+   * @returns {boolean} 本帧是否执行了 Hierarchy 同步
+   */
+  stepHierarchySync(batchSize = this.hierarchyBatchSize) {
+    if (this.app?.activeResourceEditor) return false;
+
+    if (this.isHierarchyFrozen()) {
+      this._hierarchyView?.updatePendingBadge?.();
+      if (this._inspectorDirty || this._needsInspectorRender()) {
+        this._renderInspectorNow();
+      }
+      return false;
+    }
+
+    let stepped = false;
+    if (!this._hierarchyView?.isMounted()) {
+      if ((this._hierarchyDirty || this._inspectorDirty) && this.app?.dom?.leftPanelEl) {
+        this._hierarchyView?.dispose();
+        this._hierarchyView = renderSceneHierarchy(this.app.dom.leftPanelEl, this);
+        this._hierarchyView.setSelectedId(this.selectedId, { scrollIntoView: this._hierarchyScrollToSelected });
+        this._hierarchyDirty = false;
+        this._hierarchyScrollToSelected = false;
+        this._pendingAdded = 0;
+        this._pendingRemoved = 0;
+        stepped = true;
+      }
+    } else if (this._hierarchyView.hasPendingWork()) {
+      stepped = this._hierarchyView.stepSync(batchSize);
+    }
+
+    if (this._inspectorDirty || this._needsInspectorRender()) {
+      this._renderInspectorNow();
+    }
+    return stepped;
+  }
+
+  /**
+   * 立即追平所有挂起的 Hierarchy / Inspector 变更（用户点击 Refresh 或切换场景时调用）。
+   * @returns {boolean} 是否实际刷新了 Hierarchy
+   */
+  flushPendingPanelRefresh({ force = true, ignoreFreeze = true } = {}) {
+    if (this.app?.activeResourceEditor) return false;
+
+    if (!ignoreFreeze && this.isHierarchyFrozen()) {
+      this._hierarchyView?.updatePendingBadge?.();
+      if (this._inspectorDirty || this._needsInspectorRender()) {
+        this._renderInspectorNow();
+      }
+      return false;
+    }
+
+    let hierarchyFlushed = false;
+    const wantScroll = this._hierarchyScrollToSelected;
+    if (this._hierarchyView?.isMounted()) {
+      if (this._hierarchyDirty) {
+        this._hierarchyView.syncItems({ preserveAnchor: !wantScroll, force });
+        hierarchyFlushed = true;
+      } else if (this._hierarchyView.hasPendingWork()) {
+        hierarchyFlushed = this._hierarchyView.flushAll({ preserveAnchor: !wantScroll });
+      }
+      this._hierarchyView.setSelectedId(this.selectedId, { scrollIntoView: wantScroll });
+      this._hierarchyView.updatePendingBadge?.(0, 0);
+    } else if (this.app?.dom?.leftPanelEl) {
       this._hierarchyView?.dispose();
       this._hierarchyView = renderSceneHierarchy(this.app.dom.leftPanelEl, this);
+      this._hierarchyView.setSelectedId(this.selectedId, { scrollIntoView: wantScroll });
+      hierarchyFlushed = true;
     }
-    renderSceneInspector(this.app.dom.rightPanelEl, this);
+
+    this._hierarchyDirty = false;
+    this._hierarchyScrollToSelected = false;
+    this._pendingAdded = 0;
+    this._pendingRemoved = 0;
+
+    if (this._inspectorDirty || this._needsInspectorRender()) {
+      this._renderInspectorNow();
+    }
+    return hierarchyFlushed;
+  }
+
+  refreshPanels({ itemsChanged = false, inspectorChanged = !itemsChanged, scrollIntoView = false, immediate = true } = {}) {
+    if (itemsChanged) {
+      this._hierarchyDirty = true;
+      if (scrollIntoView) this._hierarchyScrollToSelected = true;
+    }
+    if (inspectorChanged) {
+      this._inspectorDirty = true;
+    }
+    if (this.app?.activeResourceEditor) return;
+    if (immediate) {
+      this.flushPendingPanelRefresh({ force: true, ignoreFreeze: true });
+    } else {
+      this.stepHierarchySync();
+    }
   }
 
   update(_deltaSec) {
-    // 场景中普通对象由 GPUAnimationSystem 自动步进；原地编辑的临时预览对象由 ResourceEditor.update 驱动
+    // 场景中普通对象由 GPUAnimationSystem 自动步进；每帧按固定步长（50 条）推进 Hierarchy 分帧同步
+    this.stepHierarchySync();
   }
 
   dispose() {
+    this._hierarchyFreezeReasons.clear();
     this._hierarchyView?.dispose();
     this._hierarchyView = null;
     this._disposeCurrentScene();

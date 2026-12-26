@@ -13,11 +13,13 @@ export class ElectronLocalFileSystem {
   /**
    * @param {{ bridge?: object, label?: string }} [options]
    */
-  constructor({ bridge = globalThis.lastdanceFS ?? null, label = 'ElectronLocalDevFS' } = {}) {
+  constructor({ bridge = globalThis.lastdanceFS ?? null, label = 'ElectronLocalDevFS', fetchImpl = null } = {}) {
     this.bridge = bridge;
     this.label = label;
     this.root = null;
     this.rootExists = false;
+    this.protocolBase = null;
+    this.fetchImpl = fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
     this.onRefresh = null;
     this._initialized = false;
     /** @type {Map<string, { size: number, mtimeMs?: number }>} */
@@ -50,6 +52,9 @@ export class ElectronLocalFileSystem {
       if (info) {
         this.root = info.root ?? null;
         this.rootExists = Boolean(info.exists);
+        this.protocolBase = typeof info.protocolBase === 'string' && info.protocolBase
+          ? info.protocolBase.replace(/\/+$/, '')
+          : null;
       }
     }
 
@@ -84,10 +89,20 @@ export class ElectronLocalFileSystem {
     return meta ? {...meta} : null;
   }
 
+  _buildProtocolUrl(path) {
+    return `${this.protocolBase}${path.split('/').map(encodeURIComponent).join('/')}`;
+  }
+
   async readAll(logicalPath) {
     const path = this.canonicalPath(logicalPath);
     if (!this._index.has(path)) {
       throw missingFile(path);
+    }
+    if (this.protocolBase && this.fetchImpl) {
+      const res = await this.fetchImpl(this._buildProtocolUrl(path), { cache: 'no-store' });
+      if (res.status === 404) throw missingFile(path);
+      if (!res.ok) throw new Error(`[ElectronLocalFileSystem] HTTP ${res.status} reading ${path}`);
+      return await res.arrayBuffer();
     }
     const raw = await this.bridge.readAll(path);
     return toArrayBuffer(raw);
@@ -102,6 +117,19 @@ export class ElectronLocalFileSystem {
     const safeLength = Math.max(0, Math.floor(Number(length) || 0));
     if (safeLength === 0) {
       return new ArrayBuffer(0);
+    }
+    if (this.protocolBase && this.fetchImpl) {
+      const end = safeOffset + safeLength - 1;
+      const res = await this.fetchImpl(this._buildProtocolUrl(path), {
+        cache: 'no-store',
+        headers: { Range: `bytes=${safeOffset}-${end}` },
+      });
+      if (res.status === 404) throw missingFile(path);
+      if (res.status === 416) return new ArrayBuffer(0);
+      if (!res.ok) throw new Error(`[ElectronLocalFileSystem] HTTP ${res.status} reading range ${path}`);
+      const buf = await res.arrayBuffer();
+      if (res.status === 206) return buf;
+      return buf.slice(safeOffset, safeOffset + safeLength);
     }
     const raw = await this.bridge.readRange(path, safeOffset, safeLength);
     return toArrayBuffer(raw);

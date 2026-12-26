@@ -276,13 +276,46 @@ export class VirtualList {
     this.el.addEventListener('dblclick', this._onDblClick);
 
     this._resizeObserver = null;
+    this._cachedViewHeight = 0;
     if (typeof ResizeObserver === 'function') {
-      this._resizeObserver = new ResizeObserver(() => this.render());
+      this._resizeObserver = new ResizeObserver((entries) => {
+        const h = entries?.[0]?.contentRect?.height;
+        if (h > 0) this._cachedViewHeight = h;
+        this.render();
+      });
       this._resizeObserver.observe(this.el);
     }
   }
 
-  setItems(items) {
+  _getViewHeight() {
+    if (this._cachedViewHeight > 0) return this._cachedViewHeight;
+    return this.el.clientHeight || this.fallbackHeight;
+  }
+
+  setItems(items, { preserveAnchor = false, appendOnly = false } = {}) {
+    const prevItems = this.items;
+    const prevScrollTop = Math.max(0, this.el.scrollTop || 0);
+    let anchorCandidates = null;
+    let anchorSubOffset = 0;
+
+    if (preserveAnchor && !appendOnly && prevScrollTop > 0 && prevItems.length > 0) {
+      const anchorIdx = Math.min(prevItems.length - 1, Math.floor(prevScrollTop / this.rowHeight));
+      anchorSubOffset = prevScrollTop - anchorIdx * this.rowHeight;
+      anchorCandidates = [];
+      for (let d = 0; d <= 5; d++) {
+        const idx = anchorIdx + d;
+        if (idx < prevItems.length) {
+          anchorCandidates.push({ key: String(this.getKey(prevItems[idx], idx)), deltaRows: d });
+        }
+      }
+      for (let d = 1; d <= 3; d++) {
+        const idx = anchorIdx - d;
+        if (idx >= 0) {
+          anchorCandidates.push({ key: String(this.getKey(prevItems[idx], idx)), deltaRows: -d });
+        }
+      }
+    }
+
     this.items = Array.isArray(items) ? items : [];
     const totalHeight = this.items.length * this.rowHeight;
     this._spacer.style.height = `${totalHeight}px`;
@@ -290,9 +323,34 @@ export class VirtualList {
     this._emptyEl.classList.toggle('ed-hidden', !isEmpty);
     this._spacer.classList.toggle('ed-hidden', isEmpty);
 
-    const viewH = this.el.clientHeight || this.fallbackHeight;
+    const viewH = this._getViewHeight();
     const maxScroll = Math.max(0, totalHeight - viewH);
-    if (this.el.scrollTop > maxScroll) {
+
+    if (anchorCandidates && this.items.length > 0) {
+      const wantedKeys = new Set(anchorCandidates.map((c) => c.key));
+      const foundIndex = new Map();
+      for (let i = 0; i < this.items.length; i++) {
+        const k = String(this.getKey(this.items[i], i));
+        if (wantedKeys.has(k) && !foundIndex.has(k)) {
+          foundIndex.set(k, i);
+          if (foundIndex.size === wantedKeys.size) break;
+        }
+      }
+      let anchored = false;
+      for (let i = 0; i < anchorCandidates.length; i++) {
+        const cand = anchorCandidates[i];
+        const newIdx = foundIndex.get(cand.key);
+        if (newIdx !== undefined) {
+          const targetTop = (newIdx - cand.deltaRows) * this.rowHeight + anchorSubOffset;
+          this.el.scrollTop = Math.max(0, Math.min(maxScroll, targetTop));
+          anchored = true;
+          break;
+        }
+      }
+      if (!anchored && this.el.scrollTop > maxScroll) {
+        this.el.scrollTop = maxScroll;
+      }
+    } else if (!appendOnly && this.el.scrollTop > maxScroll) {
       this.el.scrollTop = maxScroll;
     }
     this.render();
@@ -369,7 +427,7 @@ export class VirtualList {
       return;
     }
 
-    const viewH = this.el.clientHeight || this.fallbackHeight;
+    const viewH = this._getViewHeight();
     const scrollTop = Math.max(0, this.el.scrollTop || 0);
     const firstVisible = Math.floor(scrollTop / this.rowHeight);
     const visibleCount = Math.ceil(viewH / this.rowHeight);

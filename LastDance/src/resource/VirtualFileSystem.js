@@ -69,10 +69,11 @@ export function missingFile(path) {
 
 // Snapshot the route at resolution, pin the winner on the first successful read.
 export class FileHandle {
-  constructor(logicalPath, provider, candidates = [provider]) {
+  constructor(logicalPath, provider, candidates = [provider], ioStats = null) {
     this.logicalPath = logicalPath;
     this.provider = provider;
     this.candidates = candidates;
+    this.ioStats = ioStats;
     this.locked = false;
     this.selecting = null;
   }
@@ -82,7 +83,20 @@ export class FileHandle {
   }
 
   async _read(method, args) {
-    const read = provider => provider[method](this.logicalPath, ...args);
+    const stats = this.ioStats;
+    const read = async (provider) => {
+      if (stats) stats.inFlight++;
+      try {
+        const data = await provider[method](this.logicalPath, ...args);
+        if (stats) {
+          stats.readRequests++;
+          stats.readBytes += data?.byteLength ?? 0;
+        }
+        return data;
+      } finally {
+        if (stats) stats.inFlight = Math.max(0, stats.inFlight - 1);
+      }
+    };
     if (this.locked) return read(this.provider);
     if (this.selecting) {
       await this.selecting;
@@ -198,6 +212,11 @@ export class VirtualFileSystem {
     this._overlays = [];
     /** @type {Map<string, Array<{ provider: object, priority: number }>>} */
     this._mounts = new Map();
+    this.ioStats = {
+      readRequests: 0,
+      readBytes: 0,
+      inFlight: 0,
+    };
   }
 
   /**
@@ -275,7 +294,7 @@ export class VirtualFileSystem {
     for (const provider of route) {
       if (provider.has(path) === false) continue;
       // Snapshot ordering only. Probe lower layers lazily after a miss.
-      return new FileHandle(path,provider,[provider,...route]);
+      return new FileHandle(path,provider,[provider,...route],this.ioStats);
     }
     return null;
   }

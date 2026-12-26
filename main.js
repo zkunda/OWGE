@@ -1,9 +1,26 @@
-import { app, BrowserWindow, ipcMain, Menu, MenuItem, dialog, nativeImage, shell} from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, MenuItem, dialog, nativeImage, net, protocol, shell} from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
 import { EditorLogFile } from './LastDance/Editor/Core/EditorLogFile.js';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 import { createBattleServer } from './server/src/index.js';
+
+const VFS_PROTOCOL_SCHEME = 'owge-vfs';
+const VFS_PROTOCOL_BASE = `${VFS_PROTOCOL_SCHEME}://local`;
+
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: VFS_PROTOCOL_SCHEME,
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      stream: true,
+      bypassCSP: true,
+      corsEnabled: true,
+    },
+  },
+]);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isLastDance = process.argv.includes('--lastdance');
@@ -617,11 +634,66 @@ app.whenReady().then(() => {
       fs.writeFileSync(filePath, Buffer.from(content));
     });
 
+    // 原生协议直接通过 Electron net.fetch(file://) 零拷贝流式读取本地 VFS 资产，彻底绕开 IPC 与 Node Buffer 封装
+    protocol.handle(VFS_PROTOCOL_SCHEME, async (request) => {
+      try {
+        const url = new URL(request.url);
+        const logicalPath = decodeURIComponent(url.pathname);
+        const fullPath = resolveSafeVfsPath(logicalPath);
+        const st = await fs.promises.stat(fullPath).catch(() => null);
+        if (!st || !st.isFile()) {
+          return new Response('Not Found', { status: 404 });
+        }
+
+        const rangeHeader = request.headers.get('range');
+        if (rangeHeader) {
+          const m = /^bytes=(\d+)-(\d*)$/i.exec(rangeHeader.trim());
+          if (m) {
+            const start = Number(m[1]);
+            const end = m[2] ? Math.min(st.size - 1, Number(m[2])) : st.size - 1;
+            if (start >= st.size || end < start) {
+              return new Response(null, {
+                status: 416,
+                headers: { 'Content-Range': `bytes */${st.size}` },
+              });
+            }
+            const len = end - start + 1;
+            const fh = await fs.promises.open(fullPath, 'r');
+            try {
+              const buf = Buffer.allocUnsafe(len);
+              const { bytesRead } = await fh.read(buf, 0, len, start);
+              const out = new Uint8Array(bytesRead);
+              out.set(buf.subarray(0, bytesRead));
+              return new Response(out, {
+                status: 206,
+                headers: {
+                  'Content-Type': 'application/octet-stream',
+                  'Content-Length': String(bytesRead),
+                  'Content-Range': `bytes ${start}-${start + bytesRead - 1}/${st.size}`,
+                  'Accept-Ranges': 'bytes',
+                },
+              });
+            } finally {
+              await fh.close();
+            }
+          }
+        }
+
+        return await net.fetch(pathToFileURL(fullPath).toString());
+      } catch (err) {
+        if (err && err.code === 'ENOENT') {
+          return new Response('Not Found', { status: 404 });
+        }
+        return new Response(String(err?.message || err), { status: 500 });
+      }
+    });
+
     // LastDance VFS 只读白名单资产目录 IPC（仅限 lastDanceAssetsRoot 下）
     ipcMain.handle('vfs:getRoot', async () => {
       return {
         root: lastDanceAssetsRoot.replaceAll('\\', '/'),
         exists: fs.existsSync(lastDanceAssetsRoot),
+        protocolBase: VFS_PROTOCOL_BASE,
       };
     });
 

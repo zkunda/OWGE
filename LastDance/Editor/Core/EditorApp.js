@@ -144,7 +144,7 @@ export class EditorApp {
     this.renderer.profiler.setEnabled(true);
     await this.renderer.warmUpPipelines();
     const tWarmup = performance.now();
-    const initMsg = `[StartupProfile] EditorApp.init=${(tWarmup - tInit0).toFixed(1)}ms (gpu=${(tGpu - tInit0).toFixed(1)}, localFS=${(tFs - tGpu).toFixed(1)}, renderer=${(tRenderer - tFs).toFixed(1)}, warmUpPipelines=${(tWarmup - tRenderer).toFixed(1)})`;
+    const initMsg = `[StartupProfile] EditorApp.init=${(tWarmup - tInit0).toFixed(1)}ms (gpu=${(tGpu - tInit0).toFixed(1)}, localFS=${(tFs - tGpu).toFixed(1)} [${localFS?.protocolBase ? 'owge-vfs' : 'ipc'}], renderer=${(tRenderer - tFs).toFixed(1)}, warmUpPipelines=${(tWarmup - tRenderer).toFixed(1)})`;
     console.log(initMsg);
     this.log(initMsg, 'info');
 
@@ -311,6 +311,12 @@ export class EditorApp {
     const gpuEl = document.createElement('span');
     gpuEl.className = 'ed-status-metric';
 
+    const vramEl = document.createElement('span');
+    vramEl.className = 'ed-status-metric';
+
+    const ioEl = document.createElement('span');
+    ioEl.className = 'ed-status-metric';
+
     const sep = () => {
       const s = document.createElement('span');
       s.className = 'ed-status-sep';
@@ -318,14 +324,77 @@ export class EditorApp {
       return s;
     };
 
-    mainRow.append(fpsEl, sep(), cpuEl, sep(), gpuEl);
+    mainRow.append(fpsEl, sep(), cpuEl, sep(), gpuEl, sep(), vramEl, sep(), ioEl);
 
     const subRow = document.createElement('div');
     subRow.className = 'ed-status-sub ed-hidden';
 
     el.append(mainRow, subRow);
-    this._statusNodes = { fpsEl, cpuEl, gpuEl, subRow };
+    this._statusNodes = { fpsEl, cpuEl, gpuEl, vramEl, ioEl, subRow };
     return this._statusNodes;
+  }
+
+  _formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${Math.round(bytes)} B`;
+  }
+
+  _applyThresholdTone(el, value, warnAt, hotAt) {
+    el.classList.remove('ed-perf-warn', 'ed-perf-hot');
+    if (value == null) return;
+    if (value >= hotAt) el.classList.add('ed-perf-hot');
+    else if (value >= warnAt) el.classList.add('ed-perf-warn');
+  }
+
+  _collectResourceTelemetry(dtSec) {
+    const rm = this.resources;
+    const textureBytes = rm?.gpuTextureBytes || 0;
+    const budgetBytes = rm?.streaming?.maxResidentBytes || 0;
+
+    let meshBytes = 0;
+    const meshes = rm?.meshes;
+    if (Array.isArray(meshes)) {
+      for (let i = 0; i < meshes.length; i++) {
+        const m = meshes[i];
+        if (!m || m.disposed) continue;
+        meshBytes += (m.vertexBuffer?.size || 0)
+          + (m.indexBuffer?.size || 0)
+          + (m.skinVertexBuffer?.size || 0)
+          + (m.extVertexBuffer?.size || 0);
+      }
+    }
+
+    const activeScene = this.pieSession?.getFrameView?.()?.scene || this.sceneWorkspace?.scene || null;
+    const terrainBytes = activeScene?.terrain?.getGpuMemoryBytes?.() || 0;
+    const vramBytes = textureBytes + terrainBytes + meshBytes;
+
+    const io = rm?.vfs?.ioStats || null;
+    const curBytes = io?.readBytes || 0;
+    const curReqs = io?.readRequests || 0;
+    const prevBytes = this._lastIoBytes ?? curBytes;
+    const prevReqs = this._lastIoReqs ?? curReqs;
+    this._lastIoBytes = curBytes;
+    this._lastIoReqs = curReqs;
+
+    const safeDt = Math.max(0.001, dtSec);
+    const ioBytesPerSec = Math.max(0, (curBytes - prevBytes) / safeDt);
+    const ioReqsPerSec = Math.max(0, (curReqs - prevReqs) / safeDt);
+
+    return {
+      vramBytes,
+      textureBytes,
+      terrainBytes,
+      meshBytes,
+      budgetBytes,
+      ioBytesPerSec,
+      ioReqsPerSec,
+      ioInFlight: io?.inFlight || 0,
+      ioTotalBytes: curBytes,
+      ioTotalReqs: curReqs,
+    };
   }
 
   _applyPerfTone(el, ms) {
@@ -386,6 +455,30 @@ export class EditorApp {
     } else {
       nodes.gpuEl.textContent = `GPU ${p.gpuSpan.toFixed(2)}ms`;
       this._applyPerfTone(nodes.gpuEl, p.gpuSpan);
+    }
+
+    if (nodes.vramEl) {
+      const vramBytes = p.vramBytes ?? 0;
+      nodes.vramEl.textContent = `VRAM ${this._formatBytes(vramBytes)}`;
+      const budgetStr = p.budgetBytes > 0 ? ` | TexBudget: ${this._formatBytes(p.budgetBytes)}` : '';
+      nodes.vramEl.title = `Textures: ${this._formatBytes(p.textureBytes || 0)} | Terrain: ${this._formatBytes(p.terrainBytes || 0)} | Meshes: ${this._formatBytes(p.meshBytes || 0)}${budgetStr}`;
+      const warnVram = p.budgetBytes > 0 ? p.budgetBytes * 1.1 : 512 * 1024 * 1024;
+      const hotVram = p.budgetBytes > 0 ? p.budgetBytes * 1.5 : 1024 * 1024 * 1024;
+      this._applyThresholdTone(nodes.vramEl, vramBytes, warnVram, hotVram);
+    }
+
+    if (nodes.ioEl) {
+      const bps = p.ioBytesPerSec ?? 0;
+      const rps = Math.round(p.ioReqsPerSec ?? 0);
+      nodes.ioEl.textContent = rps > 0 || bps > 0
+        ? `IO ${this._formatBytes(bps)}/s (${rps}/s)`
+        : 'IO 0 B/s';
+      nodes.ioEl.title = `In-flight: ${p.ioInFlight || 0} | Total: ${this._formatBytes(p.ioTotalBytes || 0)} (${p.ioTotalReqs || 0} reqs)`;
+      const ioLevel = Math.max(
+        bps >= 50 * 1024 * 1024 || rps >= 150 ? 2 : 0,
+        bps >= 10 * 1024 * 1024 || rps >= 50 ? 1 : 0
+      );
+      this._applyThresholdTone(nodes.ioEl, ioLevel, 1, 2);
     }
 
     if (p.gpuSupported && p.gpuModules.length > 0) {
@@ -943,6 +1036,7 @@ export class EditorApp {
     this.frameId++;
     this.fpsFrames++;
     if (now - this.lastFpsTime >= 500) {
+      const windowSec = (now - this.lastFpsTime) * 0.001;
       this.currentFps = Math.round((this.fpsFrames * 1000) / (now - this.lastFpsTime));
       this.fpsFrames = 0;
       this.lastFpsTime = now;
@@ -955,6 +1049,7 @@ export class EditorApp {
       this._cpuFrames = 0;
 
       const snap = this.renderer?.profiler?.snapshot();
+      const telemetry = this._collectResourceTelemetry(windowSec);
       this._perfSummary = {
         cpuTotal: cpuUpdate + cpuRender,
         cpuUpdate,
@@ -962,6 +1057,7 @@ export class EditorApp {
         gpuSupported: !!snap?.supported,
         gpuSpan: snap?.stats?.['GPU span']?.avg ?? null,
         gpuModules: snap?.supported ? this._summarizeGpuModules(snap) : [],
+        ...telemetry,
       };
       this._renderStatus();
     }

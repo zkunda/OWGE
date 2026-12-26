@@ -388,3 +388,54 @@ test('ManifestManager caches paks in PakCacheDB, supports submanifest scopes, an
   assert.equal(bootFetchCount, 2);
   assert.equal((await vfs3.readJSON('/materials/boot.material.json')).v, 2);
 });
+
+test('ElectronLocalFileSystem prefers owge-vfs protocol fetch over IPC when protocolBase is provided', async () => {
+  const payload = new Uint8Array([10, 11, 12, 13, 14, 15, 16, 17]);
+  let ipcReadCalls = 0;
+  const requested = [];
+
+  const bridge = {
+    async getRoot() {
+      return { root: '/mock/assets', exists: true, protocolBase: 'owge-vfs://local' };
+    },
+    async listIndex() {
+      return [{ path: '/terrain/tile 01.ktx2', size: payload.byteLength, mtimeMs: 1 }];
+    },
+    async readAll() {
+      ipcReadCalls++;
+      throw new Error('IPC readAll should not be called when protocolBase is active');
+    },
+    async readRange() {
+      ipcReadCalls++;
+      throw new Error('IPC readRange should not be called when protocolBase is active');
+    },
+  };
+
+  const fetchImpl = async (url, init = {}) => {
+    requested.push({ url, range: init.headers?.Range || null });
+    const range = init.headers?.Range;
+    if (range) {
+      const m = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const s = Number(m[1]);
+      const e = Number(m[2]);
+      return { ok: true, status: 206, arrayBuffer: async () => payload.slice(s, e + 1).buffer };
+    }
+    return { ok: true, status: 200, arrayBuffer: async () => payload.slice(0).buffer };
+  };
+
+  const localFS = new ElectronLocalFileSystem({ bridge, fetchImpl });
+  await localFS.init();
+  assert.equal(localFS.protocolBase, 'owge-vfs://local');
+
+  const all = new Uint8Array(await localFS.readAll('/terrain/tile 01.ktx2'));
+  assert.deepEqual(Array.from(all), Array.from(payload));
+
+  const slice = new Uint8Array(await localFS.readRange('/terrain/tile 01.ktx2', 2, 4));
+  assert.deepEqual(Array.from(slice), [12, 13, 14, 15]);
+
+  assert.equal(ipcReadCalls, 0);
+  assert.deepEqual(requested, [
+    { url: 'owge-vfs://local/terrain/tile%2001.ktx2', range: null },
+    { url: 'owge-vfs://local/terrain/tile%2001.ktx2', range: 'bytes=2-5' },
+  ]);
+});

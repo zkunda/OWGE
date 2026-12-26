@@ -477,6 +477,34 @@ body.ed-is-resizing * {
   max-height: none;
 }
 
+.ed-hierarchy-pending {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: rgba(74, 158, 255, 0.14);
+  border: 1px solid rgba(74, 158, 255, 0.35);
+  color: #cfe4ff;
+  font-size: 11px;
+  flex: 0 0 auto;
+}
+
+.ed-hierarchy-pending-btn {
+  padding: 2px 7px;
+  border-radius: 3px;
+  border: 1px solid rgba(74, 158, 255, 0.55);
+  background: rgba(74, 158, 255, 0.25);
+  color: #eaf3ff;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ed-hierarchy-pending-btn:hover {
+  background: rgba(74, 158, 255, 0.42);
+}
+
 .ed-anim-left-shell {
   margin: -8px;
   flex: 1 1 auto;

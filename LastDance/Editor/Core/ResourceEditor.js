@@ -100,7 +100,10 @@ export class ResourceEditor {
       await this.onExit();
     } finally {
       if (this.scene && this.targetNodeId !== INVALID_ID) {
-        this.scene.setNodeVisible(this.targetNodeId, true, true);
+        const activeFlags = this.scene.allocator?.active;
+        if (!activeFlags || activeFlags[this.targetNodeId]) {
+          this.scene.setNodeVisible(this.targetNodeId, true, true);
+        }
       }
       this.targetNodeId = INVALID_ID;
       this.targetObject = null;

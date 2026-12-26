@@ -122,3 +122,91 @@ test('TerrainSystem loads KokiriForest_Child terrain.meta.json, resolves sparse 
 
   terrain.dispose();
 });
+
+test('TerrainSystem deduplicates pendingUploads and prevents active-slot LRU thrashing', async () => {
+  const gpu = { device: {}, supportsBC: true };
+  const fetchCounts = new Map();
+  const terrain = new TerrainSystem(gpu, { vfs: {} }, {
+    metaPath: '/mock/terrain.meta.json',
+    maxConcurrentLoads: 8,
+    maxUploadsPerFrame: 2,
+  });
+
+  // 构造最小模拟池：容量 3（1 pinned + 2 非 pinned）
+  const makeMiniPool = (label, capacity) => {
+    const slots = Array.from({ length: capacity }, () => ({ key: null, lastUsedFrame: -1, pinned: false }));
+    const keyToSlot = new Map();
+    return {
+      label,
+      capacity,
+      slots,
+      keyToSlot,
+      has(k) { return keyToSlot.has(k); },
+      getSlot(k, f) {
+        const idx = keyToSlot.get(k);
+        if (idx !== undefined) { slots[idx].lastUsedFrame = f; return idx; }
+        return -1;
+      },
+      hasColdSlot(f) {
+        for (const s of slots) {
+          if (s.key === null) return true;
+          if (!s.pinned && s.lastUsedFrame < f - 2) return true;
+        }
+        return false;
+      },
+      upload(k, _px, f, pinned = false) {
+        if (keyToSlot.has(k)) return keyToSlot.get(k);
+        let idx = slots.findIndex((s) => s.key === null);
+        if (idx < 0) {
+          let oldest = Infinity;
+          for (let i = 0; i < slots.length; i++) {
+            if (!slots[i].pinned && slots[i].lastUsedFrame < oldest) {
+              oldest = slots[i].lastUsedFrame;
+              idx = i;
+            }
+          }
+          if (idx < 0 || oldest >= f - 2) return -1;
+          keyToSlot.delete(slots[idx].key);
+        }
+        slots[idx] = { key: k, lastUsedFrame: f, pinned };
+        keyToSlot.set(k, idx);
+        return idx;
+      },
+    };
+  };
+
+  const pool = makeMiniPool('TestGiPool', 3);
+  pool.upload('root', new Uint8Array(4), 1, true);
+
+  terrain._fetchKtx2Mip0 = async (p) => {
+    fetchCounts.set(p, (fetchCounts.get(p) || 0) + 1);
+    return new Uint8Array(4);
+  };
+
+  // 1. 同一批 4 个瓦片在下载完成但尚未 upload 期间连续多帧入队：绝不重复下载
+  terrain._frameId = 10;
+  for (let i = 0; i < 4; i++) terrain._enqueueLoad(pool, `/t_${i}.ktx2`, `k_${i}`, i);
+  terrain._pumpStreaming();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // 此时 4 个结果都在 _pendingUploads 中，下一帧再次入队不应重复 fetch
+  terrain._frameId = 11;
+  for (let i = 0; i < 4; i++) terrain._enqueueLoad(pool, `/t_${i}.ktx2`, `k_${i}`, i);
+  terrain._pumpStreaming();
+  await Promise.resolve();
+
+  for (let i = 0; i < 4; i++) {
+    assert.equal(fetchCounts.get(`/t_${i}.ktx2`), 1, `tile ${i} must only be fetched once while pending upload`);
+  }
+
+  // 2. 池满且所有槽位均在近 2 帧活跃使用：hasColdSlot 返回 false，不再入队也不踢活跃槽位
+  terrain._frameId = 12;
+  terrain._pumpStreaming(); // 完成上传 k_0, k_1 填满全部 3 槽
+  pool.getSlot('k_0', 12);
+  pool.getSlot('k_1', 12);
+  assert.equal(pool.hasColdSlot(12), false);
+  terrain._enqueueLoad(pool, '/t_overflow.ktx2', 'k_overflow', 1);
+  terrain._pumpStreaming();
+  assert.equal(fetchCounts.has('/t_overflow.ktx2'), false);
+});
