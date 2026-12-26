@@ -4,6 +4,20 @@
 
 ---
 
+## 分档资产和可选 Batch
+
+按 [AssetPipeline.md](../AssetPipeline.md) 发布分档 KTX2。带哈希的索引留在服务端用于白名单和缓存，客户端直接挂载 HTTP，不在启动时下载索引。纯静态 GET 可在无索引目录运行。以下命令从仓库根目录运行，替换示例项目名。打包会重建 WebServer/dist，使用 LastDance 原有入口和指定项目的 Assets。
+
+```bash
+node WebServer/pack.mjs --assets projects/Example/Assets --batch
+node WebServer/server.mjs --dir dist --batch --production
+```
+
+- 打包时 `--batch` 在 manifest 中开启客户端批量读取，启动服务时同名选项开启 `POST /api/assets/batch`。两端均默认关闭。无 Batch 的静态托管只需省略两个开关。自建 HttpFileSystem 可直接传入 `manifest.httpAssets.batch`。打包器仅在存在服务端清单时生成发布摘要 `revision` 并开启 Batch，基础图和材质用摘要匹配版本，增量用 KVD 中的文件哈希。内容校验需要 Web Crypto，使用 HTTPS 或 localhost。
+- 发布时可重复传入 `--boot=/Assets/.../textureA.ktx2` 指定首包文件。指定 `--assets` 时默认不将其他文件打入 Pak。无哈希的旧版内置目录保留原打包流程。
+- `--production` 仅对路径和 `?v=<hash>` 均匹配启动时资产清单的静态文件启用长期缓存。更新发布目录后重启服务。开发默认 `no-store`。
+- [批量协议](../LastDance/TextureStreaming.md) 请求体为 `{"files":[{"path":"/Assets/a.ktx2","hash":"…"}]}`。单次最多 64 项、每项 64 KiB、合计 512 KiB。每帧为三个小端 uint32（请求下标、状态、长度）及载荷，允许乱序返回。仅未完成项回退 GET。缓存命中和回退计数可查 `resources.httpFS?.batch?.stats`。
+
 ## 目录结构
 
 - `pack.mjs`：将 `../LastDance/index.html` 与 `../LastDance/src/` 打包输出到 `WebServer/dist/`（自动剔除测试与开发文件，并为画布补充 `touch-action: none` 触控支持）。

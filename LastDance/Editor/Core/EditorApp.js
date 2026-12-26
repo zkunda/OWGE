@@ -65,6 +65,7 @@ export class EditorApp {
     this.currentFps = 0;
     this.maxLogs = 8;
     this.logs = [];
+    this.textureDebugLogs = false;
     this.logViewVisible = false;
     this._logPanelEl = null;
     this._unsavedDialogOpen = false;
@@ -107,6 +108,8 @@ export class EditorApp {
 
     this.resources = new ResourceManager(this.gpu);
     this.resources.init();
+    this.resources.streaming.onEvent = event => this._logTextureEvent(event);
+    this.resources.streaming.debugEvents = typeof globalThis.electronAPI?.appendEditorLog === 'function';
 
     const localFS = await this.resources.mountElectronLocalFS();
     if (localFS && typeof window !== 'undefined' && typeof window.electronAPI?.getActiveProject === 'function') {
@@ -115,6 +118,14 @@ export class EditorApp {
       } catch (err) {
         console.warn('[EditorApp] Failed to read active project:', err.message);
       }
+    }
+    if (localFS) {
+      this.refreshOnFocus = async () => {
+        try {
+          await localFS.refreshIndex();
+        } catch (err) { console.warn('[EditorApp] Asset index refresh failed',err); }
+      };
+      window.addEventListener('focus',this.refreshOnFocus);
     }
     if (!localFS && typeof window !== 'undefined' && /^https?:$/i.test(window.location?.protocol || '')) {
       try {
@@ -159,18 +170,47 @@ export class EditorApp {
     this.log(msg, 'info');
   }
 
-  log(msg, level = 'info') {
+  _appendLogFile(level, text, d = new Date()) {
+    const writer = globalThis.electronAPI?.appendEditorLog;
+    if (typeof writer !== 'function') return;
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    const stamp = `${hh}:${mm}:${ss}.` + String(d.getMilliseconds()).padStart(3, '0');
+    writer(stamp, level, text);
+  }
+
+  _logTextureEvent({type,path,width,height,bytes,previous,error}) {
+    const prefix = '[Texture] ' + type + ' ';
+    if (error) {
+      this.log(prefix + path + ' · ' + (error.message ?? error),type === 'ERROR' ? 'error' : 'warn');
+      return;
+    }
+    const from = previous ? previous.width + '×' + previous.height + ' → ' : '';
+    const size = width + '×' + height + ' · ' + (bytes/1024).toFixed(1) + ' KiB';
+    const message = prefix + from + size + ' · ' + path;
+    if (this.textureDebugLogs) {
+      this.log(message,'info',true);
+    } else {
+      this._appendLogFile('info',message);
+    }
+  }
+
+  log(msg, level = 'info', deferRender = false) {
     const text = String(msg ?? '').trim();
     if (!text) return;
     const d = new Date();
     const hh = String(d.getHours()).padStart(2, '0');
     const mm = String(d.getMinutes()).padStart(2, '0');
     const ss = String(d.getSeconds()).padStart(2, '0');
-    this.logs.push({ time: `${hh}:${mm}:${ss}`, level, message: text });
+    const time = `${hh}:${mm}:${ss}`;
+    this.logs.push({ time, level, message: text });
+    this._appendLogFile(level, text, d);
     while (this.logs.length > this.maxLogs) {
       this.logs.shift();
     }
-    this._renderLogPanel();
+    if (deferRender) this._logDirty = true;
+    else this._renderLogPanel();
   }
 
   _ensureLogPanel() {
@@ -179,6 +219,20 @@ export class EditorApp {
     if (!stage) return null;
     const panel = document.createElement('div');
     panel.className = 'ed-log-panel ed-hidden';
+    const label = document.createElement('label');
+    label.className = 'ed-log-debug';
+    const toggle = document.createElement('input');
+    toggle.type = 'checkbox';
+    toggle.checked = this.textureDebugLogs;
+    toggle.addEventListener('change', () => {
+      this.textureDebugLogs = toggle.checked;
+      if (this.resources?.streaming) {
+        this.resources.streaming.debugEvents = toggle.checked || typeof globalThis.electronAPI?.appendEditorLog === 'function';
+      }
+    });
+    label.append(toggle,'贴图流式加载详情');
+    this._logRows = document.createElement('div');
+    panel.append(label,this._logRows);
     stage.appendChild(panel);
     this._logPanelEl = panel;
     return panel;
@@ -195,14 +249,16 @@ export class EditorApp {
   }
 
   _renderLogPanel() {
+    this._logDirty = false;
+    if (!this.logViewVisible && !this._logPanelEl) return;
     const panel = this._ensureLogPanel();
     if (!panel) return;
-    if (!this.logViewVisible || this.logs.length === 0) {
+    if (!this.logViewVisible) {
       panel.classList.add('ed-hidden');
       return;
     }
     panel.classList.remove('ed-hidden');
-    panel.textContent = '';
+    this._logRows.textContent = '';
     for (let i = 0; i < this.logs.length; i++) {
       const entry = this.logs[i];
       const row = document.createElement('div');
@@ -214,7 +270,8 @@ export class EditorApp {
       msgEl.className = 'ed-log-msg';
       msgEl.textContent = entry.message;
       row.append(timeEl, msgEl);
-      panel.appendChild(row);
+      msgEl.title = entry.message;
+      this._logRows.appendChild(row);
     }
   }
 
@@ -825,6 +882,7 @@ export class EditorApp {
   _tick = (now) => {
     if (!this.running) return;
     this._resizeCanvas();
+    if (this._logDirty) this._renderLogPanel();
 
     const timeSec = (now - this.startTime) * 0.001;
     const deltaSec = Math.min(0.1, (now - this.lastFrameTime) * 0.001);
@@ -851,6 +909,8 @@ export class EditorApp {
       const cam = this.cameraCtrl.update(aspect, deltaSec);
       const tRenderStart = performance.now();
       this.renderer.beginFrame(timeSec, deltaSec, this.frameId);
+      this.sceneWorkspace.scene.streamingFocusNodeId = this.activeResourceEditor?.previewRootNodeId
+        ?? this.sceneWorkspace.getSelectedObject()?.nodeId;
       this.renderer.render(this.sceneWorkspace.scene, [cam]);
       const tRenderEnd = performance.now();
       this._cpuUpdateAccumMs += tRenderStart - tUpdateStart;
@@ -890,6 +950,7 @@ export class EditorApp {
   async dispose() {
     this.running = false;
     if (this.rafId) cancelAnimationFrame(this.rafId);
+    if (this.refreshOnFocus) window.removeEventListener('focus',this.refreshOnFocus);
     window.removeEventListener('keydown', this._onKeyDown);
     window.removeEventListener('resize', this._onResize);
     if (Array.isArray(this._splitterDisposers)) {
@@ -899,7 +960,9 @@ export class EditorApp {
     if (typeof document !== 'undefined') {
       document.body?.classList?.remove('ed-is-resizing');
     }
+    if (this.resources) this.resources.streaming.onEvent = null;
     this._logPanelEl?.remove();
+    this._logRows = null;
     this._logPanelEl = null;
     if (this.pieSession) await this.stopPlay();
     if (this.activeResourceEditor) await this.closeResourceEditor();

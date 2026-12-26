@@ -104,7 +104,7 @@ projects/ChineseChess/
 │   └── textures/
 │       └── chinese_chess_chars_512.png     # 原始 PNG 贴图
 └── Assets/
-    ├── index.json                          # HttpFileSystem 资产索引清单
+    ├── index.json                          # 发布和服务端清单
     └── textures/
         └── chinese_chess_chars_512.ktx2    # 对应路径的 ASTC KTX2 运行期贴图
 ```
@@ -129,18 +129,10 @@ projects/ChineseChess/
   *(注：当前引擎 `KTX2Parser` 支持无超压缩 `KTX_SS_NONE` 的原生 ASTC 4×4/6×6/8×8/10×10（UNORM/SRGB）与未压缩 RGBA8/RGBA16F，详情见 [LastDance/KTX2Parser.md](./LastDance/KTX2Parser.md)。)*
 
 #### 客户端运行期资产加载约定
-1. 在 `projects/<ProjectName>/Assets/index.json` 中登记运行期文件路径与字节大小：
-   ```json
-   {
-     "files": [
-       { "path": "/Assets/textures/example.ktx2", "size": 349968 }
-     ]
-   }
-   ```
-2. 客户端初始化时通过 `HttpFileSystem` 挂载到 VFS `/Assets/`（发布期可无缝替换为 `ManifestManager` + `.pak`）：
+1. Web 客户端无需预加载全局目录。贴图分档关系只读基础 KTX2 的 [OWGE.streaming](./LastDance/TextureStreaming.md)。
+2. 对于直接托管的项目，按路径挂载 HTTP。可选文件用异步存在性查询，必需文件直接经 VFS 读取。
    ```js
    const httpFS = new HttpFileSystem({ baseUrl: '.', label: 'ProjectHttpFS' });
-   await httpFS.loadIndex('./Assets/index.json');
    resources.vfs.mount('/Assets/', httpFS, 10);
    ```
 3. 业务代码统一使用 VFS 逻辑路径调用 `ResourceManager` 加载，不手写裸 `fetch`：

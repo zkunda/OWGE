@@ -10,6 +10,9 @@
 - **面向 AI 的工程护栏**：
   - 统一接入 WebGPU `pushErrorScope('validation')` / `uncapturederror` 监听与 `shaderModule.getCompilationInfo()` 错误定位。
   - Uniform / Storage Buffer 采用显式 16 字节对齐约定与集中偏移定义，杜绝 JS 与 WGSL 内存布局错位。
+- **资产格式与 Web 流式红线**：
+  - **零自定义二进制容器，优先标准格式**：描述与索引数据统一用 **JSON**（人类与 AI 直读），图像/高度/权重/烘焙光照等 2D 网格数据统一用标准 **`.ktx2`**，几何统一用 **`.glb`**。
+  - **严控 Web 首屏传输与显存上限**：按数据性质与能否 Mip 降精度决定传输策略——可降采样的大体量贴图走 `TextureStreaming` Mip 分档加载与固定上限的显存池；不可降精度的小文件整文件直传，网络合批与首包归档直接复用现有 `AssetBatch`（`<= 64 KB` 自动攒批）与 `LDPAK`，不重复造新网络/归档协议。
 
 ---
 

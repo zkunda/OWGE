@@ -8,6 +8,8 @@ import { PagedSlabAllocator } from '../rhi/PagedSlabAllocator.js';
 import { VirtualFileSystem, MemoryFileSystem } from './VirtualFileSystem.js';
 import { ElectronLocalFileSystem } from './ElectronLocalFileSystem.js';
 import { ManifestManager } from './ManifestManager.js';
+import { TextureStreaming } from './TextureStreaming.js';
+import { HttpFileSystem } from './HttpFileSystem.js';
 import { TextureStore } from './TextureStore.js';
 import { MeshAndGLBLoader, createBoxMesh, createSphereMesh, createCylinderMesh } from './MeshAndGLBLoader.js';
 import { AnimationResourceStore, ClipPosePoolAllocator } from './AnimationResourceStore.js';
@@ -93,6 +95,7 @@ export class ResourceManager {
     this._mipmapBindGroupLayout = null;
     this._mipmapPipelines = new Map();
 
+    this.streaming = new TextureStreaming(this);
     this._textureStore = new TextureStore(this);
     this._meshLoader = new MeshAndGLBLoader(this);
     this._animStore = new AnimationResourceStore(this);
@@ -125,6 +128,7 @@ export class ResourceManager {
     await localFS.init();
     this.vfs.mountOverlay(localFS, priority);
     this.electronLocalFS = localFS;
+    localFS.onRefresh = () => this.streaming.refresh();
     return localFS;
   }
 
@@ -134,6 +138,16 @@ export class ResourceManager {
   async mountWebAssets({ manifestUrl = './manifest.json', fetchImpl, cacheDB, baseUrl } = {}) {
     const manager = new ManifestManager(this.vfs, { fetchImpl, cacheDB, baseUrl });
     await manager.loadRootManifest(manifestUrl);
+    const spec = manager.rootManifest?.httpAssets;
+    if (spec) {
+      const boot = manager.mountedPaks.get('boot')?.provider;
+      if (boot) boot.stripAssets = true;
+      const http = new HttpFileSystem({
+        baseUrl:manager._resolveUrl(spec.baseUrl), fetchImpl, batch:spec.batch, stripAssets:true
+      });
+      this.vfs.mount('/',http,spec.priority ?? -10);
+      this.httpFS = http;
+    }
     this.manifestManager = manager;
     return manager;
   }
@@ -238,6 +252,7 @@ export class ResourceManager {
   }
 
   dispose() {
+    this.streaming.dispose();
     for (const m of this.meshes) {
       if (!m) continue;
       m.vertexBuffer?.destroy();

@@ -250,7 +250,7 @@ export class DemoApp {
       roughness: 0.22,
       persistent: true,
     });
-    const cargoMat = resources.vfs.exists('/materials/cargo_pulse.material.json')
+    const cargoMat = await resources.vfs.existsAsync('/materials/cargo_pulse.material.json')
       ? await resources.loadMaterial('/materials/cargo_pulse.material.json', { persistent: true })
       : resources.createMaterial({
           label: 'CargoHookMat',
@@ -470,7 +470,7 @@ export class DemoApp {
 
     // === Scene 3：GLB 千级动画蒙皮压测场景 ===
     const stressGlbPath = '/Player_Child/Player_Child.glb';
-    if (resources.vfs.exists(stressGlbPath)) {
+    if (await resources.vfs.existsAsync(stressGlbPath)) {
       if (this.hudEl) {
         this.hudEl.textContent = `LastDance Engine — Loading ${stressGlbPath} (52 PNGs + 1659 animations)...`;
       }

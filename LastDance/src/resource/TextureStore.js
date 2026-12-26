@@ -3,7 +3,6 @@
  */
 
 import { normalizeLogicalPath } from './VirtualFileSystem.js';
-import { readKTX2HeaderFromHandle, readKTX2LevelData } from './KTX2Parser.js';
 
 export class TextureStore {
   /**
@@ -97,7 +96,7 @@ export class TextureStore {
       key,
       label,
       texture,
-      view: view || texture.createView(),
+      view: view || texture?.createView() || null,
       width,
       height,
       format,
@@ -121,15 +120,28 @@ export class TextureStore {
     return hit && !hit.disposed ? hit : null;
   }
 
+  streamingEntry(normPath, persistent = false) {
+    if (!/\.ktx2$/i.test(normPath)) return null;
+    const handle = this.rm.vfs.resolveHandle(normPath);
+    const canonical = handle?.provider.canonicalPath?.(normPath) ?? normPath;
+    const key = this.makeTextureCacheKey(canonical,{colorSpace:'ktx2',mipmapped:true});
+    const old = this.rm._textureCache.get(key);
+    if (old && !old.disposed) return old;
+    const entry = this.registerTexture({key,label:normPath,texture:null,width:0,height:0,persistent});
+    try { return this.rm.streaming.attach(entry); }
+    catch (err) { this.releaseTexture(entry,true); throw err; }
+  }
+
   /**
-   * 通过 VFS 加载纹理（支持开源 .ktx2 容器按 Mip readRange 流式上传，以及 PNG/WebP/JPG + GPU Blit Mipmap 生成）
+   * 通过 VFS 加载纹理（从基础 KTX2 的 KVD 发现增量，以及 PNG/WebP/JPG + GPU Blit Mipmap 生成）
    * @param {string} logicalPath
    * @param {{ colorSpace?: 'linear' | 'srgb', mipmapped?: boolean, persistent?: boolean }} [options]
    */
   async loadTexture(logicalPath, { colorSpace = 'linear', mipmapped = true, persistent = false } = {}) {
     const normPath = normalizeLogicalPath(logicalPath);
-    const isKTX2 = normPath.toLowerCase().endsWith('.ktx2');
-    const cacheOpts = isKTX2 ? { colorSpace: 'ktx2', mipmapped: true } : { colorSpace, mipmapped };
+    const entry = this.streamingEntry(normPath,persistent);
+    if (entry) return this.rm.streaming.base(entry);
+    const cacheOpts = {colorSpace,mipmapped};
 
     return this.loadSharedTexture(normPath, cacheOpts, async () => {
       const handle = this.rm.vfs.resolveHandle(normPath);
@@ -137,55 +149,8 @@ export class TextureStore {
         throw new Error(`[ResourceManager] Texture not found in VFS: ${normPath}`);
       }
 
-      if (isKTX2) {
-        return this._loadKTX2Texture(normPath, handle, persistent);
-      }
       return this._loadImageTexture(normPath, handle, { colorSpace, mipmapped, persistent });
     });
-  }
-
-  async _loadKTX2Texture(normPath, handle, persistent) {
-    const { gpu } = this.rm;
-    const { device } = gpu;
-    const header = await readKTX2HeaderFromHandle(handle);
-    const { formatInfo } = header;
-
-    if (formatInfo.isASTC && !gpu.supportsASTC) {
-      throw new Error(
-        `[ResourceManager] Device does not support ASTC texture format "${formatInfo.gpuFormat}" for ${normPath}`
-      );
-    }
-
-    const texture = device.createTexture({
-      label: normPath,
-      size: [header.width, header.height, 1],
-      mipLevelCount: header.levelCount,
-      format: formatInfo.gpuFormat,
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-
-    let totalBytes = 0;
-    for (let level = header.levelCount - 1; level >= 0; level--) {
-      const lvl = header.levels[level];
-      const buf = await readKTX2LevelData(handle, header, level);
-      totalBytes += buf.byteLength;
-      device.queue.writeTexture(
-        { texture, mipLevel: level },
-        new Uint8Array(buf),
-        { bytesPerRow: lvl.bytesPerRow, rowsPerImage: lvl.rowsPerImage },
-        [lvl.copyWidth, lvl.copyHeight, 1]
-      );
-    }
-
-    return {
-      label: normPath,
-      texture,
-      width: header.width,
-      height: header.height,
-      format: formatInfo.gpuFormat,
-      byteSize: totalBytes,
-      persistent,
-    };
   }
 
   async _loadImageTexture(normPath, handle, { colorSpace, mipmapped, persistent }) {
@@ -478,6 +443,7 @@ export class TextureStore {
     entry.refCount = Math.max(0, entry.refCount - 1);
     if (force || (!entry.persistent && entry.refCount === 0)) {
       entry.disposed = true;
+      if (entry.stream) rm.streaming.remove(entry);
       if (entry.key && rm._textureCache.get(entry.key) === entry) {
         rm._textureCache.delete(entry.key);
       }

@@ -48,7 +48,8 @@ export class StandaloneFramework {
     this.input = new PlayerInput({
       canvas: this.canvas,
       onToggleWireframe: () => {
-        this.loaded?.scene?.physicsDebugDraw?.toggleStaticWireframe?.();
+        if (this.loaded?.scene) this.loaded.scene.streamingPlayerNodeId = INVALID_ID;
+    this.loaded?.scene?.physicsDebugDraw?.toggleStaticWireframe?.();
         this.onStatusChange?.(this.getStatusText());
       },
       onResetPosition: () => {
@@ -125,6 +126,7 @@ export class StandaloneFramework {
       loaded.playerNodeId !== undefined && loaded.playerNodeId !== INVALID_ID
         ? loaded.playerNodeId
         : scene.createNode({ pos: this.spawnPos });
+    scene.streamingPlayerNodeId = this.playerNodeId;
     if (loaded.playerBlackboard && this.playerNodeId !== INVALID_ID) {
       this.renderSync.bind(this.playerNodeId, loaded.playerBlackboard);
     }

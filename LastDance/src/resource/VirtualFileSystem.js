@@ -63,29 +63,55 @@ export function toArrayBuffer(data) {
   throw new Error('[VFS] Expected ArrayBuffer or ArrayBufferView');
 }
 
-/**
- * 锁定到具体 Provider 实例的文件句柄
- */
+export function missingFile(path) {
+  return Object.assign(new Error('[VFS] File not found: ' + path), {code: 'ENOENT',path});
+}
+
+// Snapshot the route at resolution, pin the winner on the first successful read.
 export class FileHandle {
-  /**
-   * @param {string} logicalPath
-   * @param {object} provider
-   */
-  constructor(logicalPath, provider) {
+  constructor(logicalPath, provider, candidates = [provider]) {
     this.logicalPath = logicalPath;
     this.provider = provider;
+    this.candidates = candidates;
+    this.locked = false;
+    this.selecting = null;
   }
 
   stat() {
-    return this.provider.stat(this.logicalPath);
+    return this.provider.stat?.(this.logicalPath) ?? null;
   }
 
-  readAll() {
-    return this.provider.readAll(this.logicalPath);
+  async _read(method, args) {
+    const read = provider => provider[method](this.logicalPath, ...args);
+    if (this.locked) return read(this.provider);
+    if (this.selecting) {
+      await this.selecting;
+      return read(this.provider);
+    }
+    this.selecting = (async () => {
+      for (const provider of this.candidates) {
+        if (provider !== this.provider && provider.has(this.logicalPath) === false) continue;
+        try {
+          const data = await read(provider);
+          this.provider = provider;
+          this.locked = true;
+          return data;
+        } catch (err) {
+          if (err?.code !== 'ENOENT') throw err;
+        }
+      }
+      throw missingFile(this.logicalPath);
+    })();
+    try { return await this.selecting; }
+    finally { this.selecting = null; }
+  }
+
+  readAll(options = {}) {
+    return this._read('readAll', [options]);
   }
 
   readRange(offset, length) {
-    return this.provider.readRange(this.logicalPath, offset, length);
+    return this._read('readRange', [offset, length]);
   }
 
   async readText() {
@@ -145,7 +171,7 @@ export class MemoryFileSystem {
     const path = normalizeLogicalPath(logicalPath);
     const bytes = this._files.get(path);
     if (!bytes) {
-      throw new Error(`[MemoryFileSystem] File not found: ${path}`);
+      throw missingFile(path);
     }
     return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
   }
@@ -154,7 +180,7 @@ export class MemoryFileSystem {
     const path = normalizeLogicalPath(logicalPath);
     const bytes = this._files.get(path);
     if (!bytes) {
-      throw new Error(`[MemoryFileSystem] File not found: ${path}`);
+      throw missingFile(path);
     }
     const start = Math.max(0, Math.min(bytes.byteLength, Math.floor(Number(offset) || 0)));
     const len = Math.max(0, Math.floor(Number(length) || 0));
@@ -225,80 +251,78 @@ export class VirtualFileSystem {
     return true;
   }
 
-  /**
-   * 解析并锁定到具体 Provider 的 FileHandle
-   * @param {string} logicalPath
-   * @returns {FileHandle | null}
-   */
+  // Overlay priority precedes prefix specificity. Never let an unknown HTTP
+  // candidate displace a higher-priority hit or hide the lower fallback.
+  *providers(path) {
+    const seen = new Set();
+    const unique = function* (list) {
+      for (const {provider} of list ?? []) {
+        if (seen.has(provider)) continue;
+        seen.add(provider);
+        yield provider;
+      }
+    };
+    yield* unique(this._overlays);
+    for (let idx = path.lastIndexOf('/'); idx >= 0; idx = path.lastIndexOf('/',idx-1)) {
+      yield* unique(this._mounts.get(path.slice(0,idx+1)));
+      if (!idx) break;
+    }
+  }
+
   resolveHandle(logicalPath) {
     const path = normalizeLogicalPath(logicalPath);
-
-    // 1. 全局覆盖栈（高优先级优先）
-    for (let i = 0; i < this._overlays.length; i++) {
-      const { provider } = this._overlays[i];
-      if (provider.has(path)) {
-        return new FileHandle(path, provider);
-      }
+    const route = this.providers(path);
+    for (const provider of route) {
+      if (provider.has(path) === false) continue;
+      // Snapshot ordering only. Probe lower layers lazily after a miss.
+      return new FileHandle(path,provider,[provider,...route]);
     }
-
-    // 2. 最长前缀挂载表（从最深父目录逐级回溯至 '/'）
-    let slashIdx = path.lastIndexOf('/');
-    while (slashIdx >= 0) {
-      const prefix = path.slice(0, slashIdx + 1);
-      const list = this._mounts.get(prefix);
-      if (list) {
-        for (let i = 0; i < list.length; i++) {
-          const { provider } = list[i];
-          if (provider.has(path)) {
-            return new FileHandle(path, provider);
-          }
-        }
-      }
-      if (slashIdx === 0) break;
-      slashIdx = path.lastIndexOf('/', slashIdx - 1);
-    }
-
     return null;
   }
 
   exists(logicalPath) {
-    return this.resolveHandle(logicalPath) !== null;
+    const path = normalizeLogicalPath(logicalPath);
+    for (const provider of this.providers(path)) if (provider.has(path) === true) return true;
+    return false;
+  }
+
+  async existsAsync(logicalPath) {
+    const path = normalizeLogicalPath(logicalPath);
+    for (const provider of this.providers(path)) {
+      const known = provider.has(path);
+      if (known === false) continue;
+      if (known === true) return true;
+      if (provider.probe) {
+        if (await provider.probe(path)) return true;
+      } else {
+        try { await provider.readAll(path); return true; }
+        catch (err) { if (err?.code !== 'ENOENT') throw err; }
+      }
+    }
+    return false;
   }
 
   stat(logicalPath) {
-    const handle = this.resolveHandle(logicalPath);
-    return handle ? handle.stat() : null;
+    return this.resolveHandle(logicalPath)?.stat() ?? null;
   }
 
-  async readAll(logicalPath) {
+  async readAll(logicalPath, options = {}) {
     const handle = this.resolveHandle(logicalPath);
-    if (!handle) {
-      throw new Error(`[VFS] File not found: ${normalizeLogicalPath(logicalPath)}`);
-    }
-    return handle.readAll();
+    if (!handle) throw missingFile(logicalPath);
+    return handle.readAll(options);
   }
 
   async readRange(logicalPath, offset, length) {
     const handle = this.resolveHandle(logicalPath);
-    if (!handle) {
-      throw new Error(`[VFS] File not found: ${normalizeLogicalPath(logicalPath)}`);
-    }
+    if (!handle) throw missingFile(logicalPath);
     return handle.readRange(offset, length);
   }
 
   async readText(logicalPath) {
-    const handle = this.resolveHandle(logicalPath);
-    if (!handle) {
-      throw new Error(`[VFS] File not found: ${normalizeLogicalPath(logicalPath)}`);
-    }
-    return handle.readText();
+    return textDecoder.decode(await this.readAll(logicalPath));
   }
 
   async readJSON(logicalPath) {
-    const handle = this.resolveHandle(logicalPath);
-    if (!handle) {
-      throw new Error(`[VFS] File not found: ${normalizeLogicalPath(logicalPath)}`);
-    }
-    return handle.readJSON();
+    return JSON.parse(await this.readText(logicalPath));
   }
 }

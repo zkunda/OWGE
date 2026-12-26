@@ -10,11 +10,25 @@ contextBridge.exposeInMainWorld('fsAPI', {
     getDirectory: () => ipcRenderer.invoke('dialog:getDirectory')
 });
 
+// Coalesce bursts of texture events and drain before the window-close acknowledgement.
+let logBatch = [];
+function sendEditorLogs() {
+  if (!logBatch.length) return;
+  ipcRenderer.send('editor:log', logBatch);
+  logBatch = [];
+}
+
 contextBridge.exposeInMainWorld("electronAPI", {
+  appendEditorLog: (time, level, message) => {
+    if (!logBatch.length) queueMicrotask(sendEditorLogs);
+    logBatch.push({time, level, message});
+    if (logBatch.length >= 256) sendEditorLogs();
+  },
   onWindowWillClose: (callback) => {
     ipcRenderer.on('window-close', callback);
   },
   windowCloseReady: () => {
+    sendEditorLogs();
     ipcRenderer.send('close-window-ready');
   },
   onMenuAction: (callback) => {

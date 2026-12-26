@@ -210,6 +210,17 @@ body.ed-is-resizing * {
   gap: 1px;
 }
 
+.ed-log-debug {
+  display: flex;
+  align-items: center;
+  width: fit-content;
+  gap: 4px;
+  cursor: pointer;
+  pointer-events: auto;
+  color: #c8c8c8;
+  margin-bottom: 3px;
+}
+
 .ed-log-row {
   display: flex;
   align-items: baseline;
@@ -226,6 +237,7 @@ body.ed-is-resizing * {
 }
 
 .ed-log-msg {
+  pointer-events: auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;

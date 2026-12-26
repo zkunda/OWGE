@@ -37,7 +37,7 @@
 
 ### 2.1 统一 Provider 接口原语
 所有文件系统实现（`PakFileSystem`、`HttpFileSystem`、`MemoryFileSystem`、`ElectronLocalFileSystem`）统一暴露：
-- `has(logicalPath): boolean`（必须为同步内存 O(1) 或基于清单索引，避免逐层试探引发大量 HTTP 404 请求）
+- `has(logicalPath): true | false | null` 同步返回已知存在、确定缺失、尚待实际读取。HTTP 默认无需清单，只有显式调用 `setIndex/loadIndex` 才切换到限定清单模式。
 - `stat(logicalPath): { size: number } | null`
 - `readAll(logicalPath): Promise<ArrayBuffer>`
 - `readRange(logicalPath, offset, length): Promise<ArrayBuffer>`（**现阶段内存 `.pak` 直接做 `buffer.slice(...)`；保留该原语使上层与未来大包 HTTP Range 完全兼容，零改动迁移**）
@@ -46,17 +46,21 @@
 避免将几百个小 `.pak` 塞进扁平线性搜索列表，也避免写死路径截断层数：
 
 1. **全局覆盖栈（Global Overlay Stack，通常 1~3 层，高优先级优先）**：
-   - 如 `[ElectronLocalDevFS (priority: 1000), global_patch.pak (priority: 999), fallback_http_repo (priority: -1)]`。
-   - 用于开发期散文件热替换、紧急全服补丁包、或开发环境兜底仓库。
+   - 如 `[ElectronLocalDevFS (priority: 1000), global_patch.pak (priority: 999)]`。
+   - 用于开发期散文件热替换、紧急全服补丁包。HTTP 兜底仓库默认挂在根前缀并使用低优先级。
 2. **最长前缀挂载表（Longest Prefix Walk，`Map<mountPrefix, MountNode[]>`）**：
    - 每个包或子清单在 `manifest` 中显式声明自己的 `mount` 前缀（如 `"/"`、`"/characters/"`、`"/characters/hero_001/"`、`"/maps/forest/trees/"`）。
    - 查找 `/characters/hero_001/textures/albedo.ktx2` 时，使用 `lastIndexOf('/')` 从最深父目录逐级剥离回溯查 `Map`：
      1. `/characters/hero_001/textures/` → 未命中
      2. `/characters/hero_001/` → **命中 `hero_001.pak`**（若找不到或需要继续兜底，再向 `/characters/` → `/` 回溯）
-   - 查找复杂度仅取决于目录深度 D（通常 2~5 次哈希查询），与 `.pak` 总数量无关。
+   - 前缀查询次数取决于目录深度 D（通常 2~5 次哈希查询）。候选快照的开销取决于覆盖层和匹配前缀下的挂载数量。
 
 ### 2.3 句柄锁定（`FileHandle`）
-分次读取同一资产（如首帧读二级 Texture Header，后续再按偏移 `readRange` 读高级 Mip）时，首次 `resolve` 返回绑定具体 Provider 实例的 `FileHandle`，避免中途热挂载新包导致“旧 Header + 新 Mip”撕裂。
+同一前缀内按 priority 降序查找。一次解析为同一路径捕获候选快照，同一 Provider 只访问一次。跳过明确缺失项，未知项原位保留。普通读取直接 GET，禁止全局预检或并发竞速。仅 HTTP 404/410、文件缺失错误允许继续，取消、网络错误、403、416、5xx 和内容校验失败原样上报。所有候选缺失才返回 VFS 文件不存在错误。
+
+`resolveHandle()` 可返回待解析的 FileHandle。首次读取成功后锁定该 Provider，后续 Range 读取不跨层拼接。多个并发读取共享首次选择结果。同步 `exists()` 只表示已知存在，`stat()` 可返回 null，不跨过未知高优先级来源借用低层元数据。可选 sidecar 使用 `await vfs.existsAsync(path)`，HTTP 按需 HEAD，普通必需资源直接读。
+
+发布清单 `httpAssets` 只配置挂载地址与可选 Batch 参数。客户端不自动下载 `Assets/index.json`。首包按自身挂载优先级参与同一搜索。每个增量文件也从 VFS 顶层重新查找，以基础 KTX2 的描述校验所获版本。
 
 ---
 
@@ -110,7 +114,8 @@
 放弃自定义 `.ldtex`，直接采用 Khronos 开源标准 **`.ktx2`** 作为压缩与预生成 Mipmap 的贴图容器（零依赖纯 JS 解析 Header 与 Level Index）：
 - **天然适配 `readRange` 流式读取**：
   - 固定 **80 B Header**（含 `vkFormat`、`pixelWidth`、`pixelHeight`、`levelCount`、`supercompressionScheme`）紧跟 **`levelCount × 24 B` Level Index**（记录每级 Mip 的 `byteOffset`、`byteLength`、`uncompressedByteLength`）。
-  - KTX 2.0 规范强制 Mip 数据按 **从小到大（低清 Mip 在前，高清 Mip 0 在后）** 排列，天然满足 Mip Tail 前置，通过 `FileHandle.readRange()` 即可先拉低清出图、按需再拉高清级。
+  - KTX 2.0 规范强制 Mip 数据按 **从小到大（低清 Mip 在前，高清 Mip 0 在后）** 排列，当前加载器按此顺序读完所有层才返回。
+- **Web 分档加载**：见 [Texture Streaming 设计与 TODO](./TextureStreaming.md)，包括独立文件、显存替换、可选 Batch 和 IndexedDB 缓存。
 - **格式支持范围**：原生映射 `VK_FORMAT_ASTC_*`（ASTC 4×4/6×6/8×8/10×10，UNORM/SRGB）与未压缩 `VK_FORMAT_R8G8B8A8_UNORM/SRGB`、`VK_FORMAT_R16G16B16A16_SFLOAT`。
 
 ---

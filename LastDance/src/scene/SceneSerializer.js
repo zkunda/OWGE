@@ -595,6 +595,30 @@ export function topoSortNodes(nodes) {
   return sorted;
 }
 
+// Resolve per-instance overrides without mutating the shared GLB. Both the editor
+// and runtime call this before creating mesh nodes (including skinned groups).
+export async function resolveMeshMaterials(resources, glb, mesh, assets = null) {
+  if (!glb || !mesh || (mesh.material == null && !mesh.materialOverrides)) return glb;
+  const resolve = ref => typeof ref === 'number' ? assets?.materials?.[ref] : ref;
+  const common = resolve(mesh.material);
+  const overrides = mesh.materialOverrides ?? {};
+  const replacements = new Map();
+  await Promise.all(glb.materials.map(async (mat, index) => {
+    const file = resolve(overrides[mat.label] ?? overrides[index]) ?? common;
+    if (file) replacements.set(mat, await resources.loadMaterial(file, { awaitTextures: false }));
+  }));
+  const replace = mat => replacements.get(mat) ?? mat;
+  return {
+    ...glb,
+    materials: glb.materials.map(replace),
+    meshes: glb.meshes.map(group => ({
+      ...group,
+      materials: group.materials.map(replace),
+      primitives: group.primitives.map(prim => ({ ...prim, material: replace(prim.material) })),
+    })),
+  };
+}
+
 // --- 5 阶段确定性 Scene 加载器 ---
 
 /**
@@ -676,7 +700,7 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
       loadedModels.set(p, await resources.loadGLB(p, { lazyAnimations: true, mergeSubMeshes: true }));
     }),
     ...Array.from(materialPaths).map(async (p) => {
-      loadedMaterials.set(p, await resources.loadMaterial(p));
+      loadedMaterials.set(p, await resources.loadMaterial(p, {awaitTextures:false}));
     }),
     ...Array.from(animSMPaths).map(async (p) => {
       loadedAnimSMs.set(p, await resources.loadAnimSM(p));
@@ -735,7 +759,7 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
     let nodeId = INVALID_ID;
 
     if (meshComp?.src) {
-      const glbAsset = loadedModels.get(meshComp.src);
+      const glbAsset = await resolveMeshMaterials(resources, loadedModels.get(meshComp.src), meshComp);
       const animComp = n.components.animation;
       if (glbAsset?.skeletons?.length > 0 && animComp) {
         const animInst = scene.animations.instantiateGLB(glbAsset, {
@@ -974,6 +998,7 @@ export async function loadSceneFromData(gpu, resources, sceneDoc, options = {}) 
         animSM: animSMs.get(n.id) ?? null,
         blackboard: blackboards.get(n.id) ?? null,
       });
+      if (!characterControllers.size) scene.streamingPlayerNodeId = nodeId;
       characterControllers.set(n.id, cc);
       if (cc.character) {
         physics.kccs.set(n.id, cc.character);

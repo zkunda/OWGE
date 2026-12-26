@@ -7,7 +7,7 @@
  * - 支持 `refreshIndex()` 手动刷新本地开发期新增/修改的文件清单
  */
 
-import { normalizeLogicalPath, toArrayBuffer } from './VirtualFileSystem.js';
+import { missingFile, normalizeLogicalPath, toArrayBuffer } from './VirtualFileSystem.js';
 
 export class ElectronLocalFileSystem {
   /**
@@ -18,6 +18,7 @@ export class ElectronLocalFileSystem {
     this.label = label;
     this.root = null;
     this.rootExists = false;
+    this.onRefresh = null;
     this._initialized = false;
     /** @type {Map<string, { size: number, mtimeMs?: number }>} */
     this._index = new Map();
@@ -53,42 +54,49 @@ export class ElectronLocalFileSystem {
     }
 
     const entries = await this.bridge.listIndex();
-    this._index.clear();
+    const refreshed = new Map();
     if (Array.isArray(entries)) {
       for (const entry of entries) {
         const normPath = normalizeLogicalPath(entry.path);
-        this._index.set(normPath, {
+        refreshed.set(normPath, {
           size: entry.size ?? 0,
           mtimeMs: entry.mtimeMs ?? 0,
         });
       }
     }
+    this._index = refreshed;
     this._initialized = true;
+    this.onRefresh?.();
     return this._index.size;
   }
 
+  canonicalPath(path) {
+    const key = normalizeLogicalPath(path);
+    return this._index.has(key) ? key : key.replace(/^\/Assets\//,'/');
+  }
+
   has(logicalPath) {
-    return this._index.has(normalizeLogicalPath(logicalPath));
+    return this._index.has(this.canonicalPath(logicalPath));
   }
 
   stat(logicalPath) {
-    const meta = this._index.get(normalizeLogicalPath(logicalPath));
-    return meta ? { size: meta.size, mtimeMs: meta.mtimeMs } : null;
+    const meta = this._index.get(this.canonicalPath(logicalPath));
+    return meta ? {...meta} : null;
   }
 
   async readAll(logicalPath) {
-    const path = normalizeLogicalPath(logicalPath);
+    const path = this.canonicalPath(logicalPath);
     if (!this._index.has(path)) {
-      throw new Error(`[ElectronLocalFileSystem] File not found: ${path}`);
+      throw missingFile(path);
     }
     const raw = await this.bridge.readAll(path);
     return toArrayBuffer(raw);
   }
 
   async readRange(logicalPath, offset, length) {
-    const path = normalizeLogicalPath(logicalPath);
+    const path = this.canonicalPath(logicalPath);
     if (!this._index.has(path)) {
-      throw new Error(`[ElectronLocalFileSystem] File not found: ${path}`);
+      throw missingFile(path);
     }
     const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
     const safeLength = Math.max(0, Math.floor(Number(length) || 0));

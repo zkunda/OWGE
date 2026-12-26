@@ -41,12 +41,11 @@
 
 ## 3. 流式读取与 `ResourceManager.loadTexture()` 管线
 
-### 3.1 `.ktx2` 加载路径（`_loadKTX2Texture`）
-1. 通过 `vfs.resolveHandle(normPath)` 锁定 `FileHandle`；
-2. `readKTX2HeaderFromHandle(handle)` 仅调用两次 `readRange`（`[0, 80)` 与 `[80, 80 + levelCount * 24)`），不触发整文件读取；
-3. 若格式为 ASTC 且 `!gpu.supportsASTC`，抛出明确异常供上层回退未压缩资产；
-4. 创建带 `mipLevelCount: header.levelCount` 的 `GPUTexture`；
-5. 按物理存储顺序从最小级（`levelCount - 1`）到最大级（`0`）依次调用 `readKTX2LevelData()` + `queue.writeTexture()` 上传，并统计精确显存字节数 `gpuTextureBytes`。
+### 3.1 基础 KTX2 与 KVD
+
+TextureStore 对基础文件使用单次完整读取，先解析标准 Header、Level Index，再读取 `kvdByteOffset` 和 `kvdByteLength` 指定的键值区。每项为小端 uint32 长度、UTF-8 键、零终止字节、值和四字节对齐填充。写入时按键字节顺序排列，保留其他键的原始值。头部及索引的独立 Range API 仍供工具使用。
+
+`OWGE.streaming` 的 UTF-8 JSON 值是跨文件分组的唯一权威描述，字段与示例见 [TextureStreaming.md §2](./TextureStreaming.md)。无此键即普通贴图。拒绝重复键、越界、非法版本、越级目录、尺寸或层链不连续；不得以文件名猜测或全局索引补全。增量文件只保存自身的标准 Mip 数据和普通元数据，不递归描述其他组。
 
 ### 3.2 普通图片加载路径（`_loadImageTexture`：`.png` / `.webp` / `.jpg`）
 1. 通过 `handle.readAll()` 读取文件字节；
@@ -63,6 +62,5 @@
 ## 4. 当前边界与演进方向
 
 - **已支持**：`supercompressionScheme === 0` 的未压缩与原生 ASTC `.ktx2`、全量 Mip 按需 `readRange` 上传、普通图片解码与 GPU Blit Mipmap 生成、显存预算统计与延迟销毁。
-- **未来演进**：
-  - 按相机距离分阶段升级 `GPUTexture`（先只上传低清 Mip Tail，走近后再 `readRange` 拉取 Mip `0..k` 并 `copyTextureToTexture` 迁移旧 Mip）；
-  - 若未来需要单文件跨端转码，可按需接入 BasisU / Zstd 超级压缩解码器。
+- [Web 贴图流式加载设计与 TODO](./TextureStreaming.md) 采用独立 KTX2 分组、完整 GET 和按玩家距离升级 GPUTexture。独立 Range 解析 API 继续保留。
+- 若未来需要单文件跨端转码，可按需接入 BasisU / Zstd 超级压缩解码器。

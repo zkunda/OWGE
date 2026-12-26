@@ -1,6 +1,7 @@
-import { app, BrowserWindow, ipcMain, Menu, MenuItem, dialog, nativeImage} from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, MenuItem, dialog, nativeImage, shell} from 'electron';
 import path from 'node:path';
 import fs from 'node:fs';
+import { EditorLogFile } from './LastDance/Editor/Core/EditorLogFile.js';
 import { fileURLToPath } from 'url';
 import { createBattleServer } from './server/src/index.js';
 
@@ -235,6 +236,7 @@ async function scanVfsDirectory(dirPath, relPrefix = '', results = []) {
   }
   return results;
 }
+let editorLog;
 var mainWin = undefined;
 var reloading = true;
 let managedBattleServer = null;
@@ -302,12 +304,17 @@ const createWindow = () => {
       win.loadFile(entryHtml);
     }
     //win.webContents.openDevTools();
+    let closing = false;
     win.on('close', (e) => {
       e.preventDefault();
+      if (closing) return;
+      closing = true;
       
       win.webContents.send('window-close');
 
-      ipcMain.once('close-window-ready', ()=>{
+      ipcMain.once('close-window-ready', async ()=>{
+        await editorLog.flush();
+        if (win.isDestroyed()) return;
         win.removeAllListeners();
         win.webContents.closeDevTools();
         win.webContents.removeAllListeners();
@@ -381,6 +388,18 @@ function buildEditorApplicationMenu() {
           checked: false,
           click: () => sendAction('toggle-log-view'),
         },
+        {
+          label: '打开日志目录',
+          click: async () => {
+            try {
+              await fs.promises.mkdir(editorLog.directory, {recursive:true});
+              const error = await shell.openPath(editorLog.directory);
+              if (error) throw new Error(error);
+            } catch (err) {
+              dialog.showErrorBox('无法打开日志目录', err.message);
+            }
+          },
+        },
       ],
     },
   ];
@@ -388,6 +407,15 @@ function buildEditorApplicationMenu() {
 }
 
 app.whenReady().then(() => {
+    const logRoot = app.isPackaged ? app.getPath('userData') : __dirname;
+    editorLog = new EditorLogFile(path.join(logRoot, 'Saved', 'Logs'));
+    const editorPage = path.join(__dirname, 'LastDance', 'Editor', 'index.html');
+    ipcMain.on('editor:log', (event, records) => {
+      if (event.sender !== mainWin?.webContents || event.senderFrame !== event.sender.mainFrame) return;
+      const url = new URL(event.senderFrame.url);
+      if (url.protocol !== 'file:' || fileURLToPath(url) !== editorPage || !Array.isArray(records)) return;
+      editorLog.append(records).catch(err => console.error('[EditorLog]',err));
+    });
     const initialProject = resolveInitialProject();
     lastDanceAssetsRoot = initialProject.assetsDir;
     activeProjectId = initialProject.id;

@@ -278,6 +278,9 @@
 - `localOffset` / `targetOffset`、`maxParticles`、`rate`、`startColor` / `endColor`、`startSize` / `endSize`、`minLife` / `maxLife`、`speedMin` / `speedMax`、`drag`、`spreadAngle`、`softDistance`、`custom0`、`custom1`。
 
 #### 5. `rigidBody`（Crashcat 刚体）
+
+> 模型尚未加载时的静态碰撞、共享代理及 Prefab 导出约定见 §10（规划中）。
+
 映射到 `crashcat.rigidBody.create` + `PhysicsSync.bindBody`：
 - `motionType`: `"static" | "dynamic" | "kinematic"`（默认 `"static"`）。
 - `layer`: `"static" | "moving"`（默认随 `motionType` 自动推导）。
@@ -286,7 +289,7 @@
   - `{ "type": "box", "halfExtents": [hx, hy, hz] }` 或 `{ "type": "box", "autoScale": true }`（自动取节点 `scale * 0.5`）。
   - `{ "type": "sphere", "radius": 0.5 }`。
   - `{ "type": "capsule", "radius": 0.35, "halfHeightOfCylinder": 0.45 }`。
-  - `{ "type": "triangleMesh" }`（从当前节点 `mesh` 几何体自动生成静态三角网格碰撞体）。
+  - `{ "type": "triangleMesh" }`（预留，当前 SceneSerializer 未实现。依赖渲染网格的形状不能用于首帧碰撞）。
 - `friction`、`restitution`、`mass` 等可选物理参数。
 
 #### 6. `kcc`（Crashcat 角色控制器）
@@ -331,6 +334,8 @@
 ---
 
 ## 6. 运行时加载流程（`SceneLoader` 5 阶段确定性流水线）
+
+> 以下为现有加载路径。§10 的流式路径将静态碰撞注册提前到场景模型、材质预热完成之前。
 
 1. **阶段 1 — 解析与展开（纯 CPU / JSON）**：
    - 通过 `vfs.readJSON(path)` 读取 `.scene.json`（或 `.prefab.json`），递归加载并展开所有 `components.prefab`，应用 `overrides`，产出扁平化后的 `ExpandedNode[]`。
@@ -385,3 +390,99 @@
 3. **编辑器与双端自动发现**：
    - **编辑器（`SceneWorkspace`）**：加载场景时自动检测同目录 `<name>.navmesh.json`；若存在则自动回填 `SceneSettings → Nav` 面板的 `navMeshConfig` 并在视口渲染 `Lines3D` 预览线框；点击 `Build NavMesh` 时直接覆盖写回同目录文件。
    - **客户端 / 服务端运行时**：按需根据场景路径推导同目录 `.navmesh.json` 加载并按路径做资源级只读缓存，零场景耦合。
+
+---
+
+## 10. 场景碰撞代理（Collision Proxy，规划中）
+
+**目标**：即使场景 GLB 和贴图都未下载，玩家仍能站在平台上、被墙挡住、从桥下通过。场景文件直接携带这些空间约束。首版面向静态场景。
+
+**模型升级建议（可选）**：如果初始代理已满足玩法需求，建议沿用它，减少角色站立时因接触面变化产生的位移。需要更精细的碰撞时，可随模型升级调整形状、切换碰撞 LOD 或替换刚体。具体策略由项目决定。
+
+**实现边界**：[SceneSerializer.js](./src/scene/SceneSerializer.js) 已能从 `rigidBody.shape` 创建 Box、Sphere、Capsule，但当前仍先等待资源预热。下文的 `bounds`、`assets.proxies`、`components.proxy`、形状偏移和碰撞先行流程是拟议扩展。现有加载器不能直接运行这些扩展示例。动态刚体、移动平台和角色 KCC 保留各自的初始化与同步逻辑。
+
+### 10.1 场景记录什么
+
+| 数据 | 用途 | 缺省行为 |
+|---|---|---|
+| `components.bounds` | 模型局部空间包围盒，记录 `center`、`halfExtents`。模型到达前可用于空间索引、按玩家距离调度和占位显示。 | 可由已知碰撞形状估算范围。 |
+| `components.rigidBody.shape` | 单个节点直接描述真实阻挡面和支撑面。简单物体沿用 §4.2 的基本形状。 | 仅有 bounds 的节点不自动产生碰撞。 |
+| `assets.proxies[]` | Scene 或 Prefab 内去重的代理定义，内含 `bounds` 和可选的 `collider`。表项是 JSON 数据，无需再请求文件。 | 不复用时可省略整个表。 |
+| `components.proxy.ref` | 数字下标，指向所属文档的 `assets.proxies`。静态实例共享形状定义，分别创建世界中的刚体。 | 未引用时沿用节点内联定义。 |
+
+**包围盒不能直接充当所有对象的碰撞体。** 桥的包围盒覆盖桥下通道，房屋的包围盒覆盖门洞。应分别描述桥面、桥墩和墙段，保留通行空间。装饰物可只有 bounds。地形、斜坡等基本形状无法准确表达的表面，后续需独立提供简化碰撞几何。导航网格不替代物理支撑面。
+
+### 10.2 场景示例：桥面与复用的桥墩
+
+下例只展示桥梁相关节点。根节点持有待加载的桥梁模型和整体 bounds。本例选择由三个无 Mesh 的子节点提供常驻碰撞，两个桥墩复用同一份代理。首版采用多节点组合，不依赖原生 Compound Shape。
+
+```json
+{
+  "version": 1,
+  "type": "scene",
+  "physics": { "enabled": true },
+  "assets": {
+    "models": ["/Bridge/Bridge.glb"],
+    "proxies": [
+      {
+        "bounds": { "center": [0, 0, 0], "halfExtents": [0.5, 1.5, 2] },
+        "collider": { "type": "box", "halfExtents": [0.5, 1.5, 2] }
+      }
+    ]
+  },
+  "nodes": [
+    {
+      "id": "bridge",
+      "pos": [20, 0, 0],
+      "components": {
+        "mesh": { "model": 0 },
+        "bounds": { "center": [0, 1.75, 0], "halfExtents": [5, 1.75, 2] }
+      }
+    },
+    {
+      "id": "deck",
+      "parent": "bridge",
+      "pos": [0, 3.25, 0],
+      "components": {
+        "rigidBody": { "shape": { "type": "box", "halfExtents": [5, 0.25, 2] } }
+      }
+    },
+    {
+      "id": "pier_left",
+      "parent": "bridge",
+      "pos": [-4, 1.5, 0],
+      "components": { "proxy": { "ref": 0 } }
+    },
+    {
+      "id": "pier_right",
+      "parent": "bridge",
+      "pos": [4, 1.5, 0],
+      "components": { "proxy": { "ref": 0 } }
+    }
+  ]
+}
+```
+
+验收坐标：桥面顶面在世界 `y = 3.5`，底面在 `y = 3`。两个桥墩中心的世界 `x` 分别为 16 和 24。在桥下另设地面后，净高小于 3 的角色可沿 `x = 20` 穿过。根节点本身不创建实心盒。
+
+### 10.3 解析、变换与 Prefab 导出
+
+1. **引用与覆盖**。先在定义所在的 Scene 或 Prefab 中解析本地索引，按 §5 应用实例覆盖。代理的 `collider` 作为静态 `rigidBody.shape` 的默认值。节点显式声明的 bounds 或 shape 分别整体覆盖对应默认值。同一节点最多创建一个刚体。显式移除刚体时保留禁用语义，不能再从代理补回。旧场景中未引用代理的节点沿用原行为。
+2. **局部到世界**。形状中心 `center` 缺省为零，半尺寸和半径须为正。先按父子层级求世界变换，再变换局部中心、方向和尺寸。偏移只作用于形状，不能移动渲染节点。尺寸只缩放一次，旧 `autoScale` 不重复乘缩放。旋转盒计算空间索引时取世界 AABB，物理仍保留盒体方向。遇到无法精确表示的剪切或球、胶囊非均匀缩放，导出时要求烘焙或明确报错。
+3. **静态 Prefab 烘焙**。编辑源文件保留 Prefab 链接。发布时将覆盖后的静态碰撞子树、必要父变换和代理表一并写进运行时场景，重映射局部索引，沿用 §5 的实例路径 ID。这样加载碰撞无需逐个请求视觉 Prefab。后续展开视觉组件时按稳定 ID 复用节点，禁止重复注册碰撞。Prefab 或实例覆盖变化后重新导出。
+4. **缺失与错误**。校验引用范围、父子循环、变换和形状参数。必需代理无效时报告场景路径及节点 ID，保持受影响区域不可进入。不得回退到默认单位盒，也不能让角色在缺失地面的区域开始模拟。
+
+### 10.4 加载与卸载顺序
+
+1. **读场景**。解析代理表并拓扑创建空节点，建立 ID 映射和世界变换。可同时预取视觉资源，静态 GLB、材质和贴图不加入碰撞就绪的等待列表。
+2. **先建物理世界**。扫描内联刚体与代理碰撞，注册 Crashcat 静态刚体并绑定 PhysicsSync。出生区域地面、墙体、必要逻辑与玩家控制器就绪后才允许第一步移动和重力模拟。传送到新区域时复用该检查。
+3. **后挂渲染**。按玩家距离向已有节点挂接低模、正常模型和[流式贴图](./TextureStreaming.md)。可选用共享基础几何按碰撞面显示白盒，避免出现不可见的墙或平台。占位几何不额外注册碰撞。模型请求失败时保留现有支撑面和占位显示。
+4. **分离生命周期**。区域仍参与模拟时，建议在隐藏模型或释放视觉资源后保留所需碰撞。切换碰撞代理时可解绑并移除旧刚体，区域退出模拟或场景销毁时清理剩余刚体。丢弃已卸载实例的延迟下载结果，避免重建旧节点。
+
+### 10.5 TODO 与验收
+
+- [ ] **格式与编辑器**：实现 bounds、代理表、引用校验、局部偏移和序列化往返。验证两个 Prefab 各自引用本地索引 0 时不会串用定义，实例覆盖和禁用碰撞可正确保存。
+- [ ] **发布**：实现静态 Prefab 碰撞烘焙与索引去重。阻断外部视觉 Prefab 和场景模型请求，仅凭发布场景即可得到预期静态碰撞。
+- [ ] **运行时**：拆分 §6 全局预热，支持无 Mesh 节点先注册刚体、后挂渲染。验证父节点平移、旋转、缩放和形状偏移后，碰撞调试线框与模型重合。
+- [ ] **断网与恢复**：保留玩家和必要逻辑，阻断场景 GLB、KTX2。验证出生不下坠、墙不可穿、桥面可站、桥下可通行。恢复网络后，按项目选定的碰撞策略验证模型升级后的站立和通行行为。
+- [ ] **卸载与异常**：覆盖视觉卸载、重复进出、场景销毁、无效引用和延迟响应。确认碰撞不提前消失、不重复创建，退出后无残留刚体。

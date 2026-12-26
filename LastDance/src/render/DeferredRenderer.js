@@ -858,6 +858,7 @@ export class DeferredRenderer {
     const { device } = this.gpu;
     const deltaSec = options.deltaSec ?? this._frameDeltaSec;
     const cameras = Array.isArray(camerasInput) ? camerasInput : [camerasInput];
+    this.resources.streaming?.update(scene,cameras[0]?.eyePos,scene.streamingFocusNodeId);
     this.profiler.beginFrame(this.profileFrameId, scene, cameras.length);
     const shadowViewId = cameras.length;
     const viewCount = cameras.length + 1;

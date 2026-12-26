@@ -232,9 +232,9 @@ export class AnimationResourceEditor extends ResourceEditor {
   async _loadModelSidecar() {
     const sourcePath = this.targetObject?.vfsPath || this.glbAsset?.path || null;
     const vfs = this.app.resources?.vfs;
-    if (!sourcePath || !vfs?.exists) return;
+    if (!sourcePath || !vfs?.existsAsync) return;
     const sidecarPath = getModelSidecarPath(sourcePath);
-    if (!sidecarPath || !vfs.exists(sidecarPath)) return;
+    if (!sidecarPath || !await vfs.existsAsync(sidecarPath)) return;
     try {
       const text = await vfs.readText(sidecarPath);
       const doc = JSON.parse(text);
@@ -653,7 +653,7 @@ export class AnimationResourceEditor extends ResourceEditor {
       const sidecarPath = isLocal ? null : getAnimSidecarPath(sourcePath);
 
       let doc = { version: 1, type: 'anim', clips: {} };
-      if (sidecarPath && this.app.resources.vfs.exists(sidecarPath)) {
+      if (sidecarPath && await this.app.resources.vfs.existsAsync(sidecarPath)) {
         try {
           const prevText = await this.app.resources.vfs.readText(sidecarPath);
           const parsed = JSON.parse(prevText);

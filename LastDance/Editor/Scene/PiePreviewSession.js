@@ -123,6 +123,7 @@ export async function createEditorPieSession(host) {
       fallbackMaterial: sceneWorkspace.defaultMat,
     });
     playerNodeId = playerAnim.rootNodeId;
+    pieScene.streamingPlayerNodeId = playerNodeId;
 
     if (charObj.animSMPath) {
       const BlueprintClass = await resources.loadAnimSM(charObj.animSMPath);

@@ -136,6 +136,7 @@ export class PakFileSystem {
   constructor(blob, toc, label = 'PakFileSystem') {
     this._blob = blob;
     this._toc = toc;
+    this.stripAssets = false;
     this.label = label;
     this.byteSize = blob.size;
   }
@@ -211,17 +212,22 @@ export class PakFileSystem {
     return new PakFileSystem(blob, toc, label);
   }
 
+  canonicalPath(logicalPath) {
+    const path = normalizeLogicalPath(logicalPath);
+    return this.stripAssets && !this._toc.has(path) ? path.replace(/^\/Assets\//,'/') : path;
+  }
+
   has(logicalPath) {
-    return this._toc.has(normalizeLogicalPath(logicalPath));
+    return this._toc.has(this.canonicalPath(logicalPath));
   }
 
   stat(logicalPath) {
-    const entry = this._toc.get(normalizeLogicalPath(logicalPath));
+    const entry = this._toc.get(this.canonicalPath(logicalPath));
     return entry ? { size: entry.rawSize } : null;
   }
 
   async readAll(logicalPath) {
-    const path = normalizeLogicalPath(logicalPath);
+    const path = this.canonicalPath(logicalPath);
     const entry = this._toc.get(path);
     if (!entry) {
       throw new Error(`[PakFileSystem] File not found in "${this.label}": ${path}`);
@@ -230,7 +236,7 @@ export class PakFileSystem {
   }
 
   async readRange(logicalPath, offset, length) {
-    const path = normalizeLogicalPath(logicalPath);
+    const path = this.canonicalPath(logicalPath);
     const entry = this._toc.get(path);
     if (!entry) {
       throw new Error(`[PakFileSystem] File not found in "${this.label}": ${path}`);

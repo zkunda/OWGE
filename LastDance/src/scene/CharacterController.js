@@ -27,6 +27,7 @@ export const DEFAULT_CHARACTER_CONTROLLER_CONFIG = Object.freeze({
   jumpSpeed: 8.0,
   gravity: -22.0,
   maxFallSpeed: 25.0,
+  stepHeight: 0.4,
   showCapsule: true,
 });
 
@@ -71,6 +72,7 @@ export class CharacterController {
     this.jumpSpeed = cfg.jumpSpeed;
     this.gravity = cfg.gravity;
     this.maxFallSpeed = cfg.maxFallSpeed;
+    this.stepHeight = cfg.stepHeight;
 
     this.anim = options.anim ?? null;
     this.animSM = options.animSM ?? null;
@@ -83,6 +85,7 @@ export class CharacterController {
     this.velX = 0;
     this.velY = 0;
     this.velZ = 0;
+    this._inJump = false;
 
     this._qTmp = new Float32Array(4);
     this._tmpRmVel = new Float32Array(3);
@@ -324,13 +327,25 @@ export class CharacterController {
 
     if (useRmOverride && rmMode === 'FULL_3D' && !rmGravity) {
       this.velY = this._tmpRmVel[1];
+      this._inJump = false;
     } else if (onGroundBefore) {
-      this.velY = cmd?.jump ? this.jumpSpeed : 0;
+      if (cmd?.jump) {
+        this.velY = this.jumpSpeed;
+        this._inJump = true;
+      } else {
+        this.velY = 0;
+        this._inJump = false;
+      }
     } else {
       this.velY = Math.max(-this.maxFallSpeed, this.velY + this.gravity * dt);
     }
 
     const grav = useRmOverride && rmMode === 'FULL_3D' && !rmGravity ? [0, 0, 0] : [0, this.gravity, 0];
+    // 跳跃滞空期间禁用 walkStairs，防止贴障碍物起跳在半空被吸上台面；
+    // 正常走楼梯（非跳跃且非上升）全程保持 walkStairs 开启，避免台阶棱角短暂离地导致反复 fall/land
+    if (this.kccSettings?.walkStairsStepUp) {
+      this.kccSettings.walkStairsStepUp[1] = (!this._inJump && this.velY <= 0) ? this.stepHeight : 0;
+    }
     this.character.linearVelocity = [moveX, this.velY, moveZ];
     crashcat.kcc.update(world, this.character, dt, grav, this.kccSettings, undefined, this.kccFilter);
     sync.syncToScene();
@@ -360,6 +375,7 @@ export class CharacterController {
     this.velX = 0;
     this.velY = 0;
     this.velZ = 0;
+    this._inJump = false;
   }
 
   getPosition() {

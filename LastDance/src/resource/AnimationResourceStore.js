@@ -107,7 +107,7 @@ export async function applyAnimSidecarExtras(vfs, glbLogicalPath, animations) {
     return 0;
   }
   const sidecarPath = normalizeLogicalPath(getAnimSidecarPath(glbLogicalPath));
-  if (!sidecarPath || !vfs.exists?.(sidecarPath)) {
+  if (!sidecarPath || !await vfs.existsAsync(sidecarPath)) {
     return 0;
   }
   let doc = null;

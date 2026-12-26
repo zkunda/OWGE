@@ -108,6 +108,8 @@ export class Scene {
     this.localBounds = new Float32Array(this.maxNodes * 4);
     this.flags = new Uint32Array(this.maxNodes);
     this.meshIds = new Uint32Array(this.maxNodes).fill(INVALID_ID);
+    this.streamingPlayerNodeId = INVALID_ID;
+    this.renderNodes = new Set();
     this.materialIds = new Uint32Array(this.maxNodes).fill(INVALID_ID);
     this.bucketIds = new Uint32Array(this.maxNodes).fill(INVALID_ID);
     this.bucketCounts = new Uint16Array(this.maxNodes);
@@ -519,6 +521,7 @@ export class Scene {
     this.materialIds[nodeId] = materialId;
     this.bucketIds[nodeId] = bucketId;
     this.bucketCounts[nodeId] = resolvedBucketCount;
+    if (resolvedBucketCount) this.renderNodes.add(nodeId);
     this.skinOffsets[nodeId] = skinOffset;
     this.animFlags[nodeId] = animFlags;
     this.nodeCustom0[nodeId] = custom0;
@@ -636,6 +639,8 @@ export class Scene {
       }
       this.bucketIds[nodeId] = bucketId;
       this.bucketCounts[nodeId] = nextCount;
+      if (nextCount) this.renderNodes.add(nodeId);
+      else this.renderNodes.delete(nodeId);
       this.flags[nodeId] = ((this.flags[nodeId] & 0xFFFF) | (nextCount > 1 ? (nextCount << 16) : 0)) >>> 0;
     }
     if (meshId !== undefined) this.meshIds[nodeId] = meshId;
@@ -663,6 +668,7 @@ export class Scene {
     }
     this.allocator.freeSubtree(nodeId);
     for (const id of toZero) {
+      this.renderNodes.delete(id);
       const bId = this.bucketIds[id];
       const bCount = this.bucketCounts[id] || (bId !== INVALID_ID ? 1 : 0);
       if (bId !== INVALID_ID) {
@@ -850,6 +856,8 @@ export class Scene {
   }
 
   dispose() {
+    this.renderNodes.clear();
+    if (this.resources?.streaming?.scene === this) this.resources.streaming.scene = null;
     if (this.resources) {
       for (const b of this.buckets) {
         if (b.refCount > 0) {

@@ -1,3 +1,4 @@
+import { assetIndex, batchResponse } from './asset-batch.mjs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -57,6 +58,10 @@ function parseArgs(argv) {
       opts.https = true;
     } else if (arg === '--regen-cert') {
       opts.regenCert = true;
+    } else if (arg === '--batch') {
+      opts.batch = true;
+    } else if (arg === '--production') {
+      opts.production = true;
     } else if (arg === '--pack') {
       opts.pack = true;
     } else if (arg === '--port' || arg === '-p') {
@@ -91,6 +96,8 @@ Usage:
   node WebServer/server.mjs [options]
 
 Options:
+  --batch             Enable /api/assets/batch for indexed files
+  --production        Cache versioned assets with immutable URLs
   --pack              Pack LastDance into WebServer/dist before serving
   --dir <mode|path>   "dist" (WebServer/dist), "live" (LastDance/), or custom path
   --https             Serve over HTTPS (required for navigator.gpu over LAN IP)
@@ -190,7 +197,7 @@ ${altNames.join('\n')}
 
 function resolveServeRoot(opts) {
   if (opts.pack) {
-    const packed = packEngine();
+    const packed = packEngine({batch:opts.batch});
     const kb = (packed.bytes / 1024).toFixed(1);
     console.log(`[WebServer] Packed ${packed.files} files (${kb} KB) -> ${packed.outDir}`);
     return packed.outDir;
@@ -203,8 +210,9 @@ function resolveServeRoot(opts) {
   return fs.existsSync(path.join(DIST_DIR, 'index.html')) ? DIST_DIR : LIVE_DIR;
 }
 
-function createRequestHandler(serveRoot) {
-  const rootResolved = path.resolve(serveRoot);
+export function createRequestHandler(serveRoot,{batch=false,production=false}={}) {
+  const index = batch || production ? assetIndex(serveRoot) : new Map();
+  const rootResolved = fs.realpathSync(serveRoot);
   const rootPrefix = rootResolved.endsWith(path.sep) ? rootResolved : rootResolved + path.sep;
   const sharedResolved = path.resolve(SHARED_DIR);
   const sharedPrefix = sharedResolved.endsWith(path.sep) ? sharedResolved : sharedResolved + path.sep;
@@ -213,6 +221,7 @@ function createRequestHandler(serveRoot) {
 
   return (req, res) => {
     const method = req.method || 'GET';
+    if (batch && method === 'POST' && req.url === '/api/assets/batch') return batchResponse(req,res,index);
     if (method !== 'GET' && method !== 'HEAD') {
       res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Method Not Allowed');
@@ -275,6 +284,10 @@ function createRequestHandler(serveRoot) {
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
     const fileSize = fs.statSync(filePath).size;
     const rangeHeader = req.headers.range;
+    const version = new URL(req.url,'http://localhost').searchParams.get('v');
+    const record = index.get(reqPath.replace(/^\/assets\//,'/Assets/'));
+    const cachePolicy = production && record && version === record.hash && record.file === filePath
+      ? 'public, max-age=31536000, immutable' : 'no-store';
 
     if (rangeHeader && typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
       const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
@@ -288,7 +301,7 @@ function createRequestHandler(serveRoot) {
             'Accept-Ranges': 'bytes',
             'Content-Range': `bytes ${start}-${end}/${fileSize}`,
             'Content-Length': String(chunkLength),
-            'Cache-Control': 'no-store',
+            'Cache-Control': cachePolicy,
           });
           if (method === 'HEAD') {
             res.end();
@@ -314,7 +327,7 @@ function createRequestHandler(serveRoot) {
       'Content-Type': contentType,
       'Accept-Ranges': 'bytes',
       'Content-Length': String(fileSize),
-      'Cache-Control': 'no-store',
+      'Cache-Control': cachePolicy,
     });
 
     if (method === 'HEAD') {
@@ -345,7 +358,7 @@ function main() {
     throw new Error(`index.html not found in serve root: ${serveRoot}`);
   }
 
-  const handler = createRequestHandler(serveRoot);
+  const handler = createRequestHandler(serveRoot,opts);
   const server = opts.https
     ? https.createServer(ensureSelfSignedCert(opts.regenCert), handler)
     : http.createServer(handler);
@@ -420,4 +433,4 @@ function main() {
   });
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

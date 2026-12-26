@@ -56,18 +56,28 @@ function patchIndexForMobileTouch(indexPath) {
 
 /**
  * 将 LastDance 引擎运行时文件打包为独立可部署静态目录 WebServer/dist/
- * @param {{ sourceDir?: string, outDir?: string }} [options]
+ * @param {{ sourceDir?: string, outDir?: string, assetsDir?:string, bootFiles?:string[], batch?:boolean }} [options]
  */
 export function packEngine(options = {}) {
   const sourceDir = path.resolve(options.sourceDir || DEFAULT_SOURCE_DIR);
   const outDir = path.resolve(options.outDir || DEFAULT_OUT_DIR);
 
+  const assetsSrc = path.resolve(options.assetsDir || path.join(sourceDir, 'assets'));
+  if (options.assetsDir && !fs.statSync(assetsSrc).isDirectory()) throw Error('Expected an asset directory');
   const indexSrc = path.join(sourceDir, 'index.html');
   const srcDir = path.join(sourceDir, 'src');
   if (!fs.existsSync(indexSrc) || !fs.existsSync(srcDir)) {
     throw new Error(`[WebServer/pack] Invalid LastDance source directory: ${sourceDir}`);
   }
 
+  const assetIndex = path.join(assetsSrc,'index.json');
+  const indexed = Boolean(options.assetsDir || fs.existsSync(assetIndex));
+  // HTTP releases fetch assets individually. Only explicit boot dependencies enter the Pak.
+  const assetFiles = indexed ? (options.bootFiles ?? []).map(key=>{
+    const name = key.replace(/^\/(Assets\/)?/,'');
+    if (name.split(/[\/\\]/).includes('..')) throw Error('Invalid boot path');
+    return {path:'/'+name,data:fs.readFileSync(path.join(assetsSrc,name))};
+  }) : collectAssetFiles(assetsSrc);
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
 
@@ -94,18 +104,21 @@ export function packEngine(options = {}) {
     copyRecursive(sharedSrc, path.join(outDir, 'shared'), stats);
   }
 
-  // 将 LastDance/assets/ 打包为 paks/boot.pak 并生成根 manifest.json（同时保留 assets/ 目录便于直连调试）
-  const assetsSrc = path.join(sourceDir, 'assets');
-  const assetFiles = collectAssetFiles(assetsSrc);
+  // Legacy trees use one boot Pak. HTTP projects use HTTP plus optional boot files.
+
   const manifest = {
     version: 1,
     paks: [],
     submanifests: [],
   };
 
-  if (assetFiles.length > 0) {
-    copyRecursive(assetsSrc, path.join(outDir, 'assets'), stats);
-
+  if (indexed) {
+    const revision = options.batch && fs.existsSync(assetIndex)
+      ? crypto.createHash('sha256').update(fs.readFileSync(assetIndex)).digest('hex') : undefined;
+    manifest.httpAssets = {baseUrl:'./assets',batch:{enabled:Boolean(revision),revision}};
+  }
+  if (indexed || assetFiles.length) copyRecursive(assetsSrc, path.join(outDir, 'assets'), stats);
+  if (assetFiles.length) {
     const pakBytes = packFilesToPak(assetFiles);
     const hash = crypto.createHash('sha256').update(pakBytes).digest('hex').slice(0, 16);
     const paksDir = path.join(outDir, 'paks');
@@ -150,7 +163,13 @@ export function packEngine(options = {}) {
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
-  const result = packEngine();
+  const i = process.argv.indexOf('--assets');
+  if (i >= 0 && !process.argv[i+1]) throw Error('Expected --assets <directory>');
+  const result = packEngine({
+    assetsDir:i >= 0 ? process.argv[i+1] : undefined,
+    batch:process.argv.includes('--batch'),
+    bootFiles:process.argv.filter(x=>x.startsWith('--boot=')).map(x=>x.slice(7))
+  });
   const kb = (result.bytes / 1024).toFixed(1);
   console.log(`[WebServer/pack] Packed ${result.files} files (${kb} KB) -> ${result.outDir}`);
 }

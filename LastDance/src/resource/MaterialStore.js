@@ -67,7 +67,7 @@ export class MaterialStore {
   _extractTextureView(texSlot, fallbackView) {
     if (!texSlot) return fallbackView;
     if (typeof texSlot === 'object' && 'view' in texSlot) {
-      return texSlot.view;
+      return texSlot.view ?? fallbackView;
     }
     return texSlot;
   }
@@ -76,6 +76,10 @@ export class MaterialStore {
     const rm = this.rm;
     const d = rm.defaultTextures;
     const t = mat.textures;
+    const streams = new Set(Object.values(t).map(tex => tex?.stream).filter(Boolean));
+    for (const s of mat.streams ?? []) if (!streams.has(s)) s.users.delete(mat);
+    for (const s of streams) s.users.add(mat);
+    mat.streams = streams;
     mat.bindGroup = rm.gpu.device.createBindGroup({
       label: `${mat.label}_BindGroup`,
       layout: rm.materialBindGroupLayout,
@@ -281,6 +285,7 @@ export class MaterialStore {
 
       const texConfig = json.textures || {};
       const loadTasks = [];
+      const deferred = {};
       for (const slot of Object.keys(TEXTURE_SLOT_DEFAULT_COLORSPACE)) {
         const entry = texConfig[slot];
         if (!entry) continue;
@@ -295,11 +300,19 @@ export class MaterialStore {
           ? Boolean(entry.mipmapped)
           : true;
 
+        if (!awaitTextures) {
+          const stream = rm._textureStore.streamingEntry(normalizeLogicalPath(texPath),persistent);
+          if (stream) {
+            deferred[slot] = stream;
+            continue;
+          }
+        }
         loadTasks.push(
           rm.loadTexture(texPath, { colorSpace, mipmapped, persistent }).then((tex) => [slot, tex])
         );
       }
 
+      if (Object.keys(deferred).length) this.setMaterialTextures(mat.materialId,deferred);
       if (loadTasks.length > 0) {
         const applyTextures = Promise.all(loadTasks).then((pairs) => {
           if (mat.disposed) return;
@@ -312,11 +325,21 @@ export class MaterialStore {
         mat.texturesReadyPromise = applyTextures;
         if (awaitTextures) {
           await applyTextures;
+        } else {
+          applyTextures.catch(err => console.warn('[Material] texture unavailable',normPath,err));
         }
       } else {
         mat.texturesReadyPromise = Promise.resolve();
       }
 
+      if (Object.keys(deferred).length) {
+        const immediate = mat.texturesReadyPromise;
+        let ready;
+        Object.defineProperty(mat,'texturesReadyPromise',{
+          configurable:true, enumerable:false,
+          get:()=> ready ??= Promise.all([immediate,...Object.values(deferred).map(tex=>rm.streaming.base(tex))]).then(()=>{})
+        });
+      }
       return mat;
     })();
 
@@ -341,6 +364,7 @@ export class MaterialStore {
     mat.refCount = Math.max(0, mat.refCount - 1);
     if (force || (!mat.persistent && mat.refCount === 0)) {
       mat.disposed = true;
+      for (const s of mat.streams ?? []) s.users.delete(mat);
       if (mat.key && rm._materialCache.get(mat.key) === mat) {
         rm._materialCache.delete(mat.key);
       }

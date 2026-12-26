@@ -20,6 +20,7 @@ import {
   normalizeScale,
   normalizeQuat,
   topoSortNodes,
+  resolveMeshMaterials,
 } from '../../src/scene/SceneSerializer.js';
 import { el, createSection, createVec3Row, createFieldRow, createNumberInput, createButton } from '../Core/UIKit.js';
 import { FileIO } from '../Core/FileIO.js';
@@ -63,7 +64,7 @@ export class PrefabResourceEditor extends ResourceEditor {
     this.prefabPath = context.prefabPath || targetObj?.prefabPath || '/prefabs/untitled.prefab.json';
 
     let srcDoc = context.prefabDoc || targetObj?.prefabDoc || null;
-    if (!srcDoc && this.prefabPath && this.app.resources?.vfs?.exists(this.prefabPath)) {
+    if (!srcDoc && this.prefabPath && await this.app.resources?.vfs?.existsAsync(this.prefabPath)) {
       srcDoc = await this.app.resources.vfs.readJSON(this.prefabPath);
     }
     if (!srcDoc) {
@@ -167,11 +168,12 @@ export class PrefabResourceEditor extends ResourceEditor {
       if (isRoot) {
         nid = this.previewRootNodeId;
         if (m?.src && this.app.resources) {
-          const glb = await this.app.resources.loadGLB(m.src, {
+          const source = await this.app.resources.loadGLB(m.src, {
             persistent: true,
             lazyAnimations: true,
             mergeSubMeshes: true,
           });
+          const glb = await resolveMeshMaterials(this.app.resources, source, m);
           this._localIdToGlbAsset.set(n.id, glb);
           if (glb.skeletons?.length > 0) {
             const anim = this.scene.animations.instantiateGLB(glb, {

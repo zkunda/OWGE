@@ -203,3 +203,68 @@ export async function readKTX2LevelData(fileHandle, header, levelIndex) {
   }
   return fileHandle.readRange(level.byteOffset, level.byteLength);
 }
+
+// Values may be binary. Decode only keys and the engine's own JSON value.
+export const STREAMING_KEY = 'OWGE.streaming';
+
+export function readKTX2Metadata(input, header = parseKTX2Header(input)) {
+  const bytes = input instanceof ArrayBuffer ? new Uint8Array(input)
+    : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  const result = new Map();
+  if (!header.kvdByteLength) return result;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  const decoder = new TextDecoder('utf-8', {fatal:true});
+  let p = header.kvdByteOffset;
+  const end = p + header.kvdByteLength;
+  if (p % 4 || p < Math.max(80 + 24*header.levelCount, header.dfdByteOffset+header.dfdByteLength)
+      || end > bytes.length || header.levels.some(l => l.byteOffset < end)) {
+    throw Error('Invalid KTX2 KVD bounds');
+  }
+  while (p < end) {
+    if (end-p < 4) throw Error('Truncated KTX2 KVD length');
+    const length = view.getUint32(p,true);
+    p += 4;
+    const next = p + Math.ceil(length/4)*4;
+    if (!length || next > end) throw Error('Truncated KTX2 KVD record');
+    const record = bytes.subarray(p,p+length);
+    const split = record.indexOf(0);
+    if (split < 1) throw Error('Invalid KTX2 KVD key');
+    const key = decoder.decode(record.subarray(0,split));
+    if (result.has(key)) throw Error('Duplicate KTX2 KVD key: '+key);
+    result.set(key,record.subarray(split+1));
+    p = next;
+  }
+  return result;
+}
+
+// Expand the authoritative KVD into a runtime chain, including the implicit base.
+export function readTextureGroups(input, path, header = parseKTX2Header(input)) {
+  const raw = readKTX2Metadata(input,header).get(STREAMING_KEY);
+  if (!raw) return null;
+  const doc = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw));
+  const {version,width,height,baseMip,groups} = doc;
+  const valid = n => Number.isInteger(n) && n > 0 && n <= 32768;
+  if (version !== 1 || !valid(width) || !valid(height) || !valid(baseMip) ||
+      baseMip + header.levelCount !== Math.floor(Math.log2(Math.max(width,height)))+1 ||
+      Math.max(1,width >> baseMip) !== header.width || Math.max(1,height >> baseMip) !== header.height ||
+      !Array.isArray(groups) || !groups.length || groups.length > baseMip) {
+    throw Error('Invalid OWGE.streaming header: '+path);
+  }
+  const dir = path.slice(0,path.lastIndexOf('/')+1);
+  const seen = new Set([path]);
+  const chain = [{path,firstMip:baseMip,mipCount:header.levelCount,size:input.byteLength}];
+  let end = baseMip;
+  for (const {file,firstMip,mipCount,size,hash} of groups) {
+    if (typeof file !== 'string' || !/^[^/\\\x00-\x1f?#:]+\.ktx2$/i.test(file) ||
+        seen.has(dir+file) || !Number.isInteger(firstMip) || firstMip < 0 ||
+        firstMip >= end || mipCount !== end-firstMip || !Number.isSafeInteger(size) || size <= 0 ||
+        typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) {
+      throw Error('Invalid OWGE.streaming group: '+path);
+    }
+    end = firstMip;
+    seen.add(dir+file);
+    chain.push({path:dir+file,firstMip,mipCount,size,hash});
+  }
+  if (end) throw Error('Incomplete OWGE.streaming chain: '+path);
+  return {width,height,groups:chain};
+}

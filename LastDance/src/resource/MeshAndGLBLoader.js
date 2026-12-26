@@ -407,7 +407,7 @@ export class MeshAndGLBLoader {
       if (!img.bytes) {
         if (img.uri && !img.uri.startsWith('data:')) {
           const extPath = normalizeLogicalPath(`${glbDir}/${img.uri}`);
-          if (rm.vfs.exists(extPath)) {
+          if (await rm.vfs.existsAsync(extPath)) {
             return rm.loadTexture(extPath, { colorSpace, mipmapped: true, persistent });
           }
         }
@@ -455,9 +455,25 @@ export class MeshAndGLBLoader {
       return tex;
     };
 
+    // Start external requests together so the HTTP provider can batch small material files.
+    const externalMaterials = await Promise.all(parsed.materials.map(async m => {
+      const name = m.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const file = `${glbDir}/materials/${name}.material.json`;
+      if (!decodeTextures) return null;
+      try {
+        return await rm.loadMaterial(file, { persistent, awaitTextures: false });
+      } catch (err) {
+        if (err.code === 'ENOENT' && err.path === normalizeLogicalPath(file)) return null;
+        throw err;
+      }
+    }));
     const materials = [];
     for (let i = 0; i < parsed.materials.length; i++) {
       const m = parsed.materials[i];
+      if (externalMaterials[i]) {
+        materials.push(externalMaterials[i]);
+        continue;
+      }
       const [albedoTex, normalTex, mrTex, emissiveTex] = await Promise.all([
         decodeEmbeddedImage(m.textureIndices.albedo, 'srgb'),
         decodeEmbeddedImage(m.textureIndices.normal, 'linear'),
@@ -579,11 +595,11 @@ export class MeshAndGLBLoader {
     }
 
     let modelConfig = null;
-    if (rm.vfs?.exists) {
+    if (rm.vfs?.existsAsync) {
       const modelSidecarPath = /\.(glb|gltf)$/i.test(normPath)
         ? normPath.replace(/\.(glb|gltf)$/i, '.model.json')
         : `${normPath}.model.json`;
-      if (rm.vfs.exists(modelSidecarPath)) {
+      if (await rm.vfs.existsAsync(modelSidecarPath)) {
         try {
           const text = await rm.vfs.readText(modelSidecarPath);
           const parsedModel = JSON.parse(text);

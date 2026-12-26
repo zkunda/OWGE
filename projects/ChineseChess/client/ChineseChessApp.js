@@ -236,7 +236,6 @@ export class ChineseChessApp {
       baseUrl: '.',
       label: 'ChineseChessHttpFS',
     });
-    await httpFS.loadIndex('./Assets/index.json');
     resources.vfs.mount('/Assets/', httpFS, 10);
 
     this.scene = await this.engine.createScene({ name: 'ChineseChessScene', maxPages: 32 });

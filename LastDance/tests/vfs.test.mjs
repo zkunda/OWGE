@@ -13,6 +13,7 @@ import {
   MemoryFileSystem,
   normalizeLogicalPath,
 } from '../src/resource/VirtualFileSystem.js';
+import { HttpFileSystem } from '../src/resource/HttpFileSystem.js';
 import { ElectronLocalFileSystem } from '../src/resource/ElectronLocalFileSystem.js';
 import { ResourceManager } from '../src/resource/ResourceManager.js';
 
@@ -164,4 +165,48 @@ test('ElectronLocalFileSystem indexes local directory, supports readAll/readRang
   } finally {
     await fs.promises.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+
+test('Unindexed VFS walks overlays and prefixes once, then pins concurrent range reads',async()=>{
+  const calls = [];
+  const http = status=>new HttpFileSystem({fetchImpl:async(url,opts)=>{
+    calls.push([status,opts.headers?.Range]);
+    return new Response('x',{status});
+  }});
+  const top = http(410), nested = http(404), winner = http(206);
+  const root = new MemoryFileSystem();
+  root.setFile('/a/b','old');
+  const vfs = new VirtualFileSystem();
+  vfs.mountOverlay(top,1).mount('/a/',winner,2).mount('/a/',nested,3).mount('/a/',top,4).mount('/',root,999);
+  const handle = vfs.resolveHandle('/a/b');
+  assert.deepEqual(calls,[]);
+  await Promise.all([handle.readRange(0,1),handle.readRange(1,1)]);
+  assert.deepEqual(calls,[[410,'bytes=0-0'],[404,'bytes=0-0'],[206,'bytes=0-0'],[206,'bytes=1-1']]);
+  assert.equal(handle.provider,winner);
+  winner.fetchImpl = async()=>new Response(null,{status:404});
+  await assert.rejects(handle.readAll(),{code:'ENOENT'});
+  assert.equal(await vfs.readText('/a/b'),'old');
+});
+
+test('HTTP unknown paths can be probed, only absence permits fallback',async()=>{
+  const vfs = new VirtualFileSystem();
+  const layer = new HttpFileSystem({fetchImpl:async(_,opts)=>new Response(null,{status:opts.method==='HEAD'?405:206})});
+  vfs.mount('/',layer);
+  assert.equal(vfs.exists('/a'),false);
+  assert.equal(await vfs.existsAsync('/a'),true);
+  const root = new MemoryFileSystem();
+  root.setFile('/a','{"old":true}');
+  vfs.mount('/',root,-10);
+  for (const code of [403,500]) {
+    layer.fetchImpl = async()=>new Response(null,{status:code});
+    await assert.rejects(vfs.readJSON('/a'),new RegExp(String(code)));
+    await assert.rejects(vfs.existsAsync('/a'),new RegExp(String(code)));
+  }
+  layer.fetchImpl = async()=>{throw Error('offline');};
+  await assert.rejects(vfs.readAll('/a'),/offline/);
+  await assert.rejects(vfs.readAll('/a',{signal:AbortSignal.abort()}),{name:'AbortError'});
+  layer.fetchImpl = async()=>new Response(null,{status:404});
+  assert.deepEqual(await vfs.readJSON('/a'),{old:true});
+  assert.equal(await vfs.existsAsync('/missing'),false);
 });

@@ -16,6 +16,7 @@
       <div class="ed-brand">LastDance Editor</div>
       <div id="ed-breadcrumb" class="ed-breadcrumb">Scene Workspace</div>
       <div class="ed-top-actions">
+        <button id="btn-log" class="ed-btn ed-hidden" aria-pressed="false">Log</button>
         <button id="btn-save-resource" class="ed-btn ed-btn-primary ed-hidden">Save Resource</button>
         <button id="btn-exit-resource" class="ed-btn ed-hidden">Exit Edit (Esc)</button>
         <span class="ed-divider"></span>
@@ -63,10 +64,16 @@
       saveResourceBtnEl: document.getElementById('btn-save-resource'),
     });
 
+    if (!window.electronAPI?.onMenuAction) {
+      const logBtn = document.getElementById('btn-log');
+      logBtn.classList.remove('ed-hidden');
+      logBtn.onclick = () => logBtn.setAttribute('aria-pressed', String(app.toggleLogView()));
+    }
+
     if (window.electronAPI) {
       window.electronAPI.onWindowWillClose(async () => {
-        await app.dispose();
-        window.electronAPI.windowCloseReady();
+        try { await app.dispose(); }
+        finally { window.electronAPI.windowCloseReady(); }
       });
     }
 

@@ -15,6 +15,7 @@ import {
   serializePrefabData,
   expandNodesWithPrefabs,
   topoSortNodes,
+  resolveMeshMaterials,
 } from '../../src/scene/SceneSerializer.js';
 import { createBlackboard } from '../../src/scene/EntityBlackboard.js';
 import { Quat } from '../../src/math/Math.js';
@@ -142,7 +143,7 @@ export class SceneWorkspace {
 
     if (startupScene === 'net_arena') {
       await this.loadNetArenaScene();
-    } else if (activeProject?.defaultScene && resources.vfs.exists(activeProject.defaultScene)) {
+    } else if (activeProject?.defaultScene && await resources.vfs.existsAsync(activeProject.defaultScene)) {
       try {
         this.app.setStatus(`Loading default scene ${activeProject.defaultScene}...`);
         const text = await resources.vfs.readText(activeProject.defaultScene);
@@ -162,14 +163,14 @@ export class SceneWorkspace {
       // 若 VFS 中存在 PlayerChild.prefab.json，优先通过 Prefab（显式组合 .glb + AnimSM + Blackboard）装配默认角色
       const defaultPrefab = '/Player_Child/PlayerChild.prefab.json';
       const defaultGlb = '/Player_Child/Player_Child.glb';
-      if (resources.vfs.exists(defaultPrefab)) {
+      if (await resources.vfs.existsAsync(defaultPrefab)) {
         try {
           this.app.setStatus(`Loading ${defaultPrefab}...`);
           await this.spawnPrefab(defaultPrefab, { pos: [0, 0, 0], scale: [1.35, 1.35, 1.35] });
         } catch (err) {
           console.warn('[SceneWorkspace] Failed to auto-load default Prefab:', err);
         }
-      } else if (resources.vfs.exists(defaultGlb)) {
+      } else if (await resources.vfs.existsAsync(defaultGlb)) {
         try {
           this.app.setStatus(`Loading ${defaultGlb}...`);
           await this.spawnGLBFromVFS(defaultGlb, { pos: [0, 0, 0], scale: [1.35, 1.35, 1.35] });
@@ -194,7 +195,7 @@ export class SceneWorkspace {
   async loadNetArenaScene() {
     const vfsPath = '/scenes/net_arena.scene.json';
     let doc = null;
-    if (this.app.resources?.vfs?.exists(vfsPath)) {
+    if (await this.app.resources?.vfs?.existsAsync(vfsPath)) {
       const text = await this.app.resources.vfs.readText(vfsPath);
       doc = JSON.parse(text);
     } else {
@@ -218,11 +219,11 @@ export class SceneWorkspace {
     this.app.setStatus(doc.name || 'NetArena_30x20');
   }
 
-  addBox({ name = null, pos = [0, 0.5, 0], rot = [0, 0, 0, 1], scale = [1, 1, 1] } = {}) {
+  addBox({ material = this.defaultMat, name = null, pos = [0, 0.5, 0], rot = [0, 0, 0, 1], scale = [1, 1, 1] } = {}) {
     const id = `obj_${this._idCounter++}`;
     const nodeId = this.scene.createMeshNode({
       mesh: this.boxMesh,
-      material: this.defaultMat,
+      material,
       pos,
       rot,
       scale,
@@ -255,13 +256,14 @@ export class SceneWorkspace {
     return entry;
   }
 
-  async spawnGLBFromVFS(logicalPath, { pos = [0, 0, 0], scale = [1, 1, 1] } = {}) {
+  async spawnGLBFromVFS(logicalPath, { mesh = null, assets = null, pos = [0, 0, 0], scale = [1, 1, 1] } = {}) {
     const glbAsset = await this.app.resources.loadGLB(logicalPath, {
       persistent: true,
       lazyAnimations: true,
       mergeSubMeshes: true,
     });
-    return this._spawnGLBAsset(glbAsset, {
+    const resolved = await resolveMeshMaterials(this.app.resources, glbAsset, mesh, assets);
+    return this._spawnGLBAsset(resolved, {
       name: logicalPath.split('/').pop(),
       pos,
       scale,
@@ -281,7 +283,7 @@ export class SceneWorkspace {
         const normDisk = String(picked.diskPath).replace(/\\/g, '/');
         if (root && normDisk.startsWith(root + '/')) {
           const vfsPath = normDisk.slice(root.length);
-          if (this.app.resources.vfs.exists(vfsPath)) {
+          if (await this.app.resources.vfs.existsAsync(vfsPath)) {
             return await this.spawnGLBFromVFS(vfsPath, { pos: [0, 0, 0], scale: [1, 1, 1] });
           }
         }
@@ -305,7 +307,7 @@ export class SceneWorkspace {
     this.app.resources.vfs.mountMemoryFile?.(virtualPath, picked.bytes);
     // 若 MemoryFS 未挂载为 overlay，直接调用 parse/loadGLBFromBuffer 或临时挂载
     let glbAsset;
-    if (this.app.resources.vfs.exists(virtualPath)) {
+    if (await this.app.resources.vfs.existsAsync(virtualPath)) {
       glbAsset = await this.app.resources.loadGLB(virtualPath, {
         persistent: true,
         lazyAnimations: true,
@@ -509,7 +511,8 @@ export class SceneWorkspace {
       if (isRoot) {
         nid = rootNodeId;
         if (m?.src) {
-          const glb = await this.app.resources.loadGLB(m.src, { persistent: true, lazyAnimations: true, mergeSubMeshes: true });
+          const source = await this.app.resources.loadGLB(m.src, { persistent: true, lazyAnimations: true, mergeSubMeshes: true });
+          const glb = await resolveMeshMaterials(this.app.resources, source, m);
           nodeGlbAsset = glb;
           if (!primaryGlbAsset) primaryGlbAsset = glb;
           const animSMPath = typeof n.components.animation?.animSM === 'string' ? n.components.animation.animSM : null;
@@ -884,7 +887,7 @@ export class SceneWorkspace {
   async loadSiblingNavMesh() {
     const vfs = this.app.resources?.vfs;
     const navVfsPath = this._resolveSiblingNavMeshVfsPath();
-    if (!vfs || !vfs.exists(navVfsPath)) {
+    if (!vfs || !await vfs.existsAsync(navVfsPath)) {
       this.navMesh = null;
       this.navMeshStats = null;
       this.navMeshSavedPath = null;
@@ -1051,8 +1054,8 @@ export class SceneWorkspace {
       if (comps.mesh?.model !== undefined || comps.mesh?.src) {
         const mRef = comps.mesh.model ?? comps.mesh.src;
         const mPath = typeof mRef === 'number' ? assets.models?.[mRef] : mRef;
-        if (mPath && this.app.resources.vfs.exists(mPath)) {
-          const spawned = await this.spawnGLBFromVFS(mPath, { pos, scale });
+        if (mPath && await this.app.resources.vfs.existsAsync(mPath)) {
+          const spawned = await this.spawnGLBFromVFS(mPath, { pos, scale, mesh: comps.mesh, assets });
           if (spawned && comps.nodeDebugDraw) {
             await this.attachNodeDebugDraw(spawned, comps.nodeDebugDraw);
           }
@@ -1060,7 +1063,10 @@ export class SceneWorkspace {
         }
       }
       if (comps.mesh?.primitive === 'box') {
-        const box = this.addBox({ name: raw.name || raw.id, pos, rot, scale });
+        const ref = comps.mesh.material;
+        const path = typeof ref === 'number' ? assets.materials?.[ref] : ref;
+        const material = path ? await this.app.resources.loadMaterial(path, { awaitTextures: false }) : this.defaultMat;
+        const box = this.addBox({ name: raw.name || raw.id, pos, rot, scale, material });
         if (box && comps.nodeDebugDraw) {
           await this.attachNodeDebugDraw(box, comps.nodeDebugDraw);
         }

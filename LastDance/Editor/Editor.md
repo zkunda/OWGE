@@ -4,6 +4,16 @@
 
 ---
 
+### 贴图流式加载日志
+
+Electron 中选择 **View → 显示日志**，Web 编辑器点击顶栏 **Log**。面板默认只记录贴图加载错误和升级、降级失败警告。勾选 **贴图流式加载详情** 后，面板还会显示本次会话后续的 LOAD、UPGRADE、DOWNGRADE 和 EVICT，尺寸为实际驻留分辨率，KiB 为纹理数据估算值，卸载时为释放量。面板保留最近 8 条，鼠标悬停可查看完整路径。隐藏面板不改变详情开关，重新打开编辑器默认关闭面板详情。已取消或已失效的请求不记为失败。
+
+### 编辑器日志文件
+
+Electron 主进程把每条 `EditorApp.log()` 消息以及全部贴图流式详情事件（LOAD、UPGRADE、DOWNGRADE、EVICT，不受面板详情开关影响）按时间顺序追加到仓库根目录的 `Saved/Logs/Editor.log`。面板的可见性、详情开关和 8 条上限只影响显示。选择 **View → 打开日志目录** 可直接定位文件。打包版使用 Electron 用户数据目录下的 `Saved/Logs/`。
+
+同日重启继续追加。跨本地日期后的第一条消息会触发归档，例如 `Editor-2026-12-24.log`。已有同名归档时追加编号，保留原文件。正常关闭窗口时等待写入完成。浏览器版只保留面板日志。开发者工具中的独立 console 输出不自动写入文件。
+
 ## 1. 目录结构（按编辑类型独立目录）
 
 ```text
@@ -44,6 +54,8 @@ LastDance/Editor/
 4. **退出清理与恢复**：销毁临时预览体与辅助线，恢复原节点可见性。
 
 ### 2.2 同进程 Play-In-Editor（PIE）
+
+> **分档贴图**：场景编辑和 Prefab 预览期间也启用[贴图流式加载](../TextureStreaming.md)。进入 PIE 时切换调度依据，复用已驻留的贴图分组。Electron 窗口重新获得焦点时刷新本地目录，依据基础文件变更重新解析 KVD。更改材质路径、启用或关闭分档后需重新打开项目。详见链接中的 §3.1。
 - `LastDance/index.html` 与 `LastDance/Editor/index.html` 均作为极简 Host，游戏逻辑通过依赖注入接收共享的 `{ gpu, resources, renderer, canvas }`；
 - 点击 **▶ Play (PIE)** 时冻结编辑场景，创建独立的 `pieScene` 与物理世界，100% 复用显存中的 Mesh / Texture / Skeleton / Pipeline，秒级启动并立即吃到刚编辑的 Root Motion 内存配置；
 - 点击 **■ Stop** 或按 `Esc` 销毁 `pieScene` 与物理世界，瞬间回到编辑态。
